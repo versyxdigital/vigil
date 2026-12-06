@@ -11,7 +11,7 @@ network, which is how Vigil monitors a machine remotely. On Linux and
 macOS, Vigil runs headless, with no tray or windows, and serves the same
 dashboard and its HTTP and WebSocket API.
 
-![the desktop application](./docs/hero-windows.webp)
+![the desktop application](./docs/hero-windows.png)
 
 ## Contents
 
