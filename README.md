@@ -30,9 +30,8 @@ dashboard and its HTTP and WebSocket API.
 ## Quick start
 
 ```sh
-git clone https://github.com/sentrychris/vigil-collector
-cd vigil-collector
-cargo run --release
+git clone https://github.com/versyxdigital/vigil
+cd vigil && cargo run --release
 ```
 
 Then open <http://localhost:4500> for the dashboard, or
@@ -126,16 +125,15 @@ up-to-date packages and installers (or use `nvm`).
 Build and run:
 
 ```sh
-git clone https://github.com/sentrychris/vigil-collector
-cd vigil-collector
-cargo build --release
-./target/release/vigil-collector
+git clone https://github.com/versyxdigital/vigil
+cd vigil && cargo build --release
+./target/release/vigil
 ```
 
-The binary is `target/release/vigil-collector`. To install it system-wide:
+The binary is `target/release/vigil`. To install it system-wide:
 
 ```sh
-sudo install -m 755 target/release/vigil-collector /usr/local/bin/
+sudo install -m 755 target/release/vigil /usr/local/bin/
 ```
 
 ### Windows
@@ -155,13 +153,13 @@ sudo install -m 755 target/release/vigil-collector /usr/local/bin/
 4. Build and run from PowerShell:
 
 ```powershell
-git clone https://github.com/sentrychris/vigil-collector
-cd vigil-collector
+git clone https://github.com/versyxdigital/vigil
+cd vigil
 cargo build --release
-.\target\release\vigil-collector.exe
+.\target\release\vigil.exe
 ```
 
-The binary is `target\release\vigil-collector.exe`. Copy it anywhere, for
+The binary is `target\release\vigil.exe`. Copy it anywhere, for
 example `C:\Program Files\Vigil\` (writing there needs an elevated
 PowerShell). It needs no installer, and the C runtime
 is linked in statically (see [.cargo/config.toml](.cargo/config.toml)), so
@@ -180,10 +178,10 @@ xcode-select --install
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 brew install node                  # or the installer from nodejs.org
 
-git clone https://github.com/sentrychris/vigil-collector
-cd vigil-collector
+git clone https://github.com/versyxdigital/vigil
+cd vigil
 cargo build --release
-./target/release/vigil-collector
+./target/release/vigil
 ```
 
 macOS is built and smoke-tested in CI but hasn't been tried on a real Mac
@@ -199,7 +197,7 @@ and minimal containers):
 sudo apt install musl-tools        # provides musl-gcc for the C parts
 rustup target add x86_64-unknown-linux-musl
 cargo build --release --target x86_64-unknown-linux-musl
-# -> target/x86_64-unknown-linux-musl/release/vigil-collector
+# -> target/x86_64-unknown-linux-musl/release/vigil
 ```
 
 **Windows binary from Linux**, using the MinGW toolchain:
@@ -208,7 +206,7 @@ cargo build --release --target x86_64-unknown-linux-musl
 sudo apt install gcc-mingw-w64-x86-64
 rustup target add x86_64-pc-windows-gnu
 cargo build --release --target x86_64-pc-windows-gnu
-# -> target/x86_64-pc-windows-gnu/release/vigil-collector.exe
+# -> target/x86_64-pc-windows-gnu/release/vigil.exe
 ```
 
 The dashboard is plain HTML/JS, so the Linux machine's Node builds it for
@@ -230,9 +228,9 @@ WebView2 SDK) next to the exe.
 ## Running
 
 ```sh
-vigil-collector                                  # localhost:4500
-vigil-collector --address 0.0.0.0 --port 4500    # listen on every interface
-vigil-collector --help
+vigil                                  # localhost:4500
+vigil --address 0.0.0.0 --port 4500    # listen on every interface
+vigil --help
 ```
 
 By default Vigil listens on `localhost:4500`, so only the same
@@ -245,7 +243,7 @@ On first run it logs where the settings file was created, then the
 address it's listening on:
 
 ```text
-[2026-11-11 14:12:47]  INFO Created settings file at /home/you/.vigil-collector/settings.json
+[2026-11-11 14:12:47]  INFO Created settings file at /home/you/.vigil/settings.json
 [2026-11-11 14:12:47]  INFO Listening on http://127.0.0.1:4500
 ```
 
@@ -402,19 +400,22 @@ again. The systemd unit and the launchd agent below both do.
 ### Linux (systemd)
 
 A unit file is included at
-[systemd/vigil-collector.service](systemd/vigil-collector.service).
+[systemd/vigil.service](systemd/vigil.service).
 
 ```sh
-sudo install -m 755 target/release/vigil-collector /usr/local/bin/
-sudo cp systemd/vigil-collector.service /etc/systemd/system/
-sudo nano /etc/systemd/system/vigil-collector.service   # set User= and Group=
+sudo install -m 755 target/release/vigil /usr/local/bin/
+sudo cp systemd/vigil.service /etc/systemd/system/
+sudo nano /etc/systemd/system/vigil.service   # set User= and Group=
 sudo systemctl daemon-reload
-sudo systemctl enable --now vigil-collector
-journalctl -u vigil-collector -f                        # follow the logs
+sudo systemctl enable --now vigil
+journalctl -u vigil -f                        # follow the logs
 ```
 
 The unit listens on `0.0.0.0:4700`; change `ExecStart` to suit. The
 settings file lives in the home folder of the `User=` you chose.
+If you installed `vigil-collector.service`, stop and disable it with
+`sudo systemctl disable --now vigil-collector` before enabling
+`vigil.service`. Carry over the previous unit's user and any local options.
 
 ### Windows (Task Scheduler)
 
@@ -424,13 +425,16 @@ If the taskbar can't take the icon yet when Vigil starts (right after
 signing in, say), Vigil keeps trying every 5 seconds and adds it as soon
 as it can.
 
+When upgrading, point any existing Startup shortcut, scheduled task or
+firewall rule at `vigil.exe`.
+
 To start it at boot, before anyone signs in, register a scheduled task
 that runs it as `SYSTEM`. It isn't a Windows service, and a `SYSTEM` task
 has no tray icon, so `--foreground` keeps it in its own (invisible)
 console. From an **elevated** PowerShell:
 
 ```powershell
-$exe = "C:\Program Files\Vigil\vigil-collector.exe"   # wherever you put it
+$exe = "C:\Program Files\Vigil\vigil.exe"   # wherever you put it
 $action = New-ScheduledTaskAction -Execute $exe -Argument "--foreground --address 0.0.0.0 --port 4500"
 $trigger = New-ScheduledTaskTrigger -AtStartup
 $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) `
@@ -468,19 +472,19 @@ Remove-NetFirewallRule -DisplayName "Vigil"
 
 ### macOS (launchd)
 
-Save this as `~/Library/LaunchAgents/app.vigil.collector.plist`, adjusting
+Save this as `~/Library/LaunchAgents/app.vigil.plist`, adjusting
 the binary path, then run
-`launchctl load ~/Library/LaunchAgents/app.vigil.collector.plist`:
+`launchctl load ~/Library/LaunchAgents/app.vigil.plist`:
 
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>Label</key><string>app.vigil.collector</string>
+  <key>Label</key><string>app.vigil</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/usr/local/bin/vigil-collector</string>
+    <string>/usr/local/bin/vigil</string>
     <string>--address</string><string>0.0.0.0</string>
   </array>
   <key>RunAtLoad</key><true/>
@@ -488,6 +492,10 @@ the binary path, then run
 </dict>
 </plist>
 ```
+
+If upgrading an existing agent, unload it with
+`launchctl unload ~/Library/LaunchAgents/app.vigil.collector.plist` and
+move the old plist out of `LaunchAgents` before loading the new one.
 
 ## Configuration
 
@@ -497,9 +505,14 @@ reported in the log and ignored, so a typo never stops Vigil starting.
 
 | | Linux / macOS | Windows |
 |---|---|---|
-| Settings | `~/.vigil-collector/settings.json` | `%USERPROFILE%\.vigil-collector\settings.json` |
-| Log file | `~/.vigil-collector-logs/app.log` | `%USERPROFILE%\.vigil-collector-logs\app.log` |
-| Window state | - | `%USERPROFILE%\.vigil-collector\window.json` |
+| Settings | `~/.vigil/settings.json` | `%USERPROFILE%\.vigil\settings.json` |
+| Log file | `~/.vigil-logs/app.log` | `%USERPROFILE%\.vigil-logs\app.log` |
+| Window state | - | `%USERPROFILE%\.vigil\window.json` |
+
+On upgrade, Vigil moves `~/.vigil-collector` to `~/.vigil` if the new
+folder does not exist. This carries over settings and Windows window
+state. Previous logs are still available under `~/.vigil-collector-logs`.
+If you set `RUST_LOG`, update any `vigil_collector` targets to `vigil`.
 
 | Key | Default | Description |
 |---|---|---|
@@ -539,7 +552,7 @@ Example:
 
 - `--address` and `--port` override the file at startup, until a different
   one is saved in [Settings](#the-vigil-window).
-- `RUST_LOG` (e.g. `RUST_LOG=vigil_collector=debug`) takes the place of
+- `RUST_LOG` (e.g. `RUST_LOG=vigil=debug`) takes the place of
   `log_level` and `logging_enabled` for the console and the log in
   Settings, and locks the level in Settings. The log file still follows
   `logging_enabled`: while it is off, nothing is written there.
@@ -868,7 +881,7 @@ source in use, and says when it changes.
 cargo fmt                                   # format
 cargo clippy --all-targets -- -D warnings   # lint (warnings are errors in CI)
 cargo test                                  # unit tests
-RUST_LOG=vigil_collector=debug cargo run -- --foreground   # run with debug logging
+RUST_LOG=vigil=debug cargo run -- --foreground   # run with debug logging
 ```
 
 On Windows, keep `--foreground`: a plain `cargo run` hands over to a tray

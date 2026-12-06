@@ -12,8 +12,9 @@ import { config } from "@/config";
         }}</a>
         <span class="footer-sep d-none">·</span>
         <span class="footer-attr d-none">
-          Built by
-          <a class="footer-link" href="https://github.com/sentrychris">Chris</a>
+          <a class="footer-link" href="https://github.com/versyxdigital/vigil">
+            Source on GitHub
+          </a>
         </span>
       </span>
       <span class="footer-meta">

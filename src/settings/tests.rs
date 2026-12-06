@@ -30,7 +30,7 @@ const ABOUT: i32 = 4;
 
 pub(super) fn status(address: &str, port: u16) -> StatusBody {
     StatusBody {
-        version: "0.2.0",
+        version: env!("CARGO_PKG_VERSION"),
         server: Status {
             serving: true,
             listen: Some(format!("{address}:{port}")),
@@ -44,8 +44,8 @@ pub(super) fn status(address: &str, port: u16) -> StatusBody {
         connections: Connections { active: 3, max: 20 },
         uptime_secs: 2 * 86_400 + 4 * 3600 + 12 * 60,
         paths: Paths {
-            settings: r"C:\Users\chris\AppData\Roaming\Vigil\settings.json".into(),
-            log: r"C:\Users\chris\AppData\Roaming\Vigil\logs\vigil.log".into(),
+            settings: r"C:\Users\you\.vigil\settings.json".into(),
+            log: r"C:\Users\you\.vigil-logs\app.log".into(),
         },
         log_level_locked: false,
     }
@@ -74,13 +74,13 @@ pub(super) fn settings() -> Settings {
 /// A made-up stretch of the log, numbered from ``from``.
 pub(super) fn log_lines(from: u64, count: u64) -> Vec<Line> {
     let texts = [
-        " INFO vigil_collector: Vigil 0.2.0 started",
-        " INFO vigil_collector::supervisor: Listening on localhost:4500",
-        "DEBUG vigil_collector::server::ws: A dashboard connected from 127.0.0.1:53122 (1 of 20)",
-        " WARN vigil_collector::server::probes: status.edcs.app took 1840 ms to answer",
-        " INFO vigil_collector::server::control: Settings saved",
-        "ERROR vigil_collector::supervisor: Couldn't listen on 0.0.0.0:80: access denied (os error 10013)",
-        " INFO vigil_collector::supervisor: Listening on localhost:4500",
+        concat!(" INFO vigil: Vigil ", env!("CARGO_PKG_VERSION"), " started"),
+        " INFO vigil::supervisor: Listening on localhost:4500",
+        "DEBUG vigil::server::ws: A dashboard connected from 127.0.0.1:53122 (1 of 20)",
+        " WARN vigil::server::probes: status.edcs.app took 1840 ms to answer",
+        " INFO vigil::server::control: Settings saved",
+        "ERROR vigil::supervisor: Couldn't listen on 0.0.0.0:80: access denied (os error 10013)",
+        " INFO vigil::supervisor: Listening on localhost:4500",
     ];
     (from..from + count)
         .map(|seq| Line {
@@ -491,7 +491,7 @@ fn the_links_on_about_open_in_the_browser() {
     assert_eq!(
         shown.asked(),
         [Request::Link(
-            "https://github.com/sentrychris/vigil-collector".into()
+            "https://github.com/versyxdigital/vigil".into()
         )]
     );
     shown.point(200.0, 300.0);
@@ -510,7 +510,7 @@ fn the_links_on_about_open_in_the_browser() {
 fn quitting_asks_first() {
     let mut shown = Shown::new(420, 520, 1.0, true, ABOUT);
     let before = shown.frame.pixels.clone();
-    shown.click(60.0, 263.0);
+    shown.click(60.0, 245.0);
     shown.save("settings-about-quit");
     assert!(before != shown.frame.pixels, "the picture did not change");
     // Nothing has been asked of Vigil yet.

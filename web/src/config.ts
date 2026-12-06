@@ -1,7 +1,7 @@
 import type { Configuration } from "./interfaces/Configuration";
 import { APP_VERSION } from "./version";
 
-// The dashboard is served by vigil-collector itself, so every request goes
+// The dashboard is served by vigil itself, so every request goes
 // back to the origin that served the page. In development the Vite dev
 // server proxies those paths to a running collector (see vite.config.ts).
 const origin = window.location.origin;

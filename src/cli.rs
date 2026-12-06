@@ -2,7 +2,7 @@ use clap::Parser;
 
 #[derive(Parser, Debug, Clone)]
 #[command(
-    name = "vigil-collector",
+    name = "vigil",
     version,
     about = "Vigil: a system monitoring utility with remote connection capabilities."
 )]

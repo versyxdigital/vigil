@@ -106,7 +106,7 @@ pub(super) fn without_a_graphics_card(second: u32) -> Snapshot {
     let names = [
         ("chrome", 310.0, 2890.0),
         ("Code", 122.0, 1420.0),
-        ("vigil-collector", 0.6, 9.0),
+        ("vigil", 0.6, 9.0),
         ("explorer", 14.0, 212.0),
         ("Discord", 9.0, 498.0),
         ("steam", 6.5, 356.0),

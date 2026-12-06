@@ -245,12 +245,12 @@ fn version_info() -> Vec<u8> {
             "A system monitoring utility with remote connection capabilities.".into(),
         ),
         ("FileVersion", version.clone()),
-        ("InternalName", "vigil-collector".into()),
+        ("InternalName", "vigil".into()),
         (
             "LegalCopyright",
             format!("Copyright \u{a9} {years} {author}"),
         ),
-        ("OriginalFilename", "vigil-collector.exe".into()),
+        ("OriginalFilename", "vigil.exe".into()),
         ("ProductName", "Vigil".into()),
         ("ProductVersion", version.clone()),
     ];

@@ -177,17 +177,11 @@ pub fn is_web_address(url: &str) -> bool {
 pub fn settings_dir() -> PathBuf {
     dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
-        .join(".vigil-collector")
+        .join(".vigil")
 }
 
 pub fn settings_file() -> PathBuf {
     settings_dir().join("settings.json")
-}
-
-fn legacy_settings_dir() -> PathBuf {
-    dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".psmonitor")
 }
 
 /// A message about the settings file, produced before the tracing
@@ -209,13 +203,20 @@ impl Note {
     }
 }
 
-fn migrate_legacy(notes: &mut Vec<Note>) {
-    let new = settings_dir();
-    let old = legacy_settings_dir();
-    if new.exists() || !old.is_dir() {
+/// Move the most recent legacy settings directory into place, including
+/// any saved window state.
+fn migrate_legacy(new: &Path, notes: &mut Vec<Note>) {
+    if new.exists() {
         return;
     }
-    match fs::rename(&old, &new) {
+    let Some(old) = [".vigil-collector", ".psmonitor"]
+        .into_iter()
+        .map(|name| new.with_file_name(name))
+        .find(|path| path.is_dir())
+    else {
+        return;
+    };
+    match fs::rename(&old, new) {
         Ok(()) => notes.push(Note::Info(format!(
             "Migrated settings: {} -> {}",
             old.display(),
@@ -231,17 +232,20 @@ fn migrate_legacy(notes: &mut Vec<Note>) {
 }
 
 /// Read settings, creating the file with defaults on first run (after
-/// moving a ``~/.psmonitor`` folder into place, if there is one). Always
+/// moving a legacy settings folder into place, if there is one). Always
 /// returns *something* — file errors fall through to defaults so the
 /// server never refuses to start because of a malformed config.
 /// ``peek_settings`` reads the file without writing anything.
 pub fn load_settings() -> (Settings, Vec<Note>) {
+    load_settings_at(&settings_dir())
+}
+
+fn load_settings_at(dir: &Path) -> (Settings, Vec<Note>) {
     let mut notes = Vec::new();
-    migrate_legacy(&mut notes);
-    let path = settings_file();
+    migrate_legacy(dir, &mut notes);
+    let path = dir.join("settings.json");
     if !path.exists() {
-        let dir = settings_dir();
-        if let Err(e) = fs::create_dir_all(&dir) {
+        if let Err(e) = fs::create_dir_all(dir) {
             notes.push(Note::Error(format!(
                 "Failed to create settings dir {}: {}",
                 dir.display(),
@@ -549,7 +553,8 @@ mod tests {
     use std::path::PathBuf;
 
     use super::{
-        Settings, WindowPlace, WindowState, is_web_address, peek_settings_at, worth_logging,
+        Settings, WindowPlace, WindowState, is_web_address, load_settings_at, peek_settings_at,
+        worth_logging,
     };
 
     #[test]
@@ -681,6 +686,46 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn upgrading_moves_settings_and_window_state_from_vigil_collector() {
+        let dir = scratch("vigil-collector");
+        let current = dir.join(".vigil");
+        let previous = dir.join(".vigil-collector");
+        let oldest = dir.join(".psmonitor");
+        fs::create_dir(&previous).unwrap();
+        fs::create_dir(&oldest).unwrap();
+        fs::write(previous.join("settings.json"), r#"{"port_number":4702}"#).unwrap();
+        let window = r#"{"port":4703,"light":true}"#;
+        fs::write(previous.join("window.json"), window).unwrap();
+        fs::write(oldest.join("settings.json"), r#"{"port_number":4704}"#).unwrap();
+
+        assert_eq!(load_settings_at(&current).0.port_number, 4702);
+        assert_eq!(
+            fs::read_to_string(current.join("window.json")).unwrap(),
+            window
+        );
+        assert!(!previous.exists());
+        assert_eq!(load_settings_at(&current).0.port_number, 4702);
+        assert!(oldest.join("settings.json").is_file());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upgrading_still_reads_psmonitor_settings() {
+        let dir = scratch("psmonitor");
+        let current = dir.join(".vigil");
+        let previous = dir.join(".psmonitor");
+        fs::create_dir(&previous).unwrap();
+        fs::write(previous.join("settings.json"), r#"{"port_number":4702}"#).unwrap();
+
+        assert_eq!(load_settings_at(&current).0.port_number, 4702);
+        assert!(current.join("settings.json").is_file());
+        assert!(!previous.exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

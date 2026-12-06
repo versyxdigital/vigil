@@ -1,18 +1,18 @@
 [package]
-name = "vigil-collector"
-version = "0.2.0"
+name = "vigil"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.95"
-authors = ["Chris Rowles <christopher.rowles@outlook.com>"]
+authors = ["Chris Rowles <chris@versyx.digital>"]
 license = "MIT"
 description = "Vigil — a system monitoring utility with remote connection capabilities."
 readme = "README.md"
-repository = "https://github.com/sentrychris/vigil-collector"
+repository = "https://github.com/versyxdigital/vigil"
 keywords = ["monitoring", "system", "network", "websocket"]
 categories = ["command-line-utilities"]
 
 [[bin]]
-name = "vigil-collector"
+name = "vigil"
 path = "src/main.rs"
 
 [dependencies]

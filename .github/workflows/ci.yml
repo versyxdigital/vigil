@@ -69,7 +69,7 @@ jobs:
       # payload shape the dashboard expects.
       - name: Smoke test
         run: |
-          bin=target/release/vigil-collector
+          bin=target/release/vigil
           [ -f "$bin.exe" ] && bin="$bin.exe"
           # --foreground: on Windows, stay in this shell instead of the tray.
           "$bin" --foreground --port 4599 &

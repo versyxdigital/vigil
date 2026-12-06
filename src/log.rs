@@ -37,7 +37,7 @@ impl FormatTime for ClassicTimer {
 pub fn log_dir() -> PathBuf {
     dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
-        .join(".vigil-collector-logs")
+        .join(".vigil-logs")
 }
 
 pub fn log_file_path() -> PathBuf {
@@ -220,7 +220,7 @@ impl LogFile {
                 self.written = 0;
             }
             Err(e) => eprintln!(
-                "vigil-collector: file logging disabled, cannot open {}: {e}",
+                "vigil: file logging disabled, cannot open {}: {e}",
                 log_file_path().display()
             ),
         }
@@ -281,10 +281,10 @@ fn directive(level: &str, enabled: bool) -> &'static str {
         return "off";
     }
     match level.to_uppercase().as_str() {
-        "DEBUG" => "vigil_collector=debug",
-        "WARNING" | "WARN" => "vigil_collector=warn",
-        "ERROR" => "vigil_collector=error",
-        _ => "vigil_collector=info",
+        "DEBUG" => "vigil=debug",
+        "WARNING" | "WARN" => "vigil=warn",
+        "ERROR" => "vigil=error",
+        _ => "vigil=info",
     }
 }
 
@@ -306,7 +306,7 @@ pub fn apply(level: &str, enabled: bool) {
     if !control.env_override {
         let filter = EnvFilter::new(directive(level, enabled));
         if let Err(e) = control.filter.modify(|f| *f = filter) {
-            eprintln!("vigil-collector: couldn't change the log level: {e}");
+            eprintln!("vigil: couldn't change the log level: {e}");
         }
     }
 }
@@ -438,9 +438,9 @@ mod tests {
 
     #[test]
     fn directive_follows_the_settings_file() {
-        assert_eq!(directive("debug", true), "vigil_collector=debug");
-        assert_eq!(directive("WARNING", true), "vigil_collector=warn");
-        assert_eq!(directive("nonsense", true), "vigil_collector=info");
+        assert_eq!(directive("debug", true), "vigil=debug");
+        assert_eq!(directive("WARNING", true), "vigil=warn");
+        assert_eq!(directive("nonsense", true), "vigil=info");
         assert_eq!(directive("DEBUG", false), "off");
     }
 }

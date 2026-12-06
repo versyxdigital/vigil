@@ -12,7 +12,7 @@ WebSocket client, a change made in Settings, and shutdown.
 ## Boot
 
 ```
-$ vigil-collector --port 4500
+$ vigil --port 4500
 ```
 
 1. `#[tokio::main(flavor = "current_thread")]` builds a single-threaded
@@ -40,7 +40,7 @@ $ vigil-collector --port 4500
      terminal). It adds `VIGIL_FORCE_COLOR=1` when its own console shows
      colour and `VIGIL_FIND_FREE_PORT=1` when double-clicked. It relays
      the copy's stdout line by line and exits 0 when it reads
-     `vigil-collector:listening` (step 17). If the copy stops first, the
+     `vigil:listening` (step 17). If the copy stops first, the
      launcher shows what it printed (in a message box when
      double-clicked) and exits 1.
 
@@ -53,20 +53,21 @@ $ vigil-collector --port 4500
    the running copy's log. The `_instance` guard holds the mutex until
    `main` returns.
 5. [`config::load_settings()`](../src/config.rs) loads
-   `~/.vigil-collector/settings.json`. A legacy `~/.psmonitor/` folder is
-   renamed forward first, when the new one doesn't exist yet. On first
-   run it writes the file with defaults; on a read or parse failure it
-   falls back to defaults so the server still starts. A UTF-8 byte order
+   `~/.vigil/settings.json`. If the new folder doesn't exist yet, it
+   moves `~/.vigil-collector/` into place first, or `~/.psmonitor/` if
+   that's the only legacy folder. On first run it writes the file with
+   defaults. On a read or parse failure it falls back to defaults so the
+   server still starts. A UTF-8 byte order
    mark is stripped. Anything worth reporting comes back as a list of
    notes, because logging isn't set up yet.
 6. [`log::init`](../src/log.rs) captures the local UTC offset (while the
    process is still single-threaded) and installs the `tracing`
    subscriber:
    - The filter is `RUST_LOG` when that is set and valid. Otherwise it
-     is `vigil_collector=<log_level>`, or `off` when `logging_enabled` is
+     is `vigil=<log_level>`, or `off` when `logging_enabled` is
      false. It sits in a `reload` layer, so
      [`log::apply`](../src/log.rs) can change it later.
-   - It writes to three places: stdout; `~/.vigil-collector-logs/app.log`;
+   - It writes to three places: stdout; `~/.vigil-logs/app.log`;
      and an in-memory buffer of the last 2000 lines, which Settings
      shows. The file is written only while `logging_enabled` is true,
      even when `RUST_LOG` is set. It is opened, and emptied, at start-up
@@ -172,7 +173,7 @@ $ vigil-collector --port 4500
     shutdown future over a `Notify` made for this run
     (`Running.shutdown`). It logs `Listening on http://<addr>` and calls
     `tray::notify_listening`, which in the tray copy prints
-    `vigil-collector:listening` so the launcher can exit. As this comes
+    `vigil:listening` so the launcher can exit. As this comes
     after step 15, the launcher exits only once the tray's window is up
     and the server is listening. The icon may still be on its way if
     the taskbar couldn't take it yet.

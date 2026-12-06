@@ -98,10 +98,11 @@ pub const COLOR_ENV: &str = "VIGIL_FORCE_COLOR";
 const FREE_PORT_ENV: &str = "VIGIL_FIND_FREE_PORT";
 /// Printed by the tray process once it is listening, so the launcher
 /// knows when to exit even with logging turned off. Never shown.
-const READY_LINE: &str = "vigil-collector:listening";
+const READY_LINE: &str = "vigil:listening";
 
 /// Window class of the tray's hidden window. Scripts can find the window
 /// by this name and post a menu command to it (see ``ID_RESTART``).
+/// The class name also lets older Vigil launchers find the running copy.
 const CLASS_NAME: &str = "VigilCollectorTray";
 const ID_RESTART: usize = 1;
 const ID_QUIT: usize = 2;
@@ -122,7 +123,7 @@ const WM_OPEN_DASHBOARD: u32 = WM_APP + 2;
 const WM_SERVER_CHANGED: u32 = WM_APP + 3;
 /// Held by the running copy, whatever its mode. ``Global\`` makes it one
 /// per computer rather than one per signed-in user, so a ``SYSTEM`` task
-/// and a tray icon can't both run.
+/// and a tray icon can't both run. Older Vigil versions claim the same mutex.
 const INSTANCE_MUTEX: &str = "Global\\VigilCollector";
 /// Start of the tray window's title, which is followed by the dashboard
 /// URL so a second copy can say where the running one is.
@@ -250,9 +251,7 @@ pub fn launch(color: bool) -> ! {
     });
     let mut child = match child {
         Ok(child) => child,
-        Err(e) => fail(format!(
-            "vigil-collector: couldn't start in the background: {e}"
-        )),
+        Err(e) => fail(format!("vigil: couldn't start in the background: {e}")),
     };
 
     // stderr carries the odd early warning (a log file that can't be
@@ -290,8 +289,8 @@ pub fn launch(color: bool) -> ! {
     message.push_str(&errors);
     if message.trim().is_empty() {
         message = match status {
-            Ok(s) => format!("vigil-collector stopped during startup ({s})."),
-            Err(e) => format!("vigil-collector stopped during startup: {e}"),
+            Ok(s) => format!("vigil stopped during startup ({s})."),
+            Err(e) => format!("vigil stopped during startup: {e}"),
         };
     }
     if !errors.is_empty() {
@@ -874,7 +873,7 @@ pub(crate) fn load_icon(size: i32) -> HICON {
 ///        Restart
 ///        Quit
 /// ──────────────────────────────────
-///        Vigil v0.2.0                (greyed)
+///        Vigil v<version>            (greyed)
 /// ```
 ///
 /// While the server is stopped the dot is grey, the status line says so,

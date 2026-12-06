@@ -1,6 +1,6 @@
 # Architecture
 
-This document is the canonical map of the Vigil codebase (the `vigil-collector` repository). It
+This document is the canonical map of the Vigil codebase (the `vigil` repository). It
 complements the user-facing summary in [README.md](../README.md#architecture)
 with the contributor-level detail an agent or new maintainer needs to make
 non-trivial changes safely.
@@ -38,7 +38,7 @@ src/
 │                        listener (apply, move_to); publishes Status; run returns an
 │                        error when the server stops by itself and nothing can restart it
 ├── cli.rs               clap flags: --address, --port, --foreground
-├── config.rs            settings.json: load (first-run defaults, ~/.psmonitor migration,
+├── config.rs            settings.json: load (first-run defaults, legacy directory migration,
 │                        BOM), peek_settings (a read that never writes), validate,
 │                        is_web_address, merged, atomic save; MIN_/MAX_PROBE_TIMEOUT;
 │                        window.json (private port, window places, theme, live)
@@ -144,7 +144,7 @@ Cargo.toml               dependencies per platform, the window-on-mingw feature,
 .cargo/config.toml       static C runtime for the Windows MSVC targets
 .github/workflows/ci.yml dashboard checks; fmt, clippy, test and a release build on
                          Linux, Windows and macOS; a smoke test of that binary
-systemd/                 vigil-collector.service, a unit for running it headless on Linux
+systemd/                 vigil.service, a unit for running it headless on Linux
 docs/                    these documents
 ```
 
@@ -341,7 +341,7 @@ the runtime's work:
   `VIGIL_FORCE_COLOR=1` when its own console shows colour, and
   `VIGIL_FIND_FREE_PORT=1` when double-clicked. stdout and stderr are piped.
 - It relays the copy's stdout line by line until the line
-  `vigil-collector:listening`, which the copy prints once the public
+  `vigil:listening`, which the copy prints once the public
   listener is up (and so after the tray has started), then exits 0. If
   stdout closes first, the copy has stopped during startup: the launcher
   prints the copy's stderr (read to the end on a thread of its own) and
@@ -507,7 +507,7 @@ a regression even if tests still pass.
 
 4. **CLI flags override the settings file until the user chooses
    otherwise.** `address` and `port` come from CLI if provided, else from
-   `~/.vigil-collector/settings.json`, and a Restart keeps them. Saving
+   `~/.vigil/settings.json`, and a Restart keeps them. Saving
    an address or port in Settings is the one thing that drops
    the matching flag for the rest of the run
    ([Supervisor::apply](../src/supervisor.rs)); a save the running server
@@ -959,9 +959,9 @@ Windows; under systemd, the `HOME` of the unit's `User=`):
 
 | File | Holds |
 |---|---|
-| `~/.vigil-collector/settings.json` | the settings below |
-| `~/.vigil-collector/window.json` | Windows: where the windows were, the private listener's port, the compact window's theme and live mode |
-| `~/.vigil-collector-logs/app.log` | the log |
+| `~/.vigil/settings.json` | the settings below |
+| `~/.vigil/window.json` | Windows: where the windows were, the private listener's port, the compact window's theme and live mode |
+| `~/.vigil-logs/app.log` | the log |
 | `%LOCALAPPDATA%\Vigil\WebView2` | Windows, builds with the full dashboard's window, once it has been opened: that window's WebView2 profile (its cache, and the page's `localStorage`, kept per origin: the theme and the live/static mode) |
 
 ### settings.json
@@ -979,9 +979,11 @@ Windows; under systemd, the `HOME` of the unit's `User=`):
 
 How it is read ([config.rs](../src/config.rs)):
 
-- At start, `load_settings` moves an old `~/.psmonitor` folder to
-  `~/.vigil-collector` if there is none yet, writes the defaults on first
-  run, and tolerates a UTF-8 byte-order mark (Notepad, PowerShell 5). Every
+- At start, if `~/.vigil` doesn't exist, `load_settings` moves
+  `~/.vigil-collector` into place, falling back to `~/.psmonitor` if the
+  newer legacy folder is absent. It moves the whole folder, including
+  `window.json` on Windows. It writes the defaults on first run and
+  tolerates a UTF-8 byte-order mark (Notepad, PowerShell 5). Every
   key is optional. A file that can't be read or parsed is ignored as a whole
   and the defaults are used, so a typo never stops Vigil starting. Messages
   about it are returned as notes and logged once the tracing subscriber is

@@ -23,7 +23,7 @@ pub struct ProbesResponse {
 
 /// Probe all configured targets concurrently. Settings (probe list +
 /// timeout) are read again on every call so operators can edit
-/// ``~/.vigil-collector/settings.json`` without restarting. The read
+/// ``~/.vigil/settings.json`` without restarting. The read
 /// happens on the blocking pool and never writes the file (see
 /// ``config::peek_settings``). The timeout is applied per request, which
 /// takes precedence over the shared client's.
