@@ -2,14 +2,7 @@
 
 Vigil is a lightweight system monitor. It watches a machine's CPU, GPU,
 memory, disks, network, online services and busiest processes, and takes
-very little from the machine while doing it. On Windows it is a desktop
-application: it lives in the system tray and draws its own small window
-and a Settings window, with no browser inside them. A fuller web
-dashboard is built into the same binary. It opens in a window of its own
-or in any browser, on the same machine or from another one on your
-network, which is how Vigil monitors a machine remotely. On Linux and
-macOS, Vigil runs headless, with no tray or windows, and serves the same
-dashboard and its HTTP and WebSocket API.
+very little from the machine while doing it.
 
 ![the desktop application](./docs/hero-windows.png)
 
