@@ -3,6 +3,8 @@
  * One row of the compact dashboard: what it is on the left, how it has
  * been lately in the middle, what it reads now on the right.
  */
+import type { UsageBand } from "@/utilities/usage";
+
 withDefaults(
   defineProps<{
     title: string;
@@ -10,7 +12,7 @@ withDefaults(
      *  small after the title in whatever room the line has left. */
     name?: string;
     icon?: string;
-    tone?: "blue" | "purple" | "pink" | "amber" | "green" | "cyan" | "red" | "slate";
+    band?: UsageBand;
     /** The reading, already formatted, and its unit. */
     value?: string;
     unit?: string;
@@ -20,7 +22,7 @@ withDefaults(
   {
     name: undefined,
     icon: undefined,
-    tone: "blue",
+    band: undefined,
     value: undefined,
     unit: undefined,
     bar: undefined,
@@ -29,7 +31,7 @@ withDefaults(
 </script>
 
 <template>
-  <section class="compact-card" :class="`tone-${tone}`">
+  <section class="compact-card" :class="band && `usage-${band}`">
     <div class="card-row">
       <div class="card-icon">
         <slot name="icon">
@@ -46,7 +48,7 @@ withDefaults(
       <div v-if="$slots.spark" class="card-spark" :class="{ wide: value === undefined }">
         <slot name="spark" />
       </div>
-      <div v-if="value !== undefined" class="card-value">
+      <div v-if="value !== undefined" class="card-value" :title="band ? `${title} utilisation: ${band}` : undefined">
         <span class="value-number">{{ value }}</span>
         <span v-if="unit" class="value-unit">{{ unit }}</span>
       </div>
@@ -60,6 +62,7 @@ withDefaults(
       aria-valuemin="0"
       aria-valuemax="100"
       :aria-valuenow="Math.round(bar)"
+      :aria-valuetext="band ? `${bar}% · ${band}` : undefined"
     >
       <div class="card-bar-fill" :style="{ width: Math.min(100, Math.max(0, bar)) + '%' }"></div>
     </div>
@@ -68,23 +71,12 @@ withDefaults(
 
 <style scoped>
 .compact-card {
-  --tone: var(--t-blue);
-  --tone-soft: rgba(59, 130, 246, 0.15);
-  --tone-edge: rgba(59, 130, 246, 0.25);
   padding: 7px 10px;
   border-radius: 9px;
   background: var(--c-surface);
   border: 1px solid var(--c-border);
   min-width: 0;
 }
-.tone-purple { --tone: var(--t-purple); --tone-soft: rgba(168, 85, 247, 0.15); --tone-edge: rgba(168, 85, 247, 0.25); }
-.tone-pink   { --tone: var(--t-pink); --tone-soft: rgba(236, 72, 153, 0.15); --tone-edge: rgba(236, 72, 153, 0.25); }
-.tone-amber  { --tone: var(--t-amber); --tone-soft: rgba(245, 158, 11, 0.15); --tone-edge: rgba(245, 158, 11, 0.25); }
-.tone-green  { --tone: var(--t-green); --tone-soft: rgba(16, 185, 129, 0.15); --tone-edge: rgba(16, 185, 129, 0.25); }
-.tone-cyan   { --tone: var(--t-cyan); --tone-soft: rgba(34, 211, 238, 0.14); --tone-edge: rgba(34, 211, 238, 0.25); }
-.tone-red    { --tone: var(--t-red); --tone-soft: rgba(239, 68, 68, 0.15);  --tone-edge: rgba(239, 68, 68, 0.25); }
-.tone-slate  { --tone: var(--t-slate); --tone-soft: rgba(148, 163, 184, 0.12); --tone-edge: rgba(148, 163, 184, 0.2); }
-
 .card-row {
   display: flex;
   align-items: center;
@@ -101,14 +93,14 @@ withDefaults(
   height: 26px;
   border-radius: 7px;
   font-size: 12px;
-  color: var(--tone);
-  background: var(--tone-soft);
-  box-shadow: inset 0 0 0 1px var(--tone-edge);
+  color: var(--text-secondary);
+  background: var(--bg-elevated);
 }
 .card-icon :deep(img) {
   width: 15px;
   height: 15px;
   object-fit: contain;
+  filter: grayscale(1);
 }
 .card-text {
   flex: 1 1 auto;
@@ -182,6 +174,8 @@ withDefaults(
   letter-spacing: -0.01em;
   color: var(--c-text);
 }
+.usage-warning .value-number,
+.usage-critical .value-number { color: var(--usage-tone); }
 .value-unit {
   margin-left: 3px;
   font-size: 10px;
@@ -204,6 +198,6 @@ withDefaults(
 .card-bar-fill {
   height: 100%;
   border-radius: inherit;
-  background: var(--tone);
+  background: var(--usage-tone, var(--accent-ink));
 }
 </style>

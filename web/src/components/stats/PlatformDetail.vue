@@ -50,12 +50,13 @@ const platformLogo = computed(() => {
   width: 20px;
   height: 20px;
   object-fit: contain;
+  filter: grayscale(1);
   flex-shrink: 0;
 }
 .distro {
   font-size: var(--fs-heading);
   font-weight: 400;
-  color: #111827;
+  color: var(--text-primary);
   line-height: 1.2;
   white-space: nowrap;
   overflow: hidden;
@@ -68,7 +69,7 @@ const platformLogo = computed(() => {
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.18em;
-  color: #6b7280;
+  color: var(--text-muted);
   margin-top: 6px;
 }
 .row-label {
@@ -78,7 +79,7 @@ const platformLogo = computed(() => {
 }
 
 .metric-rows {
-  border-top: 1px solid rgba(15, 23, 42, 0.06);
+  border-top: 1px solid var(--border-subtle);
   padding-top: 0.55rem;
   margin-top: 0.55rem;
   display: flex;
@@ -92,9 +93,9 @@ const platformLogo = computed(() => {
   font-size: var(--fs-caption);
   gap: 0.5rem;
 }
-.row-label { color: #6b7280; flex-shrink: 0; }
+.row-label { color: var(--text-muted); flex-shrink: 0; }
 .row-value {
-  color: #1f2937;
+  color: var(--text-secondary);
   font-weight: 600;
   text-align: right;
   overflow: hidden;

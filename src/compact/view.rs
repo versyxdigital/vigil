@@ -10,12 +10,12 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use slint::{
-    Color, ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString,
-    VecModel,
+    ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel,
 };
 
 use super::spark::{self, HISTORY, Scale};
-use crate::native::ui::{Charts, CompactWindow, DiskRow, ProcessRow, ServiceRow};
+use crate::config::UsageBand;
+use crate::native::ui::{Charts, CompactWindow, DiskRow, ProcessRow, ReadingBand, ServiceRow};
 use crate::server::probes::ProbeResult;
 use crate::snapshot::{DiskInfo, Snapshot};
 
@@ -218,12 +218,14 @@ pub fn show(ui: &CompactWindow, snapshot: &Snapshot) {
     ui.set_kernel(or_dash(&snapshot.platform.kernel).into());
     ui.set_uptime(or_dash(&short_uptime(&snapshot.uptime)).into());
 
+    let thresholds = &snapshot.usage_thresholds;
     ui.set_cpu_value(percent(snapshot.cpu.usage).into());
+    ui.set_cpu_band(reading_band(thresholds.cpu.band(snapshot.cpu.usage)));
     ui.set_cpu_name(snapshot.cpu.name.as_str().into());
     ui.set_cpu_detail(cpu_detail(snapshot.cpu.freq, snapshot.cpu.cores).into());
     if snapshot.cpu.temp > 0.0 {
         ui.set_cpu_temperature(format!("{:.0} °C", snapshot.cpu.temp).into());
-        ui.set_cpu_temperature_color(temperature_color(snapshot.cpu.temp));
+        ui.set_cpu_temperature_band(temperature_band(snapshot.cpu.temp));
     } else {
         ui.set_cpu_temperature(SharedString::new());
     }
@@ -232,11 +234,12 @@ pub fn show(ui: &CompactWindow, snapshot: &Snapshot) {
     if let Some(gpu) = &snapshot.gpu {
         let memory = Usage::of(gpu.mem.used, gpu.mem.total, gpu.mem.free);
         ui.set_gpu_value(percent(gpu.usage).into());
+        ui.set_gpu_band(reading_band(thresholds.gpu.band(gpu.usage)));
         ui.set_gpu_name(gpu_model(&gpu.name).into());
         ui.set_gpu_detail(format!("{} / {} {}", memory.used, memory.total, memory.unit).into());
         if gpu.temp > 0.0 {
             ui.set_gpu_temperature(format!("{:.0} °C", gpu.temp).into());
-            ui.set_gpu_temperature_color(temperature_color(gpu.temp));
+            ui.set_gpu_temperature_band(temperature_band(gpu.temp));
         } else {
             ui.set_gpu_temperature(SharedString::new());
         }
@@ -244,6 +247,7 @@ pub fn show(ui: &CompactWindow, snapshot: &Snapshot) {
 
     let memory = Usage::of(snapshot.mem.used, snapshot.mem.total, snapshot.mem.free);
     ui.set_memory_value(percent(snapshot.mem.percent).into());
+    ui.set_memory_band(reading_band(thresholds.memory.band(snapshot.mem.percent)));
     ui.set_memory_name(memory_name(&snapshot.mem.kind, &snapshot.mem.manufacturer).into());
     ui.set_memory_share(snapshot.mem.percent as f32);
     ui.set_memory_detail(
@@ -372,6 +376,7 @@ fn disk_rows(snapshot: &Snapshot) -> Vec<DiskRow> {
             value: percent(share).into(),
             detail: detail.into(),
             share: share as f32,
+            band: reading_band(snapshot.usage_thresholds.disk.band(share)),
             // Nothing to draw for a disk whose reads and writes aren't
             // known.
             series: if io.is_some() { series.index() } else { -1 },
@@ -595,15 +600,23 @@ fn memory_name(kind: &str, manufacturer: &str) -> String {
         .join(" · ")
 }
 
-/// Green to 50 °C, orange to 70, red beyond (the web dashboard's
+fn reading_band(band: UsageBand) -> ReadingBand {
+    match band {
+        UsageBand::Normal => ReadingBand::Normal,
+        UsageBand::Warning => ReadingBand::Warning,
+        UsageBand::Critical => ReadingBand::Critical,
+    }
+}
+
+/// Green to 50 °C, amber to 70, red beyond (the web dashboard's
 /// ``mapTemperatureColor``).
-fn temperature_color(celsius: f64) -> Color {
+fn temperature_band(celsius: f64) -> ReadingBand {
     if celsius > 70.0 {
-        Color::from_rgb_u8(0xff, 0x41, 0x36)
+        ReadingBand::Critical
     } else if celsius > 50.0 {
-        Color::from_rgb_u8(0xff, 0x90, 0x6b)
+        ReadingBand::Warning
     } else {
-        Color::from_rgb_u8(0x41, 0xb8, 0x83)
+        ReadingBand::Normal
     }
 }
 

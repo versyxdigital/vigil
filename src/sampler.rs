@@ -10,6 +10,7 @@ use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, Interval, MissedTickBehavior};
 
+use crate::config::UsageThresholds;
 use crate::metrics;
 use crate::metrics::cpu::Sensors;
 use crate::metrics::disk::{DiskIoPrev, VolumeIoPrev};
@@ -188,6 +189,7 @@ impl SamplerState {
             processes_by_gpu: self.cached_processes_by_gpu.clone(),
             interfaces,
             network_stats,
+            usage_thresholds: UsageThresholds::default(),
         }
     }
 }
@@ -297,6 +299,7 @@ pub struct Sampler {
     /// The tick period. The running loop watches it, so a change applies
     /// to the loop as it is.
     period: watch::Sender<Duration>,
+    usage_thresholds: watch::Sender<UsageThresholds>,
     json: Arc<CachedJson>,
     /// The newest readings as they were taken, for the compact window,
     /// which shows them without a trip through JSON. Also how it hears
@@ -307,11 +310,15 @@ pub struct Sampler {
 }
 
 impl Sampler {
-    pub fn new(interval_secs: f64) -> Self {
+    pub fn new(interval_secs: f64, usage_thresholds: UsageThresholds) -> Self {
         Self {
             period: watch::Sender::new(tick_interval(interval_secs)),
+            usage_thresholds: watch::Sender::new(usage_thresholds),
             json: Arc::new(CachedJson::new()),
-            readings: watch::Sender::new(Arc::new(Snapshot::default())),
+            readings: watch::Sender::new(Arc::new(Snapshot {
+                usage_thresholds,
+                ..Snapshot::default()
+            })),
             stop: Arc::new(Notify::new()),
             handle: None,
         }
@@ -339,18 +346,22 @@ impl Sampler {
         }
 
         let period = self.period.subscribe();
+        let usage_thresholds = self.usage_thresholds.clone();
         let json = self.json.clone();
         let readings = self.readings.clone();
         let stop = self.stop.clone();
+        let publish = move |mut snapshot: Snapshot| {
+            snapshot.usage_thresholds = *usage_thresholds.borrow();
+            json.publish(&snapshot);
+            readings.send_replace(Arc::new(snapshot));
+        };
 
         // Seed once synchronously, so the first client to connect gets a
         // full payload rather than the placeholder ``{}``. Its rates
         // (``network``, ``disk_io``, ``disks[].io``) are still zero: a rate
         // needs an earlier reading, which the first tick has.
         let mut state = Box::new(SamplerState::new()?);
-        let first = state.refresh();
-        json.publish(&first);
-        readings.send_replace(Arc::new(first));
+        publish(state.refresh());
 
         let handle = tokio::spawn(async move {
             let mut clock = Clock::new(period);
@@ -385,8 +396,7 @@ impl Sampler {
                 match join {
                     Ok(Ok((snapshot, returned))) => {
                         state = Some(returned);
-                        json.publish(&snapshot);
-                        readings.send_replace(Arc::new(snapshot));
+                        publish(snapshot);
                     }
                     // Still no state; the next tick tries again.
                     Ok(Err(e)) => tracing::warn!("sampler state rebuild failed: {e}"),
@@ -419,6 +429,11 @@ impl Sampler {
         });
     }
 
+    /// Changes the usage bands for the next snapshot.
+    pub fn set_usage_thresholds(&mut self, thresholds: UsageThresholds) {
+        self.usage_thresholds.send_replace(thresholds);
+    }
+
     pub fn stop(&mut self) {
         self.stop.notify_waiters();
         if let Some(h) = self.handle.take() {
@@ -434,6 +449,8 @@ mod tests {
 
     use tokio::sync::watch;
     use tokio::time::{Instant, timeout};
+
+    use crate::config::UsageThresholds;
 
     use super::{Clock, Sampler, next_tick, tick_interval};
 
@@ -515,7 +532,7 @@ mod tests {
 
     #[test]
     fn only_a_real_change_is_passed_on() {
-        let mut sampler = Sampler::new(1.0);
+        let mut sampler = Sampler::new(1.0, Default::default());
         let mut period = sampler.period.subscribe();
         sampler.set_interval(1.0);
         assert!(!period.has_changed().unwrap());
@@ -531,7 +548,7 @@ mod tests {
     /// The real sampler, reading this machine.
     #[tokio::test]
     async fn a_rate_set_while_stopped_is_the_one_it_starts_at() {
-        let mut sampler = Sampler::new(3600.0);
+        let mut sampler = Sampler::new(3600.0, Default::default());
         sampler.set_interval(0.1);
         assert_eq!(sampler.interval(), Duration::from_millis(100));
         let mut readings = sampler.readings.subscribe();
@@ -545,10 +562,34 @@ mod tests {
         sampler.stop();
     }
 
+    #[tokio::test]
+    async fn threshold_changes_show_in_the_next_snapshot_and_both_system_payloads() {
+        let mut thresholds = UsageThresholds::default();
+        thresholds.cpu.warning = 75.5;
+        let mut sampler = Sampler::new(0.1, thresholds);
+        let mut readings = sampler.readings.subscribe();
+        sampler.start().unwrap();
+        assert_eq!(readings.borrow_and_update().usage_thresholds, thresholds);
+
+        thresholds.disk.critical = 93.0;
+        sampler.set_usage_thresholds(thresholds);
+        assert!(matches!(
+            timeout(PATIENCE, readings.changed()).await,
+            Ok(Ok(()))
+        ));
+        assert_eq!(readings.borrow().usage_thresholds, thresholds);
+        let expected = serde_json::to_value(thresholds).unwrap();
+        for slot in [&sampler.json.http_system, &sampler.json.ws_system] {
+            let payload: serde_json::Value = serde_json::from_slice(&slot.load()).unwrap();
+            assert_eq!(payload["usage_thresholds"], expected);
+        }
+        sampler.stop();
+    }
+
     /// The real sampler, reading this machine.
     #[tokio::test]
     async fn a_new_rate_retimes_the_running_loop_without_starting_it_again() {
-        let mut sampler = Sampler::new(3600.0);
+        let mut sampler = Sampler::new(3600.0, Default::default());
         let mut readings = sampler.readings.subscribe();
         sampler.start().unwrap();
         let seed = readings.borrow_and_update().clone();

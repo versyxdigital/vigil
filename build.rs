@@ -29,6 +29,7 @@ use std::process::Command;
 const WATCH: &[&str] = &[
     "web/src",
     "web/public",
+    "web/logo.svg",
     "web/index.html",
     "web/package.json",
     "web/package-lock.json",

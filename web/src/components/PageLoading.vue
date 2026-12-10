@@ -33,12 +33,8 @@ const loader = useLoadingStore();
   position: fixed;
   inset: 0;
   z-index: 1020;
-  background: #eeeeee;
-}
-body[data-theme="dark"] #loading {
   background: var(--bg-page);
 }
-
 .mask {
   display: flex;
   align-items: center;
@@ -58,17 +54,17 @@ body[data-theme="dark"] #loading {
   border: 2px solid transparent;
 }
 .ring-1 {
-  border-top-color: #34d399;
+  border-top-color: var(--accent-ink);
   animation: spin 1.4s linear infinite;
 }
 .ring-2 {
   inset: 8px;
-  border-right-color: #60a5fa;
+  border-right-color: var(--accent);
   animation: spin 1.8s linear infinite reverse;
 }
 .ring-3 {
   inset: 16px;
-  border-bottom-color: #c084fc;
+  border-bottom-color: var(--accent-compare);
   animation: spin 2.2s linear infinite;
 }
 
@@ -80,11 +76,11 @@ body[data-theme="dark"] #loading {
 .loading-message {
   font-size: var(--fs-body);
   letter-spacing: 0.06em;
-  color: #6b7280;
+  color: var(--text-muted);
   font-weight: 500;
 }
 
-body[data-theme="dark"] .loading-message {
-  color: #8b8d8f;
+@media (prefers-reduced-motion: reduce) {
+  .ring { animation: none; }
 }
 </style>

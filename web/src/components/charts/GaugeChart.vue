@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+import type { UsageBand } from "@/utilities/usage";
 import { tween } from "@/utilities/frame-loop";
 
 const props = defineProps<{
-  id: string;
   title?: string;
   metric: number;
+  band?: UsageBand;
   format: string;
 }>();
 
@@ -43,36 +44,7 @@ watch(
 const pct = computed(() => animatedValue.value / 100);
 const dashOffset = computed(() => ARC_LENGTH * (1 - pct.value));
 
-const palette = computed(() => {
-  const v = animatedValue.value;
-  if (v >= 90)
-    return {
-      primary: "#ef4444",
-      secondary: "#f87171",
-      glow: "rgba(239, 68, 68, 0.55)",
-      label: "Critical",
-    };
-  if (v >= 75)
-    return {
-      primary: "#f59e0b",
-      secondary: "#fbbf24",
-      glow: "rgba(245, 158, 11, 0.5)",
-      label: "Elevated",
-    };
-  if (v >= 50)
-    return {
-      primary: "#22d3ee",
-      secondary: "#67e8f9",
-      glow: "rgba(34, 211, 238, 0.5)",
-      label: "Active",
-    };
-  return {
-    primary: "#10b981",
-    secondary: "#34d399",
-    glow: "rgba(16, 185, 129, 0.5)",
-    label: "Normal",
-  };
-});
+const band = computed(() => props.band ?? "normal");
 
 const endRad = computed(() => {
   const angle = START_ANGLE + ARC_DEGREES * pct.value;
@@ -112,13 +84,12 @@ const ticks = computed(() => {
   return out;
 });
 
-const displayValue = computed(() => Math.round(animatedValue.value));
+const displayValue = computed(() => clamp(props.metric).toFixed(1));
 const formatSuffix = computed(() => props.format.replace("{y}", "").trim());
-const gradId = computed(() => `gauge-grad-${props.id}`);
 </script>
 
 <template>
-  <div class="gauge-wrap">
+  <div class="gauge-wrap" :class="`usage-${band}`">
     <div class="gauge-title" v-if="title">{{ title }}</div>
 
     <div class="gauge-svg-wrap">
@@ -127,13 +98,6 @@ const gradId = computed(() => `gauge-grad-${props.id}`);
         class="gauge-svg"
         preserveAspectRatio="xMidYMid meet"
       >
-        <defs>
-          <linearGradient :id="gradId" x1="0" y1="0" x2="1" y2="1">
-            <stop offset="0%" :stop-color="palette.secondary" />
-            <stop offset="100%" :stop-color="palette.primary" />
-          </linearGradient>
-        </defs>
-
         <line
           v-for="(t, i) in ticks"
           :key="i"
@@ -141,7 +105,7 @@ const gradId = computed(() => `gauge-grad-${props.id}`);
           :y1="t.y1"
           :x2="t.x2"
           :y2="t.y2"
-          :stroke="t.on ? palette.primary : 'currentColor'"
+          :stroke="t.on ? 'var(--usage-tone)' : 'currentColor'"
           :stroke-opacity="t.on ? 0.85 : 0.18"
           stroke-width="1.25"
           stroke-linecap="round"
@@ -159,10 +123,9 @@ const gradId = computed(() => `gauge-grad-${props.id}`);
         <path
           :d="arcPath"
           fill="none"
-          :stroke="`url(#${gradId})`"
+          stroke="var(--usage-tone)"
           :stroke-width="STROKE"
           stroke-linecap="round"
-          :style="{ filter: `drop-shadow(0 0 10px ${palette.glow})` }"
           :stroke-dasharray="`${ARC_LENGTH} ${CIRCUMFERENCE}`"
           :stroke-dashoffset="dashOffset"
           class="gauge-arc"
@@ -173,31 +136,18 @@ const gradId = computed(() => `gauge-grad-${props.id}`);
           :cx="endX"
           :cy="endY"
           :r="STROKE / 2 - 1"
-          fill="#ffffff"
-          :style="{ filter: `drop-shadow(0 0 6px ${palette.primary})` }"
+          fill="var(--usage-tone)"
         />
       </svg>
 
       <div class="gauge-readout">
-        <div
-          class="gauge-value"
-          :style="{
-            color: palette.primary,
-            textShadow: `0 0 18px ${palette.glow}`,
-          }"
-        >
+        <div class="gauge-value">
           {{ displayValue
           }}<span class="gauge-suffix">{{ formatSuffix }}</span>
         </div>
-        <div class="gauge-status" :style="{ color: palette.primary }">
-          <span
-            class="gauge-status-dot"
-            :style="{
-              background: palette.primary,
-              boxShadow: `0 0 8px ${palette.glow}`,
-            }"
-          ></span>
-          {{ palette.label }}
+        <div class="gauge-status">
+          <span class="gauge-status-dot"></span>
+          {{ band }}
         </div>
       </div>
     </div>
@@ -216,7 +166,7 @@ const gradId = computed(() => `gauge-grad-${props.id}`);
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.16em;
-  color: #6b7280;
+  color: var(--text-muted);
   margin-bottom: 0.25rem;
 }
 .gauge-svg-wrap {
@@ -225,7 +175,6 @@ const gradId = computed(() => `gauge-grad-${props.id}`);
   max-width: 240px;
   aspect-ratio: 1 / 1;
   margin: 0 auto;
-  color: #0f172a;
   /* Container query so gauge text scales sensibly when used in compact
      contexts (3 or 4 up inside a col-lg-6 panel) vs full-size standalone. */
   container-type: inline-size;
@@ -236,7 +185,7 @@ const gradId = computed(() => `gauge-grad-${props.id}`);
   overflow: visible;
 }
 .gauge-track {
-  stroke: rgba(15, 23, 42, 0.07);
+  stroke: var(--bg-elevated);
 }
 .gauge-arc {
   transition: stroke 0.3s ease;
@@ -251,14 +200,14 @@ const gradId = computed(() => `gauge-grad-${props.id}`);
   pointer-events: none;
 }
 .gauge-value {
+  color: var(--usage-tone);
   font-family: "Lato", system-ui, sans-serif;
   font-weight: 200;
-  /* Scales with the gauge's own width (5-50% range) so a 140px compact
-     gauge gets ~28px text while a 240px hero gauge still hits ~48px. */
-  font-size: clamp(1.25rem, 22cqi, 3rem);
+  /* Scale to the gauge width, including room for the decimal place. */
+  font-size: clamp(1.05rem, 20cqi, 2.75rem);
   line-height: 1;
   letter-spacing: -0.02em;
-  transition: color 0.3s ease, text-shadow 0.3s ease;
+  transition: color 0.3s ease;
   display: inline-flex;
   align-items: baseline;
 }
@@ -269,6 +218,7 @@ const gradId = computed(() => `gauge-grad-${props.id}`);
   opacity: 0.8;
 }
 .gauge-status {
+  color: var(--usage-tone);
   margin-top: 0.35rem;
   display: flex;
   align-items: center;
@@ -281,6 +231,7 @@ const gradId = computed(() => `gauge-grad-${props.id}`);
   transition: color 0.3s ease;
 }
 .gauge-status-dot {
+  background: currentColor;
   width: 6px;
   height: 6px;
   border-radius: 50%;
@@ -292,8 +243,5 @@ body[data-theme="dark"] .gauge-title {
 }
 body[data-theme="dark"] .gauge-svg-wrap {
   color: #ffffff;
-}
-body[data-theme="dark"] .gauge-track {
-  stroke: rgba(148, 163, 184, 0.13);
 }
 </style>

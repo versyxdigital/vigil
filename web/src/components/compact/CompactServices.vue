@@ -17,7 +17,7 @@ const shown = computed(() =>
 <template>
   <section v-if="state.length > 0" class="compact-panel">
     <button type="button" class="panel-head head-button" :aria-expanded="open" @click="open = !open">
-      <span class="panel-icon tone-red"><font-awesome-icon icon="fa-solid fa-heart-pulse" /></span>
+      <span class="panel-icon"><font-awesome-icon icon="fa-solid fa-heart-pulse" /></span>
       <span class="panel-title">Services</span>
       <span class="count">{{ state.length }}</span>
       <span class="overall" :class="`tone-${overall.tone}`">
@@ -120,7 +120,7 @@ const shown = computed(() =>
 }
 .is-online .dot  { background: var(--c-ok); }
 .is-slow .dot    { background: var(--c-warn); }
-.is-offline .dot { background: var(--c-crit); box-shadow: 0 0 6px var(--c-crit); }
+.is-offline .dot { background: var(--c-crit); }
 .name {
   flex: 1 1 auto;
   min-width: 0;

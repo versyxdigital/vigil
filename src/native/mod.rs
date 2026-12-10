@@ -7,7 +7,6 @@
 //! changes. The layouts are in ``ui/``; this is the part they share.
 //!
 //! - ``surface`` is where Slint paints: a block of pixels in memory.
-//! - ``backdrop`` paints the page behind a window's cards.
 //! - ``bar`` says which part of a window the pointer is over.
 //! - ``keys`` turns Windows' key presses into Slint's.
 //! - ``clipboard`` is what Copy and Paste in a text field use.
@@ -16,7 +15,6 @@
 //! Only Windows opens the windows, but everything except ``shell`` builds
 //! and is tested on every platform: the tests draw them into pictures.
 
-pub mod backdrop;
 pub mod bar;
 pub mod clipboard;
 pub mod keys;
@@ -29,29 +27,6 @@ pub mod shell;
 #[allow(clippy::all, unreachable_pub, dead_code)]
 pub mod ui {
     slint::include_modules!();
-}
-
-use slint::{ComponentHandle, Global, Image, Rgb8Pixel, SharedPixelBuffer};
-
-/// Paints the page behind a window's cards, for a window ``width`` by
-/// ``height`` real pixels at ``scale`` of them to a layout pixel, in the
-/// theme the layout is in. Call when any of those changes.
-pub fn paint_page<'a, T>(ui: &'a T, width: u32, height: u32, scale: f32)
-where
-    T: ComponentHandle,
-    ui::Theme<'a>: Global<'a, T>,
-    ui::Page<'a>: Global<'a, T>,
-{
-    let dark = ui.global::<ui::Theme>().get_dark();
-    let picture = backdrop::paint(width, height, scale, dark);
-    let page = if picture.is_empty() {
-        Image::default()
-    } else {
-        Image::from_rgb8(SharedPixelBuffer::<Rgb8Pixel>::clone_from_slice(
-            &picture, width, height,
-        ))
-    };
-    ui.global::<ui::Page>().set_picture(page);
 }
 
 /// Saves a window's picture as ``name``.png in the folder

@@ -32,7 +32,7 @@ const segments = computed<Slice[]>(() => {
   const top = arr.slice(0, 6);
   const rest = arr.slice(6);
   const otherTotal = rest.reduce((s, x) => s + x.y, 0);
-  return [...top, { name: "Other", color: "#94a3b8", y: otherTotal }];
+  return [...top, { name: "Other", color: "#71717a", y: otherTotal }];
 });
 
 const total = computed(() =>
@@ -75,14 +75,6 @@ watch(
   () => runIntro(),
 );
 
-const hexToRgba = (hex: string, alpha: number) => {
-  const h = (hex || "#888888").replace("#", "");
-  const full = h.length === 3 ? h.split("").map((c) => c + c).join("") : h;
-  const v = parseInt(full, 16);
-  return `rgba(${(v >> 16) & 255},${(v >> 8) & 255},${v & 255},${alpha})`;
-};
-
-// Process memory arrives in MiB; larger values step up to GiB / TiB.
 const fmt = (n: number) => {
   const f = formatSize(n, "MiB");
   if (f.unit === "MiB") return n.toFixed(0) + " MiB";
@@ -127,7 +119,6 @@ const activeArc = computed(
             :stroke-dasharray="`${a.segLength * progress} ${CIRCUMFERENCE}`"
             :stroke-dashoffset="a.dashOffset"
             :style="{
-              filter: `drop-shadow(0 0 6px ${hexToRgba(a.color, 0.55)})`,
               opacity: hovered && hovered !== a.name ? 0.32 : 1,
               transition: 'opacity 0.2s ease',
             }"
@@ -144,14 +135,6 @@ const activeArc = computed(
         </div>
         <div
           class="donut-center-value"
-          :style="
-            activeArc
-              ? {
-                  color: activeArc.color,
-                  textShadow: `0 0 14px ${hexToRgba(activeArc.color, 0.55)}`,
-                }
-              : {}
-          "
         >
           {{ activeArc ? fmt(activeArc.y) : fmt(total) }}
         </div>
@@ -178,7 +161,6 @@ const activeArc = computed(
           class="legend-dot"
           :style="{
             background: a.color,
-            boxShadow: `0 0 6px ${hexToRgba(a.color, 0.55)}`,
           }"
         ></span>
         <span class="legend-name" :title="a.name">{{ a.name }}</span>
@@ -208,7 +190,7 @@ const activeArc = computed(
   overflow: visible;
 }
 .donut-track {
-  stroke: rgba(15, 23, 42, 0.06);
+  stroke: var(--bg-elevated);
 }
 .donut-arc {
   cursor: pointer;
@@ -228,7 +210,7 @@ const activeArc = computed(
   font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.18em;
-  color: #94a3b8;
+  color: var(--text-muted);
   max-width: 9rem;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -239,7 +221,7 @@ const activeArc = computed(
   font-weight: 200;
   font-size: 1.55rem;
   line-height: 1.1;
-  color: #0f172a;
+  color: var(--text-primary);
   letter-spacing: -0.02em;
   font-variant-numeric: tabular-nums;
   margin-top: 0.1rem;
@@ -248,7 +230,7 @@ const activeArc = computed(
 .donut-center-sub {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 0.65rem;
-  color: #94a3b8;
+  color: var(--text-muted);
   letter-spacing: 0.08em;
   margin-top: 0.15rem;
 }
@@ -275,7 +257,7 @@ const activeArc = computed(
 }
 .legend-item:hover,
 .legend-item.active {
-  background: rgba(15, 23, 42, 0.04);
+  background: var(--bg-elevated);
 }
 .legend-item.dimmed {
   opacity: 0.45;
@@ -290,7 +272,7 @@ const activeArc = computed(
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.08em;
-  color: #475569;
+  color: var(--text-secondary);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -299,11 +281,11 @@ const activeArc = computed(
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-variant-numeric: tabular-nums;
   font-size: 0.7rem;
-  color: #64748b;
+  color: var(--text-muted);
 }
 
 body[data-theme="dark"] .donut-track {
-  stroke: rgba(148, 163, 184, 0.1);
+  stroke: var(--bg-elevated);
 }
 body[data-theme="dark"] .donut-center-label,
 body[data-theme="dark"] .donut-center-sub {
@@ -320,6 +302,6 @@ body[data-theme="dark"] .legend-pct {
 }
 body[data-theme="dark"] .legend-item:hover,
 body[data-theme="dark"] .legend-item.active {
-  background: rgba(148, 163, 184, 0.08);
+  background: var(--bg-elevated);
 }
 </style>

@@ -13,37 +13,11 @@ body {
   height: 100%;
 }
 
-/* The light theme is the default; dark.scss replaces these. It is kept a
-   step below white on purpose: a cool grey page under off-white panels,
-   slate text instead of black, and dark bars a shade lighter than in the
-   dark theme, so no large area is pure white and no edge runs from
-   near-black straight to white. */
 body {
-  --page: #e1e6ed;
-  --surface: #e9edf3;
-  --surface-glass: rgba(240, 243, 248, 0.74);
-  --surface-edge: rgba(255, 255, 255, 0.55);
-  --header-grad: linear-gradient(135deg, #1c2638 0%, #2d3b51 100%);
-
   font-family: "Montserrat", "Open Sans", sans-serif;
-  background: var(--page);
-  color: #1e293b;
+  background: var(--bg-page);
+  color: var(--text-primary);
   position: relative;
-}
-
-/* Ambient glow gradient — soft blobs in the dashboard accent tones, fixed to
-   the viewport so it doesn't scroll with content. Sits behind everything. */
-body::before {
-  content: "";
-  position: fixed;
-  inset: 0;
-  z-index: -1;
-  pointer-events: none;
-  background:
-    radial-gradient(900px circle at 12% 8%,  rgba(96, 165, 250, 0.16), transparent 65%),
-    radial-gradient(800px circle at 88% 22%, rgba(167, 139, 250, 0.13), transparent 65%),
-    radial-gradient(1000px circle at 55% 110%, rgba(34, 211, 238, 0.12), transparent 65%),
-    radial-gradient(700px circle at 30% 85%, rgba(16, 185, 129, 0.07), transparent 60%);
 }
 
 #app {
@@ -104,14 +78,6 @@ html.vigil-compact ::-webkit-scrollbar-thumb {
 /* ─── Scrollbars ──────────────────────────────────────────────────────────
    Slim, rounded and in the theme's own tones, with no visible track, for
    the page and for every scrolling panel inside it. */
-:root {
-  --scroll-thumb: rgba(15, 23, 42, 0.22);
-  --scroll-thumb-hover: rgba(15, 23, 42, 0.4);
-}
-body[data-theme="dark"] {
-  --scroll-thumb: rgba(148, 163, 184, 0.24);
-  --scroll-thumb-hover: rgba(148, 163, 184, 0.45);
-}
 ::-webkit-scrollbar {
   width: 12px;
   height: 12px;
@@ -203,32 +169,13 @@ h2.header {
   letter-spacing: 0.01em;
 }
 
-/* Shared "panel" card chrome used by every dashboard section. The header
-   itself is rendered by <SectionHeader/>; this just gives consistent
-   rounding, body padding, and dark-theme fallbacks to anything that opts
-   into the .panel-card class. */
+/* The panel and its header share a quiet, solid surface. */
 .panel-card {
-  border-radius: 14px !important;
+  border-radius: 12px !important;
   overflow: hidden;
-  background: var(--surface-glass) !important;
-  border: 1px solid var(--surface-edge) !important;
-  /* No backdrop-filter here. The only thing behind a panel is the page's
-     soft gradient, which looks the same blurred as not, and a blurred
-     backdrop is worked out again for the whole panel whenever anything
-     inside it moves: every frame of every chart. */
-  box-shadow:
-    0 1px 0 rgba(255, 255, 255, 0.5) inset,
-    0 8px 24px -8px rgba(15, 23, 42, 0.16),
-    0 24px 48px -16px rgba(15, 23, 42, 0.16) !important;
-  transition: transform 0.25s ease, box-shadow 0.25s ease,
-    border-color 0.25s ease;
-}
-.panel-card:hover {
-  transform: translateY(-2px);
-  box-shadow:
-    0 1px 0 rgba(255, 255, 255, 0.5) inset,
-    0 12px 32px -10px rgba(15, 23, 42, 0.22),
-    0 32px 64px -20px rgba(15, 23, 42, 0.22) !important;
+  background: var(--bg-surface) !important;
+  border: 1px solid var(--border-default) !important;
+  box-shadow: none !important;
 }
 .panel-card .panel-body {
   padding: 0.85rem 1rem 0.95rem;
@@ -248,24 +195,6 @@ h2.header {
   flex: 1 1 auto;
   min-height: 0;
 }
-body[data-theme="dark"] .panel-card {
-  background: rgba(15, 23, 42, 0.55) !important;
-  border: 1px solid rgba(148, 163, 184, 0.14) !important;
-  box-shadow:
-    0 1px 0 rgba(255, 255, 255, 0.04) inset,
-    0 8px 24px -8px rgba(0, 0, 0, 0.55),
-    0 28px 56px -18px rgba(0, 0, 0, 0.6),
-    0 0 0 1px rgba(96, 165, 250, 0.05) !important;
-}
-body[data-theme="dark"] .panel-card:hover {
-  border-color: rgba(96, 165, 250, 0.28) !important;
-  box-shadow:
-    0 1px 0 rgba(255, 255, 255, 0.05) inset,
-    0 12px 32px -10px rgba(0, 0, 0, 0.65),
-    0 36px 72px -20px rgba(0, 0, 0, 0.7),
-    0 0 24px -4px rgba(96, 165, 250, 0.18) !important;
-}
-
 /* Tighten container gutters on mobile so cards don't crowd the edge */
 @media (max-width: 575.98px) {
   .container,
@@ -278,10 +207,7 @@ body[data-theme="dark"] .panel-card:hover {
   font-weight: 400;
   text-transform: uppercase;
   letter-spacing: 0.22em;
-  color: #6b7280;
-}
-body[data-theme="dark"] .eyebrow {
-  color: #8b8d8f;
+  color: var(--text-muted);
 }
 
 svg.d3-svg {
@@ -292,7 +218,7 @@ svg.d3-svg {
   width: 100%;
   height: 100%;
   overflow: visible;
-  background: var(--surface);
+  background: transparent;
 }
 
 /* The dashboard fades in once it has data (<Transition name="fade"> in
@@ -307,26 +233,41 @@ svg.d3-svg {
   opacity: 0;
 }
 
+.form-check-input {
+  background-color: var(--bg-input);
+  border-color: var(--border-control);
+}
 .form-check-input:checked {
-  background-color: #595a5c;
-  border-color: #707172;
+  background-color: var(--accent);
+  border-color: var(--accent);
 }
 
 .axis path,
 .axis line {
   fill: none;
-  stroke: grey;
+  stroke: var(--border-control);
   stroke-width: 1;
   shape-rendering: crispEdges;
+  opacity: 0.4;
 }
 
-.axis path,
-.axis line {
-  fill: none;
-  stroke: black;
-  opacity: 0.2;
+.axis text,
+.tick text { fill: var(--text-muted); }
+
+.text-muted { color: var(--text-muted) !important; }
+
+:where(button, a, input, select, textarea):focus-visible {
+  outline: 2px solid var(--accent-ink);
+  outline-offset: 2px;
 }
 
-.text-muted {
-  color: rgb(127 127 127 / 75%) !important;
+.usage-normal { --usage-tone: var(--accent-ink); }
+.usage-warning { --usage-tone: var(--status-warn); }
+.usage-critical { --usage-tone: var(--status-crit); }
+.usage-warning .metric-value,
+.usage-critical .metric-value { color: var(--usage-tone) !important; }
+
+@media (prefers-reduced-motion: reduce) {
+  .fade-enter-active,
+  .fade-leave-active { transition: none; }
 }

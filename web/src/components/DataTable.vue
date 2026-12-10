@@ -156,15 +156,15 @@ const verticalData = computed(() => {
    aren't defined. Spacing follows Bootstrap's table-sm rhythm — keep as-is. */
 .data-table {
   --bs-table-bg: transparent;
-  --bs-table-color: var(--text-primary, #1f2937);
-  --bs-table-striped-bg: rgba(148, 163, 184, 0.05);
-  --bs-table-striped-color: var(--text-primary, #1f2937);
-  --bs-table-border-color: var(--border-subtle, rgba(148, 163, 184, 0.1));
+  --bs-table-color: var(--text-primary);
+  --bs-table-striped-bg: var(--bg-elevated);
+  --bs-table-striped-color: var(--text-primary);
+  --bs-table-border-color: var(--border-subtle);
 
   margin-bottom: 0;
   font-family: "Lato", system-ui, -apple-system, "Segoe UI", sans-serif;
   font-size: var(--fs-body);
-  color: var(--text-primary, #1f2937);
+  color: var(--text-primary);
   border-collapse: separate;
   border-spacing: 0;
 }
@@ -175,9 +175,9 @@ const verticalData = computed(() => {
   font-weight: 600;
   letter-spacing: 0.16em;
   text-transform: uppercase;
-  color: var(--text-muted, #6b7280);
+  color: var(--text-muted);
   background: transparent;
-  border-bottom: 1px solid var(--border-accent, rgba(96, 165, 250, 0.22));
+  border-bottom: 1px solid var(--border-accent);
   white-space: nowrap;
   user-select: none;
   vertical-align: middle;
@@ -187,26 +187,26 @@ const verticalData = computed(() => {
   transition: color 0.15s ease;
 }
 .data-table thead th.cursor-pointer:hover {
-  color: var(--accent-blue, #2563eb);
+  color: var(--accent-ink);
 }
 
 .data-table thead th .indicators {
   display: inline-block;
   width: 0.7em;
-  color: var(--text-dim, #94a3b8);
+  color: var(--text-dim);
   opacity: 0.45;
   transition: color 0.15s ease, opacity 0.15s ease;
 }
 .data-table thead th .indicators .active {
-  color: var(--accent-blue, #2563eb);
+  color: var(--accent-ink);
   opacity: 1;
 }
 
 .data-table tbody td {
   vertical-align: middle;
   border-bottom: 1px solid
-    var(--border-subtle, rgba(148, 163, 184, 0.08));
-  color: var(--text-primary, #1f2937);
+    var(--border-subtle);
+  color: var(--text-primary);
 }
 .data-table tbody tr:last-child td {
   border-bottom: none;
@@ -216,8 +216,8 @@ const verticalData = computed(() => {
   transition: background 0.12s ease;
 }
 .data-table tbody tr:hover td {
-  background: rgba(96, 165, 250, 0.07);
-  color: var(--text-primary, #0f172a);
+  background: var(--accent-muted);
+  color: var(--text-primary);
 }
 
 /* Numeric cells: IBM Plex Mono with tabular figures (brand rule #6) */
@@ -227,7 +227,7 @@ const verticalData = computed(() => {
   font-variant-numeric: tabular-nums;
   font-feature-settings: "tnum";
   font-size: var(--fs-caption);
-  color: var(--text-secondary, #475569);
+  color: var(--text-secondary);
   white-space: nowrap;
 }
 
@@ -238,7 +238,7 @@ const verticalData = computed(() => {
   font-weight: 600;
   letter-spacing: 0.16em;
   text-transform: uppercase;
-  color: var(--text-muted, #6b7280);
+  color: var(--text-muted);
   border: none;
   white-space: nowrap;
   width: 1%;

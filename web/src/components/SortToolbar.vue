@@ -101,7 +101,7 @@ function pick(opt: SortOption): void {
   font-weight: 700;
   letter-spacing: 0.22em;
   text-transform: uppercase;
-  color: #94a3b8;
+  color: var(--text-muted);
   margin-right: 0.15rem;
   user-select: none;
 }
@@ -112,9 +112,9 @@ function pick(opt: SortOption): void {
   gap: 0.3rem;
   padding: 0.28rem 0.6rem;
   border-radius: 6px;
-  background: rgba(255, 255, 255, 0.04);
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  color: #cbd5e1;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  color: var(--text-secondary);
   cursor: pointer;
   font-family: "IBM Plex Sans", "Inter", system-ui, sans-serif;
   font-size: 0.7rem;
@@ -125,22 +125,22 @@ function pick(opt: SortOption): void {
   transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
 }
 .st-btn:hover {
-  background: rgba(255, 255, 255, 0.07);
-  border-color: rgba(96, 165, 250, 0.32);
-  color: #f1f5f9;
+  background: var(--bg-hover);
+  border-color: var(--border-accent);
+  color: var(--text-primary);
 }
 .st-btn:focus-visible {
-  outline: 2px solid #60a5fa;
+  outline: 2px solid var(--accent-ink);
   outline-offset: 2px;
 }
 .st-btn.is-active {
-  background: rgba(96, 165, 250, 0.16);
-  border-color: rgba(96, 165, 250, 0.55);
-  color: #60a5fa;
+  background: var(--accent-muted);
+  border-color: var(--border-accent);
+  color: var(--accent-ink);
 }
 .st-btn.is-active:hover {
-  background: rgba(96, 165, 250, 0.22);
-  color: #93c5fd;
+  background: var(--accent-muted);
+  color: var(--accent-ink);
 }
 
 .st-label { line-height: 1; }

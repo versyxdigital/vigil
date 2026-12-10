@@ -129,10 +129,12 @@ new `VITE_CONNECTION_TYPE` take effect. This switch is the page's own: the
 live switch in Vigil's Settings window changes only the compact window
 that Vigil draws itself.
 
-The chip in the navbar shows where the data stands: LIVE while readings
-arrive, CONNECTING before the first one, RECONNECTING after the live feed
-failed or was lost, STATIC in static mode, and OFFLINE when the last
-static read failed.
+The browser navbar labels the data status. The window title bar shows a
+coloured dot with the same status available to assistive technology and
+described in a tooltip. The states are LIVE while readings arrive,
+CONNECTING before the first one, RECONNECTING after the live feed failed
+or was lost, STATIC in static mode, and OFFLINE when the last static
+read failed.
 
 The page reconnects by itself. When the WebSocket closes or can't open,
 for example while you restart Vigil, or no reading has come for a while

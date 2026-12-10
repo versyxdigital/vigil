@@ -4,7 +4,7 @@ Vigil is a lightweight system monitor. It watches a machine's CPU, GPU,
 memory, disks, network, online services and busiest processes, and takes
 very little from the machine while doing it.
 
-![the desktop application](./docs/hero-windows.png)
+![Vigil’s compact dashboard with Settings open to Logs in the foreground](./docs/hero-windows.png)
 
 ## Contents
 
@@ -332,11 +332,10 @@ Vigil draws this window itself. There is no browser in it: the layout is
 written in [Slint](https://slint.dev) and painted on the processor, only
 when a reading changes, into an ordinary window. Minimised, it draws
 nothing. It has no separate title bar. Its top bar is the title bar: drag
-it to move the window. In the bar, a badge reads **LIVE** (green) while
-the window follows every reading, or **STATIC** (amber) while it is
-brought up to date every 30 seconds; the switch for it is in Settings,
-under **Connections**. The moon beside the gear changes between the dark
-and light themes. Closing the window leaves Vigil running in the tray.
+it to move the window. Under **Connections** in Settings, **Live readings**
+chooses between following each reading and updating every 30 seconds.
+The moon beside the gear changes between the dark and light themes.
+Closing the window leaves Vigil running in the tray.
 It reopens where it was last closed, at the size it was, in the theme it
 was.
 
@@ -513,6 +512,7 @@ If you set `RUST_LOG`, update any `vigil_collector` targets to `vigil`.
 | `port_number` | `4500` | HTTP listen port |
 | `max_ws_connections` | `20` | Cap on concurrent WebSocket clients of the server. The full dashboard's own window has a separate cap of 8 |
 | `ws_push_interval` | `1.0` | Seconds between readings, and between WebSocket frames |
+| `usage_thresholds` | CPU, memory and disk 80% / 95%, GPU 85% / 95% | `warning` and `critical` utilisation percentages for `cpu`, `gpu`, `memory` and `disk`. The disk thresholds apply to every partition |
 | `probes` | `[ ... ]` | List of `{name, url}` entries checked by `/probes`. The defaults check `https://edcs.app` and `https://api.edcs.app` |
 | `probe_timeout` | `5.0` | HTTP timeout for each request a check sends, seconds. A check whose `HEAD` is answered with 405 sends a `GET` with its own timeout, so it can take up to twice this |
 | `logging_enabled` | `true` | Logging on or off: the console, the log file and the log in Settings |
@@ -524,11 +524,19 @@ of 0.1 to 120 seconds, and up to 50 checks, each with a name and an
 address starting `http://` or `https://`, in any letter case. A file
 edited by hand isn't checked like that: Vigil keeps the interval between
 0.1 seconds and a day, and the check timeout between 0.1 and 120
-seconds, and uses everything else as written. But a save from Settings
+seconds. It also defaults any invalid utilisation threshold pair.
+A save from Settings
 checks the whole file with the change laid over it, so while the file
 holds a value Settings wouldn't accept, every save there is refused with
 that value's error, even a save of something else, until the value is
 put right.
+
+The dashboard and compact window use violet for normal utilisation,
+amber for warning and red for critical. A reading reaches a band at its
+threshold. To adjust it, edit `usage_thresholds` in the settings file and
+restart Vigil, or use **Restart** from the tray or Settings. Each pair
+must satisfy `0 < warning < critical <= 100`. Missing values take the
+defaults for that metric.
 
 Example:
 
@@ -537,6 +545,9 @@ Example:
   "address": "0.0.0.0",
   "port_number": 4500,
   "ws_push_interval": 1.0,
+  "usage_thresholds": {
+    "disk": { "warning": 85, "critical": 95 }
+  },
   "probes": [
     { "name": "my site", "url": "https://example.com" }
   ]
@@ -615,6 +626,7 @@ two differences: its frames leave out `user` and `platform`, and carry
 
 | Field | Type | Description |
 |---|---|---|
+| `usage_thresholds` | object | The configured warning and critical utilisation percentages for `cpu`, `gpu`, `memory` and `disk` |
 | `cpu.name` | string | Processor model, tidied: `"Intel Core i7-11700"` (`""` if it doesn't say) |
 | `cpu.usage` | number | CPU utilization, % |
 | `cpu.temp` | number | CPU temperature, °C: the package sensor where Vigil finds one, else the best other reading it has (see [Platform notes](#platform-notes)). The integer `0` if there is none |

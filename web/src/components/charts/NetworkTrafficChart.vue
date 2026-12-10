@@ -11,16 +11,8 @@ const props = defineProps<{
   tx: number;
 }>();
 
-const RX_TONE = {
-  primary: "#22d3ee",
-  secondary: "#67e8f9",
-  glow: "rgba(34, 211, 238, 0.55)",
-};
-const TX_TONE = {
-  primary: "#f43f5e",
-  secondary: "#fb7185",
-  glow: "rgba(244, 63, 94, 0.55)",
-};
+const RX_TONE = "var(--accent-ink)";
+const TX_TONE = "var(--accent-compare)";
 
 const KB = 1024;
 const MB = 1024 * 1024;
@@ -58,43 +50,22 @@ const draw = () => {
   rxData = [];
   txData = [];
 
-  const margin = { top: 10, bottom: 28, left: 54, right: 10 };
+  const margin = { top: 48, bottom: 28, left: 54, right: 10 };
   const width = resizeState.dimensions.width - margin.left - margin.right;
   const height = resizeState.dimensions.height - margin.top - margin.bottom;
   if (width <= 0 || height <= 0) return;
 
   const defs = svg.append("defs");
 
-  const makeStrokeGrad = (id: string, t: typeof RX_TONE) => {
-    const g = defs
-      .append("linearGradient")
-      .attr("id", id)
-      .attr("x1", "0").attr("y1", "0").attr("x2", "1").attr("y2", "0");
-    g.append("stop").attr("offset", "0%").attr("stop-color", t.secondary);
-    g.append("stop").attr("offset", "100%").attr("stop-color", t.primary);
-  };
-  const makeAreaGrad = (id: string, t: typeof RX_TONE) => {
+  const makeAreaGrad = (id: string, colour: string) => {
     const g = defs
       .append("linearGradient")
       .attr("id", id)
       .attr("x1", "0").attr("y1", "0").attr("x2", "0").attr("y2", "1");
-    g.append("stop").attr("offset", "0%").attr("stop-color", t.primary).attr("stop-opacity", 0.28);
-    g.append("stop").attr("offset", "100%").attr("stop-color", t.primary).attr("stop-opacity", 0);
+    g.append("stop").attr("offset", "0%").attr("stop-color", colour).attr("stop-opacity", 0.16);
+    g.append("stop").attr("offset", "100%").attr("stop-color", colour).attr("stop-opacity", 0);
   };
-  makeStrokeGrad(`${uid}-rx-stroke`, RX_TONE);
-  makeStrokeGrad(`${uid}-tx-stroke`, TX_TONE);
   makeAreaGrad(`${uid}-rx-area`, RX_TONE);
-  makeAreaGrad(`${uid}-tx-area`, TX_TONE);
-
-  const filter = defs
-    .append("filter")
-    .attr("id", `${uid}-glow`)
-    .attr("x", "-50%").attr("y", "-50%")
-    .attr("width", "200%").attr("height", "200%");
-  filter.append("feGaussianBlur").attr("stdDeviation", "3").attr("result", "blur");
-  const merge = filter.append("feMerge");
-  merge.append("feMergeNode").attr("in", "blur");
-  merge.append("feMergeNode").attr("in", "SourceGraphic");
 
   defs
     .append("clipPath")
@@ -193,24 +164,22 @@ const draw = () => {
     .attr("clip-path", `url(#${uid}-clip)`);
 
   const rxArea = paths.append("path").attr("fill", `url(#${uid}-rx-area)`);
-  const txArea = paths.append("path").attr("fill", `url(#${uid}-tx-area)`);
 
   const rxLine = paths
     .append("path")
     .attr("fill", "none")
-    .attr("stroke", `url(#${uid}-rx-stroke)`)
-    .attr("stroke-width", 2.25)
+    .attr("stroke", RX_TONE)
+    .attr("stroke-width", 2)
     .attr("stroke-linecap", "round")
-    .attr("stroke-linejoin", "round")
-    .attr("filter", `url(#${uid}-glow)`);
+    .attr("stroke-linejoin", "round");
   const txLine = paths
     .append("path")
     .attr("fill", "none")
-    .attr("stroke", `url(#${uid}-tx-stroke)`)
-    .attr("stroke-width", 2.25)
+    .attr("stroke", TX_TONE)
+    .attr("stroke-dasharray", "4 4")
+    .attr("stroke-width", 2)
     .attr("stroke-linecap", "round")
-    .attr("stroke-linejoin", "round")
-    .attr("filter", `url(#${uid}-glow)`);
+    .attr("stroke-linejoin", "round");
 
   const sample = () => {
     const now = Date.now();
@@ -258,8 +227,7 @@ const draw = () => {
     }
     if (txd.length >= 2) {
       txLine.attr("d", line(txd));
-      txArea.attr("d", area(txd));
-    }
+      }
 
     renderXAxis(now);
   };
@@ -286,7 +254,7 @@ onUnmounted(teardown);
     <div class="net-readout">
       <span
         class="net-readout-row"
-        :style="{ color: RX_TONE.primary, textShadow: `0 0 14px ${RX_TONE.glow}` }"
+        :style="{ color: RX_TONE }"
       >
         <font-awesome-icon icon="fa-solid fa-arrow-down" class="arrow" aria-hidden="true" />
         <span class="label">IN</span>
@@ -295,7 +263,7 @@ onUnmounted(teardown);
       </span>
       <span
         class="net-readout-row"
-        :style="{ color: TX_TONE.primary, textShadow: `0 0 14px ${TX_TONE.glow}` }"
+        :style="{ color: TX_TONE }"
       >
         <font-awesome-icon icon="fa-solid fa-arrow-up" class="arrow" aria-hidden="true" />
         <span class="label">OUT</span>
@@ -365,19 +333,19 @@ onUnmounted(teardown);
 
 :deep(.rt-axis path.domain) { stroke: none; }
 :deep(.rt-axis line) {
-  stroke: rgba(15, 23, 42, 0.18);
+  stroke: var(--border-default);
   stroke-dasharray: 2 4;
   shape-rendering: crispEdges;
 }
 :deep(.rt-axis text) {
-  fill: #94a3b8;
+  fill: var(--text-muted);
   font-family: "Lato", system-ui, sans-serif;
   font-size: 10px;
   letter-spacing: 0.04em;
 }
 
 body[data-theme="dark"] .net-chart-wrapper :deep(.rt-axis line) {
-  stroke: rgba(148, 163, 184, 0.28);
+  stroke: var(--border-default);
 }
 body[data-theme="dark"] .net-chart-wrapper :deep(.rt-axis text) {
   fill: var(--text-muted);

@@ -25,9 +25,8 @@ pub enum Part {
 
 /// The part at ``(x, y)`` in a window ``width`` wide, all in layout
 /// pixels. ``bar`` is the bar's height and ``controls`` where the first
-/// of its buttons (or the compact window's status badge) begins; left of
-/// there it has nothing to press, only the logo and, in Settings, the
-/// window's name.
+/// of its buttons begins. The mark and the Settings label sit in the
+/// draggable area before the buttons.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn part_at(x: f32, y: f32, width: f32, bar: f32, controls: f32) -> Part {
     if y < EDGE {

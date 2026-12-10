@@ -120,7 +120,6 @@ impl Shown {
             (height as f32 * scale) as u32,
         );
         surface.resize(real_width, real_height, scale);
-        native::paint_page(&ui, real_width, real_height, scale);
         let asked = Rc::new(RefCell::new(Vec::new()));
         let view = View::new(ui, at, settings(), {
             let asked = asked.clone();
@@ -195,12 +194,6 @@ impl Shown {
     }
 }
 
-/// How far apart two colours are, as the largest difference in any of
-/// red, green and blue.
-fn apart(a: [u8; 3], b: [u8; 3]) -> u8 {
-    (0..3).map(|i| a[i].abs_diff(b[i])).max().unwrap_or(0)
-}
-
 #[test]
 fn draws_every_tab_at_its_usual_size() {
     for (tab, name) in [
@@ -213,9 +206,7 @@ fn draws_every_tab_at_its_usual_size() {
         let shown = Shown::new(420, 520, 1.0, true, tab);
         shown.save(name);
         assert_eq!((shown.frame.width, shown.frame.height), (420, 520));
-        // The title bar is the compact dashboard's dark slate.
-        let bar = shown.at(200.0, 16.0);
-        assert!(apart(bar, [0x17, 0x20, 0x31]) < 24, "{name}: {bar:?}");
+        assert_eq!(shown.at(200.0, 16.0), [0x18, 0x18, 0x1e], "{name}");
     }
 }
 
@@ -229,8 +220,8 @@ fn the_light_theme_is_light() {
         let shown = Shown::new(420, 520, 1.0, false, tab);
         shown.save(name);
         let page = shown.at(3.0, 300.0);
-        assert!(page.iter().all(|c| *c > 0xc0), "{name}: {page:?}");
-        assert!(shown.at(200.0, 16.0).iter().all(|c| *c < 0x60));
+        assert_eq!(page, [0xf2, 0xf2, 0xf4], "{name}");
+        assert_eq!(shown.at(200.0, 16.0), [0x18, 0x18, 0x1e], "{name}");
     }
 }
 

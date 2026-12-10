@@ -69,6 +69,12 @@ async function newWorker(): Promise<string> {
   return worker.id;
 }
 
+// The process legend and rank chart share the shades in reading order.
+const PROCESS_SHADES = [
+  "#a78bfa", "#8470b6", "#c6b8e8", "#68578f", "#a39ab3",
+  "#887f93", "#7c5bc6", "#d7c9f1", "#a89bbf", "#665c76",
+];
+
 export const useSystemStore = defineStore("system", {
   state: () => ({
     data: { disks: [] } as unknown as SystemResponse,
@@ -149,6 +155,8 @@ export const useSystemStore = defineStore("system", {
     attempt: 0,
   }),
   getters: {
+    usageThresholds: (state) =>
+      (state.live ? state.realtime.usage_thresholds : undefined) ?? state.data.usage_thresholds,
     /** What the navbar's chip shows. */
     status: (state): ConnectionStatus => {
       if (state.connectionType === "http") return state.failed ? "offline" : "static";
@@ -391,9 +399,11 @@ export const useSystemStore = defineStore("system", {
     },
     staticUpdate(data: SystemResponse) {
       this.$patch({ data });
+      this.data.usage_thresholds = data.usage_thresholds;
     },
     liveUpdate(realtime: RealtimeSystemResponse) {
       this.$patch({ realtime });
+      this.realtime.usage_thresholds = realtime.usage_thresholds;
       this.realtime.processes = realtime.processes;
       this.realtime.processes_by_cpu = realtime.processes_by_cpu ?? [];
       this.realtime.processes_by_gpu = realtime.processes_by_gpu ?? [];
@@ -421,30 +431,6 @@ export const useSystemStore = defineStore("system", {
     setConnectionType(type: ConnectionTypes) {
       this.connectionType = type;
     },
-    seriesToColor(str: string) {
-      const map = {
-        mysqld: "#00758f",
-        "next-server (v14.2.6)": "#d9534f",
-        "php-fpm8.2": "#8892bf",
-        node: "#5cb85c",
-        "PM2 v5.4.2: God": "#5D3FD3",
-        php: "#8892bf",
-        "systemd-journald": "#f0ad4e",
-        "npm start": "#5cb85c",
-      };
-
-      const colour = map[str as keyof typeof map];
-      if (!colour) {
-        let hash = 0;
-        for (let i = 0; i < str.length; i++) {
-          hash = str.charCodeAt(i) + ((hash << 5) - hash);
-        }
-        const hex = (hash & 0x00ffffff).toString(16).toUpperCase();
-        return "#" + "00000".substring(0, 6 - hex.length) + hex;
-      }
-
-      return colour;
-    },
     formatBarChartDataForSystem(series: Array<ProcessInformation>, key: ProcessMetric) {
       const response: Array<{ name: string; color: string; data: Array<number> }> = [];
 
@@ -458,7 +444,7 @@ export const useSystemStore = defineStore("system", {
         } else {
           response.push({
             name: point.name,
-            color: this.seriesToColor(point.name),
+            color: PROCESS_SHADES[response.length % PROCESS_SHADES.length],
             data: [(<unknown>point[key]) as number],
           });
         }
@@ -478,7 +464,7 @@ export const useSystemStore = defineStore("system", {
         } else {
           response.push({
             name: point.name,
-            color: this.seriesToColor(point.name),
+            color: PROCESS_SHADES[response.length % PROCESS_SHADES.length],
             y: (<unknown>point.mem) as number,
           });
         }

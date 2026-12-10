@@ -226,7 +226,7 @@ th.col-num { padding-right: 10px; text-align: right; }
   display: block;
   height: 100%;
   border-radius: inherit;
-  background: var(--t-green);
+  background: var(--accent-ink);
 }
 
 .sort-button {

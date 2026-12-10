@@ -345,12 +345,11 @@ watch(
         <div class="row g-2">
           <!-- Server -->
           <div class="col-sm-12 col-lg-7 d-flex">
-            <div class="card panel-card border-0 shadow-lg flex-fill">
+            <div class="card panel-card flex-fill">
               <SectionHeader
                 title="Server"
                 subtitle="What other devices and browsers connect to"
                 icon="fa-solid fa-server"
-                tone="blue"
               >
                 <template #right>
                   <span
@@ -519,12 +518,11 @@ watch(
 
           <!-- Connections -->
           <div class="col-sm-12 col-lg-5 d-flex">
-            <div class="card panel-card border-0 shadow-lg flex-fill">
+            <div class="card panel-card flex-fill">
               <SectionHeader
                 title="Connections"
                 subtitle="Live viewers and how often they update"
                 icon="fa-solid fa-users"
-                tone="purple"
               />
               <div class="panel-body">
                 <div class="eyebrow">Live connections</div>
@@ -614,12 +612,11 @@ watch(
 
       <!-- Logs -->
       <section class="page-section">
-        <div class="card panel-card border-0 shadow-lg">
+        <div class="card panel-card">
           <SectionHeader
             title="Logs"
             subtitle="What Vigil has written since it started"
             icon="fa-solid fa-list-ul"
-            tone="slate"
           />
           <div class="panel-body">
             <div class="log-toolbar">
@@ -713,12 +710,11 @@ watch(
         <div class="row g-2">
           <!-- Service checks -->
           <div class="col-sm-12 col-lg-7 d-flex">
-            <div class="card panel-card border-0 shadow-lg flex-fill">
+            <div class="card panel-card flex-fill">
               <SectionHeader
                 title="Service checks"
                 subtitle="Addresses the dashboard checks are up"
                 icon="fa-solid fa-heart-pulse"
-                tone="green"
               />
               <div class="panel-body">
                 <form class="s-form" novalidate @submit.prevent="!checksProblem && checksDirty && saveChecks()">
@@ -814,12 +810,11 @@ watch(
 
           <!-- About -->
           <div class="col-sm-12 col-lg-5 d-flex">
-            <div class="card panel-card border-0 shadow-lg flex-fill">
+            <div class="card panel-card flex-fill">
               <SectionHeader
                 title="About"
                 subtitle="This copy of Vigil"
                 icon="fa-solid fa-circle-info"
-                tone="amber"
               />
               <div class="panel-body">
                 <dl class="about-list">
@@ -895,20 +890,30 @@ watch(
 /* The palette tokens exist only in the dark theme (see dark.scss); each
    one here falls back to its light counterpart. */
 .settings-root {
-  --s-text: var(--text-primary, #1e293b);
-  --s-text-2: var(--text-secondary, #334155);
-  --s-muted: var(--text-muted, #64748b);
-  --s-border: var(--border-default, rgba(15, 23, 42, 0.16));
-  --s-rule: var(--border-subtle, rgba(15, 23, 42, 0.08));
-  --s-input: var(--bg-input, #f8fafc);
-  --s-hover: var(--bg-hover, rgba(15, 23, 42, 0.05));
-  --s-accent: var(--accent-blue, #2563eb);
-  --s-ok: var(--status-ok, #047857);
-  --s-warn: var(--status-warn, #b45309);
-  --s-crit: var(--status-crit, #b91c1c);
+  --s-text: var(--text-primary);
+  --s-text-2: var(--text-secondary);
+  --s-muted: var(--text-muted);
+  --s-border: var(--border-default);
+  --s-rule: var(--border-subtle);
+  --s-input: var(--bg-input);
+  --s-hover: var(--bg-hover);
+  --s-accent: var(--accent-ink);
+  --s-ok: var(--status-ok);
+  --s-warn: var(--status-warn);
+  --s-crit: var(--status-crit);
   font-size: var(--fs-body);
 }
-/* Bootstrap's card sets its own text colour, which is the light theme's. */
+.settings-root .panel-card {
+  border-radius: 8px !important;
+}
+.settings-root :deep(.section-header) {
+  border-bottom: none;
+}
+.settings-root :deep(.header-icon) {
+  background: transparent;
+  width: 1.25rem;
+}
+
 .panel-body,
 .settings-banner {
   color: var(--s-text);
@@ -942,8 +947,7 @@ watch(
   font-weight: 700;
   letter-spacing: 0.12em;
   text-transform: uppercase;
-  background: rgba(255, 255, 255, 0.06);
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: var(--bg-elevated);
   white-space: nowrap;
 }
 .state-dot {
@@ -951,11 +955,10 @@ watch(
   height: 7px;
   border-radius: 50%;
   background: currentColor;
-  box-shadow: 0 0 10px currentColor;
 }
-.state-on { color: #34d399; }
-.state-off { color: #94a3b8; }
-.state-failed { color: #f87171; }
+.state-on { color: var(--status-ok); }
+.state-off { color: var(--text-muted); }
+.state-failed { color: var(--status-crit); }
 
 /* ---------- Text ---------- */
 .eyebrow,
@@ -1022,7 +1025,7 @@ code {
   gap: 0.45rem;
   padding: 0.4rem 0.8rem;
   border-radius: 6px;
-  border: 1px solid var(--s-border);
+  border: 1px solid var(--border-control);
   background: var(--s-input);
   color: var(--s-text);
   font-size: var(--fs-body);
@@ -1047,13 +1050,13 @@ code {
   cursor: default;
 }
 .s-btn-primary {
-  background: #2563eb;
-  border-color: #2563eb;
-  color: #ffffff;
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-on);
 }
 .s-btn-primary:hover:not(:disabled) {
-  background: #1d4ed8;
-  border-color: #1d4ed8;
+  background: var(--accent-highlight);
+  border-color: var(--accent-highlight);
 }
 .s-btn-danger {
   color: var(--s-crit);
@@ -1112,7 +1115,7 @@ code {
   width: auto;
   padding-right: 1.6rem;
 }
-.s-select option { color: #0f172a; background: #ffffff; }
+.s-select option { color: var(--text-primary); background: var(--bg-input); }
 .s-input-short { width: 5.5rem; }
 .s-suffixed {
   display: flex;
@@ -1129,7 +1132,7 @@ code {
 }
 .s-choice input {
   margin-top: 0.2rem;
-  accent-color: #2563eb;
+  accent-color: var(--accent);
   flex-shrink: 0;
 }
 .choice-title { display: block; font-weight: 500; }
@@ -1185,7 +1188,7 @@ code {
 .usage-fill {
   height: 100%;
   border-radius: 999px;
-  background: #a855f7;
+  background: var(--accent-ink);
   transition: width 0.3s ease;
 }
 
@@ -1204,10 +1207,9 @@ code {
   overflow: auto;
   padding: 0.6rem 0.75rem;
   border-radius: 8px;
-  border: 1px solid rgba(148, 163, 184, 0.16);
-  /* A terminal in both themes. */
-  background: #0a0e17;
-  color: #cbd5e1;
+  border: 1px solid var(--border-default);
+  background: var(--bg-page);
+  color: var(--text-secondary);
   font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: var(--fs-caption);
   line-height: 1.55;
@@ -1216,11 +1218,11 @@ code {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
-.log-error { color: #f87171; }
-.log-warn { color: #fbbf24; }
+.log-error { color: var(--status-crit); }
+.log-warn { color: var(--status-warn); }
 .log-debug,
-.log-trace { color: #64748b; }
-.log-empty { color: #64748b; }
+.log-trace { color: var(--text-dim); }
+.log-empty { color: var(--text-dim); }
 
 /* ---------- Service checks ---------- */
 .check-row {

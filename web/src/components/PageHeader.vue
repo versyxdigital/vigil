@@ -28,7 +28,7 @@ withDefaults(
   font-weight: 700;
   letter-spacing: 0.22em;
   text-transform: uppercase;
-  color: #60a5fa;
+  color: var(--chrome-accent);
 }
 
 .page-title {
@@ -36,7 +36,7 @@ withDefaults(
   font-weight: 600;
   font-size: var(--fs-heading);
   letter-spacing: 0.04em;
-  color: #f9fafb;
+  color: var(--chrome-text);
   margin: 0.25rem 0 0;
   line-height: 1.1;
 }
@@ -46,13 +46,13 @@ withDefaults(
   padding: 0.75rem 0 0.25rem;
 }
 .page-header:not(.is-compact) .eyebrow {
-  color: #6b7280;
+  color: var(--text-muted);
 }
 .page-header:not(.is-compact) .page-title {
   font-weight: 300;
   font-size: var(--fs-hero);
   letter-spacing: -0.01em;
-  color: #111827;
+  color: var(--text-primary);
 }
 body[data-theme="dark"] .page-header:not(.is-compact) .page-title {
   color: var(--text-primary);

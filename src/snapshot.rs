@@ -2,6 +2,8 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 
+use crate::config::UsageThresholds;
+
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
     pub cpu: Cpu,
@@ -24,6 +26,7 @@ pub struct Snapshot {
     pub processes_by_gpu: Vec<Process>,
     pub interfaces: Vec<String>,
     pub network_stats: BTreeMap<String, NetIfaceStats>,
+    pub usage_thresholds: UsageThresholds,
 }
 
 #[derive(Serialize, Clone, Debug, Default)]
@@ -206,6 +209,7 @@ pub struct HttpSystemView<'a> {
     pub processes_by_cpu: &'a [ProcessCpu],
     #[serde(skip_serializing_if = "<[Process]>::is_empty")]
     pub processes_by_gpu: &'a [Process],
+    pub usage_thresholds: &'a UsageThresholds,
 }
 
 /// WebSocket frame projection. It began as the Python collector's
@@ -228,6 +232,7 @@ pub struct WsSystemView<'a> {
     pub processes_by_cpu: &'a [ProcessCpu],
     #[serde(skip_serializing_if = "<[Process]>::is_empty")]
     pub processes_by_gpu: &'a [Process],
+    pub usage_thresholds: &'a UsageThresholds,
 }
 
 /// HTTP `/network` projection. Mirrors ``server/http/network.py``.
@@ -253,6 +258,7 @@ impl Snapshot {
             processes_metric: &self.processes_metric,
             processes_by_cpu: &self.processes_by_cpu,
             processes_by_gpu: &self.processes_by_gpu,
+            usage_thresholds: &self.usage_thresholds,
         }
     }
 
@@ -270,6 +276,7 @@ impl Snapshot {
             processes_metric: &self.processes_metric,
             processes_by_cpu: &self.processes_by_cpu,
             processes_by_gpu: &self.processes_by_gpu,
+            usage_thresholds: &self.usage_thresholds,
         }
     }
 

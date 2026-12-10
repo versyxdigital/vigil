@@ -29,8 +29,8 @@ use super::view::{self, History};
 use crate::config::{self, WindowKind, WindowLook, WindowPlace, is_web_address};
 use crate::frame;
 use crate::native::shell::{self, FIRST_OWN_TIMER, Make, Shell};
+use crate::native::surface;
 use crate::native::ui::{Charts, CompactWindow, Host, Theme};
-use crate::native::{self, surface};
 use crate::server::probes::{self, ProbeResult};
 use crate::snapshot::Snapshot;
 use crate::tray::open_external;
@@ -296,7 +296,6 @@ pub fn theme_changed(dark: bool) {
     match open() {
         Some(open) => {
             open.ui.global::<Theme>().set_dark(dark);
-            open.fit();
             remember_look(&open.ui);
         }
         None => config::remember_window_look(WindowLook {
@@ -351,14 +350,10 @@ pub fn services_changed() {
 }
 
 impl Open {
-    /// Tells the layout the size and scaling the window has now, and
-    /// paints the page behind the cards to fit (and in the theme of the
-    /// moment, so this is also what follows a change of theme).
+    /// Tells the layout and its sparklines the scaling the window has now.
     fn fit(&self) {
         self.ui.global::<Charts>().set_scale(self.shell.scale());
-        if let Some((width, height, scale)) = self.shell.fit() {
-            native::paint_page(&self.ui, width, height, scale);
-        }
+        self.shell.fit();
     }
 
     /// Takes the newest readings: into the sparklines' history, and onto
@@ -412,7 +407,6 @@ impl Open {
                 }
             }
             Ask::Theme => {
-                self.fit();
                 let dark = self.ui.global::<Theme>().get_dark();
                 crate::window::set_theme(dark);
                 crate::settings::theme_changed(dark);

@@ -1,17 +1,25 @@
 <script setup lang="ts">
+import { computed } from "vue";
+import { usageBand, type UsageThresholds } from "@/utilities/usage";
 import type { DiskUsageInformation } from "@/interfaces/SystemInformation";
 import { formatSize } from "@/utilities/format-size";
 
-defineProps<{
+const props = defineProps<{
   disks: DiskUsageInformation[];
+  thresholds?: UsageThresholds;
 }>();
+
+const rows = computed(() => props.disks.map((disk) => ({
+  disk,
+  band: usageBand(disk.percent, "disk", props.thresholds),
+})));
 
 const size = (gib: number) => formatSize(gib, "GiB", 1);
 </script>
 
 <template>
   <div class="disk-list">
-    <div v-for="disk in disks" :key="disk.mountpoint" class="disk-row">
+    <div v-for="{ disk, band } in rows" :key="disk.mountpoint" class="disk-row" :class="`usage-${band}`">
       <div class="disk-head">
         <div class="disk-meta">
           <span class="disk-mount">{{ disk.mountpoint }}</span>
@@ -29,10 +37,7 @@ const size = (gib: number) => formatSize(gib, "GiB", 1);
           <span class="total">{{ size(disk.total).value }}<span class="unit"> {{ size(disk.total).unit }}</span></span>
           <span
             class="percent"
-            :class="{
-              'is-warn': disk.percent >= 75 && disk.percent < 90,
-              'is-crit': disk.percent >= 90,
-            }"
+            :title="`Utilisation: ${band}`"
           >{{ disk.percent.toFixed(1) }}%</span>
         </div>
       </div>
@@ -85,7 +90,7 @@ const size = (gib: number) => formatSize(gib, "GiB", 1);
   font-family: "Lato", system-ui, sans-serif;
   font-size: var(--fs-body);
   font-weight: 600;
-  color: #111827;
+  color: var(--text-primary);
   letter-spacing: 0.01em;
   word-break: break-all;
 }
@@ -96,7 +101,7 @@ const size = (gib: number) => formatSize(gib, "GiB", 1);
   gap: 0.5rem;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: var(--fs-micro);
-  color: #6b7280;
+  color: var(--text-muted);
   letter-spacing: 0.04em;
 }
 
@@ -106,8 +111,8 @@ const size = (gib: number) => formatSize(gib, "GiB", 1);
   display: inline-block;
   padding: 1px 7px;
   border-radius: 999px;
-  background: rgba(15, 23, 42, 0.06);
-  color: #4b5563;
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
   font-size: 10px;
   font-weight: 600;
   text-transform: uppercase;
@@ -122,59 +127,41 @@ const size = (gib: number) => formatSize(gib, "GiB", 1);
   font-variant-numeric: tabular-nums;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: var(--fs-caption);
-  color: #1f2937;
+  color: var(--text-secondary);
 }
 .disk-usage .used { font-weight: 600; }
-.disk-usage .separator { color: #9ca3af; }
-.disk-usage .total { color: #4b5563; }
-.disk-usage .unit { color: #9ca3af; font-size: var(--fs-micro); margin-left: 2px; }
+.disk-usage .separator { color: var(--text-dim); }
+.disk-usage .total { color: var(--text-secondary); }
+.disk-usage .unit { color: var(--text-dim); font-size: var(--fs-micro); margin-left: 2px; }
 
 .disk-usage .percent {
   margin-left: 0.55rem;
   padding: 1px 8px;
   border-radius: 999px;
-  background: linear-gradient(90deg, rgba(16, 185, 129, 0.18), rgba(52, 211, 153, 0.22));
-  color: #047857;
+  background: color-mix(in srgb, var(--usage-tone) 11%, var(--bg-surface));
+  color: var(--usage-tone);
   font-size: var(--fs-micro);
   font-weight: 700;
   font-family: "Lato", system-ui, sans-serif;
 }
-.disk-usage .percent.is-warn {
-  background: linear-gradient(90deg, rgba(245, 158, 11, 0.18), rgba(251, 191, 36, 0.22));
-  color: #b45309;
-}
-.disk-usage .percent.is-crit {
-  background: linear-gradient(90deg, rgba(239, 68, 68, 0.2), rgba(248, 113, 113, 0.24));
-  color: #b91c1c;
-}
-
 .disk-bar {
   height: 6px;
-  background: rgba(15, 23, 42, 0.06);
+  background: var(--bg-elevated);
   border-radius: 999px;
   overflow: hidden;
   position: relative;
 }
 .disk-bar-fill {
   height: 100%;
-  background: linear-gradient(90deg, #10b981, #34d399);
+  background: var(--usage-tone);
   border-radius: 999px;
-  transition: width 0.6s ease, background 0.3s ease, box-shadow 0.3s ease;
-  box-shadow: 0 0 8px rgba(52, 211, 153, 0.45);
-}
-.disk-bar-fill.is-warn {
-  background: linear-gradient(90deg, #f59e0b, #fbbf24);
-  box-shadow: 0 0 10px rgba(251, 191, 36, 0.55);
-}
-.disk-bar-fill.is-crit {
-  background: linear-gradient(90deg, #ef4444, #f87171);
-  box-shadow: 0 0 14px rgba(248, 113, 113, 0.65);
+  transition: width 0.3s ease;
 }
 
 .disk-empty {
   font-family: "Lato", system-ui, sans-serif;
   font-size: var(--fs-caption);
-  color: #6b7280;
+  color: var(--text-muted);
   text-align: center;
   padding: 1rem 0;
 }

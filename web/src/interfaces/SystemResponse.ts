@@ -9,8 +9,10 @@ import type {
   PlatformInformation,
   ProcessInformation,
 } from "./SystemInformation";
+import type { UsageThresholds } from "@/utilities/usage";
 
 export interface SystemResponse {
+  usage_thresholds?: UsageThresholds;
   cpu: CpuInformation;
   /** ``null`` on a machine with no graphics card the collector can read;
    *  left out by older collectors. */
@@ -30,6 +32,7 @@ export interface SystemResponse {
 }
 
 export interface RealtimeSystemResponse {
+  usage_thresholds?: UsageThresholds;
   cpu: CpuInformation;
   gpu?: GpuInformation | null;
   mem: MemoryInformation;

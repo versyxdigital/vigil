@@ -7,9 +7,7 @@
 // gives it a window to draw in.
 
 import { Glyph, Icons } from "icons.slint";
-import { Theme, Type, Page, Icon, Meter, Tile, PanelTitle, Backdrop, WindowButton, BarBack } from "common.slint";
-
-export { Theme, Page }
+import { Theme, Type, Icon, Meter, Tile, PanelTitle, WindowButton, BarBack } from "common.slint";
 
 // ─── What the window asks of the program ──────────────────────────────
 
@@ -39,6 +37,8 @@ export global Charts {
 // One row of the dashboard: what it is on the left, how it has been
 // lately in the middle, what it reads now on the right.
 
+export enum ReadingBand { normal, warning, critical }
+
 component Card inherits Rectangle {
     in property <string> title;
     // What the part is called (the processor's model, say), written small
@@ -47,8 +47,9 @@ component Card inherits Rectangle {
     in property <Glyph> glyph;
     // The Windows mark instead of a glyph, for the platform card.
     in property <bool> windows-mark;
-    in property <color> tone;
-    in property <color> tint;
+    in property <ReadingBand> band: ReadingBand.normal;
+    property <color> band-color: band == ReadingBand.critical ? Theme.crit
+        : band == ReadingBand.warning ? Theme.warn : Theme.accent;
     // The line under the title, in up to three differently coloured runs.
     in property <string> sub;
     in property <color> sub-color: Theme.muted;
@@ -66,9 +67,7 @@ component Card inherits Rectangle {
     in property <float> bar: -1;
     // Which sparkline series to draw (see Charts), or none below zero.
     in property <int> series: -1;
-    in property <color> series-color: self.tone;
     in property <int> series-2: -1;
-    in property <color> series-2-color: self.tone;
 
     property <length> inner: self.width - 22px;
     property <bool> has-value: self.value != "";
@@ -98,11 +97,10 @@ component Card inherits Rectangle {
         y: 10px;
         width: 26px;
         height: 26px;
-        tint: root.tint;
         if !root.windows-mark: Icon {
             glyph: root.glyph;
             size: 12px;
-            fill: root.tone;
+            fill: Theme.muted;
         }
         // The four panes of web/public/images/windows.png.
         if root.windows-mark: Rectangle {
@@ -112,25 +110,25 @@ component Card inherits Rectangle {
                 viewbox-width: 291;
                 viewbox-height: 291;
                 commands: "M0 43L118 25L118 135L0 135Z";
-                fill: #e2574c;
+                fill: Theme.muted;
             }
             Path {
                 viewbox-width: 291;
                 viewbox-height: 291;
                 commands: "M136 22L291 0L291 135L136 135Z";
-                fill: #3db39e;
+                fill: Theme.muted;
             }
             Path {
                 viewbox-width: 291;
                 viewbox-height: 291;
                 commands: "M0 154L118 154L118 266L0 248Z";
-                fill: #26a6d1;
+                fill: Theme.muted;
             }
             Path {
                 viewbox-width: 291;
                 viewbox-height: 291;
                 commands: "M136 154L291 154L291 291L136 269Z";
-                fill: #f4b459;
+                fill: Theme.muted;
             }
         }
     }
@@ -200,30 +198,25 @@ component Card inherits Rectangle {
         width: root.spark-width;
         height: 26px;
         // The second series is drawn first, so the first lies over it.
-        if root.series-2 >= 0: Image {
-            width: parent.width;
-            height: parent.height;
-            image-fit: fill;
-            source: Charts.tint(root.series-2, Charts.revision, parent.width, parent.height, Charts.scale, root.series-2-color);
-        }
         if root.series-2 >= 0: Path {
             viewbox-width: parent.width / 1px;
             viewbox-height: parent.height / 1px;
             commands: Charts.line(root.series-2, Charts.revision, parent.width, parent.height);
-            stroke: root.series-2-color;
-            stroke-width: 1.5px;
+            stroke: Theme.comparison;
+            stroke-width: 1px;
         }
         Image {
             width: parent.width;
             height: parent.height;
             image-fit: fill;
-            source: Charts.tint(root.series, Charts.revision, parent.width, parent.height, Charts.scale, root.series-color);
+            source: Charts.tint(root.series, Charts.revision, parent.width, parent.height, Charts.scale, Theme.accent);
+            opacity: 0.45;
         }
         Path {
             viewbox-width: parent.width / 1px;
             viewbox-height: parent.height / 1px;
             commands: Charts.line(root.series, Charts.revision, parent.width, parent.height);
-            stroke: root.series-color;
+            stroke: Theme.accent;
             stroke-width: 1.5px;
         }
     }
@@ -239,10 +232,14 @@ component Card inherits Rectangle {
         spacing: 3px;
         Text {
             text: root.value;
+            accessible-role: text;
+            accessible-label: root.title + " " + root.value + root.unit;
+            accessible-description: root.band == ReadingBand.critical ? "Critical"
+                : root.band == ReadingBand.warning ? "Warning" : "Normal";
             font-family: Type.figures;
             font-size: 19px;
             letter-spacing: -0.19px;
-            color: Theme.text;
+            color: root.band == ReadingBand.normal ? Theme.text : root.band-color;
             vertical-alignment: center;
         }
         VerticalLayout {
@@ -285,7 +282,7 @@ component Card inherits Rectangle {
         width: root.width - 22px;
         height: 3px;
         share: root.bar;
-        tone: root.tone;
+        tone: root.band-color;
     }
 }
 
@@ -299,6 +296,7 @@ export struct DiskRow {
     // How full it is, in percent, as a figure and as a share for the bar.
     value: string,
     share: float,
+    band: ReadingBand,
     // Used of total, and what it is reading and writing where that is
     // known: "400.1 / 475.1 GiB · 1.27 MB/s".
     detail: string,
@@ -353,11 +351,10 @@ component Services inherits Rectangle {
                     Tile {
                         width: 20px;
                         height: 20px;
-                        tint: #ef4444;
                         Icon {
                             glyph: Icons.heart-pulse;
                             size: 10px;
-                            fill: Theme.red;
+                            fill: Theme.muted;
                         }
                     }
                 }
@@ -591,11 +588,10 @@ component Processes inherits Rectangle {
                 Tile {
                     width: 20px;
                     height: 20px;
-                    tint: #10b981;
                     Icon {
                         glyph: Icons.list-ul;
                         size: 10px;
-                        fill: Theme.green;
+                        fill: Theme.muted;
                     }
                 }
             }
@@ -705,7 +701,7 @@ component Processes inherits Rectangle {
                 width: max(0px, parent.width - self.x - 10px - root.figures);
                 height: 4px;
                 share: row.share;
-                tone: Theme.green;
+                tone: Theme.accent;
             }
             HorizontalLayout {
                 x: parent.width - root.figures;
@@ -803,52 +799,14 @@ component Processes inherits Rectangle {
 // src/native/bar.rs).
 
 component TitleBar inherits BarBack {
-    in property <bool> live;
     // Everything left of this is bare bar, which moves the window.
     out property <length> caption-until: controls.x;
-
-
     controls := HorizontalLayout {
         x: root.width - 126px - self.width;
         y: 0;
         width: self.preferred-width;
         height: 32px;
         spacing: 6px;
-        // Live or static, and the dot says it alone in a narrow window.
-        VerticalLayout {
-            alignment: center;
-            Rectangle {
-                property <color> ink: root.live ? #34d399 : #fbbf24;
-                height: 19px;
-                border-radius: 6px;
-                background: #ffffff0a;
-                border-width: 1px;
-                border-color: #ffffff14;
-                HorizontalLayout {
-                    padding-left: 7px;
-                    padding-right: 7px;
-                    spacing: 6px;
-                    VerticalLayout {
-                        alignment: center;
-                        Rectangle {
-                            width: 6px;
-                            height: 6px;
-                            border-radius: 3px;
-                            background: ink;
-                        }
-                    }
-                    if root.width >= 380px: Text {
-                        text: root.live ? "LIVE" : "STATIC";
-                        font-family: Type.mono;
-                        font-weight: 700;
-                        font-size: 9px;
-                        letter-spacing: 1.44px;
-                        color: ink;
-                        vertical-alignment: center;
-                    }
-                }
-            }
-        }
         VerticalLayout {
             alignment: center;
             Rectangle {
@@ -866,7 +824,7 @@ component TitleBar inherits BarBack {
                 Icon {
                     glyph: Icons.gear;
                     size: 10px;
-                    fill: gear.has-hover ? #ffffff : #cbd5e1;
+                    fill: gear.has-hover ? Theme.bar-text : Theme.bar-ink;
                 }
             }
         }
@@ -888,8 +846,7 @@ component TitleBar inherits BarBack {
                 Icon {
                     glyph: Icons.moon;
                     size: 10px;
-                    fill: Theme.dark ? (moon.has-hover ? #d8b4fe : #c084fc)
-                        : (moon.has-hover ? #ffffff : #cbd5e1);
+                    fill: Theme.dark ? #a78bfa : moon.has-hover ? Theme.bar-text : Theme.bar-ink;
                 }
             }
         }
@@ -955,21 +912,24 @@ export component CompactWindow inherits Window {
     in property <string> uptime: "–";
 
     in property <string> cpu-value: "–";
+    in property <ReadingBand> cpu-band;
     in property <string> cpu-name;
     in property <string> cpu-detail;
     // The temperature, with its separator, when there is a sensor.
     in property <string> cpu-temperature;
-    in property <color> cpu-temperature-color;
+    in property <ReadingBand> cpu-temperature-band;
 
     // The graphics card, on a machine that has one Vigil can read.
     in property <bool> gpu-shown;
     in property <string> gpu-value: "–";
+    in property <ReadingBand> gpu-band;
     in property <string> gpu-name;
     in property <string> gpu-detail;
     in property <string> gpu-temperature;
-    in property <color> gpu-temperature-color;
+    in property <ReadingBand> gpu-temperature-band;
 
     in property <string> memory-value: "–";
+    in property <ReadingBand> memory-band;
     // What is fitted: "DDR4 · Corsair".
     in property <string> memory-name;
     in property <string> memory-detail;
@@ -1003,11 +963,8 @@ export component CompactWindow inherits Window {
     default-font-family: "Montserrat";
     default-font-size: 11px;
 
-    Backdrop { }
-
     bar := TitleBar {
         y: 0;
-        live: root.live;
     }
 
     scroller := Flickable {
@@ -1025,8 +982,6 @@ export component CompactWindow inherits Window {
                 title: root.platform-name;
                 windows-mark: root.platform-is-windows;
                 glyph: Icons.server;
-                tone: Theme.blue;
-                tint: #3b82f6;
                 sub: "Kernel ";
                 sub-color: Theme.dim;
                 sub-2: root.kernel;
@@ -1037,36 +992,35 @@ export component CompactWindow inherits Window {
                 title: "CPU";
                 name: root.cpu-name;
                 glyph: Icons.microchip;
-                tone: Theme.purple;
-                tint: #a855f7;
+                band: root.cpu-band;
                 value: root.cpu-value;
                 unit: "%";
                 sub: root.cpu-detail;
                 sub-2: root.cpu-temperature != "" ? " · " : "";
                 sub-3: root.cpu-temperature;
-                sub-3-color: root.cpu-temperature-color;
+                sub-3-color: root.cpu-temperature-band == ReadingBand.critical ? Theme.crit
+                    : root.cpu-temperature-band == ReadingBand.warning ? Theme.warn : Theme.ok;
                 series: 0;
             }
             if root.gpu-shown: Card {
                 title: "GPU";
                 name: root.gpu-name;
                 glyph: Icons.gpu-card;
-                tone: Theme.pink;
-                tint: #ec4899;
+                band: root.gpu-band;
                 value: root.gpu-value;
                 unit: "%";
                 sub: root.gpu-detail;
                 sub-2: root.gpu-temperature != "" ? " · " : "";
                 sub-3: root.gpu-temperature;
-                sub-3-color: root.gpu-temperature-color;
+                sub-3-color: root.gpu-temperature-band == ReadingBand.critical ? Theme.crit
+                    : root.gpu-temperature-band == ReadingBand.warning ? Theme.warn : Theme.ok;
                 series: 5;
             }
             Card {
                 title: "MEMORY";
                 name: root.memory-name;
                 glyph: Icons.memory;
-                tone: Theme.amber;
-                tint: #f59e0b;
+                band: root.memory-band;
                 value: root.memory-value;
                 unit: "%";
                 sub: root.memory-detail;
@@ -1077,8 +1031,7 @@ export component CompactWindow inherits Window {
                 title: "DISK";
                 name: disk.name;
                 glyph: Icons.hard-drive;
-                tone: Theme.green;
-                tint: #10b981;
+                band: disk.band;
                 value: disk.value;
                 unit: "%";
                 sub: disk.detail;
@@ -1088,18 +1041,12 @@ export component CompactWindow inherits Window {
             Card {
                 title: "NETWORK";
                 glyph: Icons.tower-broadcast;
-                tone: Theme.cyan;
-                tint: #22d3ee;
                 sub: root.network-down;
-                sub-color: Theme.cyan;
                 sub-2: " · ";
                 sub-3: root.network-up;
-                sub-3-color: Theme.rose;
                 // Sent is drawn first and received over it, as on the web.
                 series: 4;
-                series-color: Theme.cyan;
                 series-2: 3;
-                series-2-color: Theme.rose;
             }
             if root.services.length > 0: Services {
                 rows: root.services;

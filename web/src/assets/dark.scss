@@ -1,78 +1,96 @@
-@import "./_variables.scss";
+/* Shared Graphite palette. Light mode keeps the same hierarchy with
+   tones adjusted for legibility on its lighter surfaces. */
+body {
+  color-scheme: light;
+  --bg-page: #f2f2f4;
+  --bg-surface: #fafafb;
+  --bg-elevated: #ededf0;
+  --bg-hover: #e7e7ec;
+  --bg-input: #fff;
+  --border-default: #dcdce2;
+  --border-subtle: #e7e7eb;
+  --border-control: #92929d;
 
-/* ─────────────────────────────────────────────────────────────────────────
-   Dark theme palette
-   Single source of truth for every dark surface, accent, and text token.
-   Components reference these via var(--token-name) so palette tweaks here
-   propagate everywhere without touching scoped styles.
-   ───────────────────────────────────────────────────────────────────────── */
+  --text-primary: #25252e;
+  --text-secondary: #46464f;
+  --text-muted: #555561;
+  --text-dim: #656570;
+
+  --accent: #8b5cf6;
+  --accent-highlight: #a78bfa;
+  --accent-ink: #6741bf;
+  --accent-muted: #eee7fc;
+  --accent-on: #101014;
+  --accent-compare: #554969;
+  --border-accent: color-mix(in srgb, var(--accent) 38%, var(--border-default));
+
+  --status-ok: #047857;
+  --status-warn: #925100;
+  --status-crit: #b91c1c;
+  --status-info: #1d4ed8;
+
+  --scroll-thumb: rgba(32, 32, 39, 0.24);
+  --scroll-thumb-hover: rgba(32, 32, 39, 0.44);
+
+  /* Native and WebView title bars stay dark in both themes. */
+  --chrome-bg: #18181e;
+  --chrome-edge: #2c2c35;
+  --chrome-control: #202027;
+  --chrome-hover: #25252e;
+  --chrome-text: #e4e4e7;
+  --chrome-muted: #a1a1aa;
+  --chrome-accent: var(--accent-highlight);
+  --chrome-selection: #282037;
+}
+
 body[data-theme="dark"] {
-  /* Surfaces (deepest → most elevated) */
-  --bg-page:      #0a0e17;
-  --bg-surface:   #0f172a;
-  --bg-elevated:  #1e293b;
-  --bg-hover:     rgba(255, 255, 255, 0.04);
-  --bg-input:     rgba(255, 255, 255, 0.05);
+  color-scheme: dark;
+  --bg-page: #101014;
+  --bg-surface: #18181e;
+  --bg-elevated: #202027;
+  --bg-hover: #25252e;
+  --bg-input: #202027;
+  --border-default: #2c2c35;
+  --border-subtle: #2c2c35;
+  --border-control: #737380;
 
-  /* Text scale */
-  --text-primary:   #f1f5f9;
-  --text-secondary: #cbd5e1;
-  --text-muted:     #94a3b8;
-  --text-dim:       #64748b;
+  --text-primary: #e4e4e7;
+  --text-secondary: #a1a1aa;
+  --text-muted: #a1a1aa;
+  /* Keep even low-emphasis labels readable on graphite panels. */
+  --text-dim: #92929d;
 
-  /* Borders / dividers */
-  --border-subtle:  rgba(148, 163, 184, 0.10);
-  --border-default: rgba(148, 163, 184, 0.16);
-  --border-accent:  rgba(96, 165, 250, 0.22);
+  --accent-ink: var(--accent-highlight);
+  --accent-muted: #282037;
+  --accent-compare: #c4bbd7;
 
-  /* Brand / accent */
-  --accent-blue: #60a5fa;
-  --accent-cyan: #22d3ee;
+  --status-ok: #34d399;
+  --status-warn: #eab54f;
+  --status-crit: #f87171;
+  --status-info: #60a5fa;
 
-  /* Status */
-  --status-ok:    #34d399;
-  --status-warn:  #fbbf24;
-  --status-crit:  #f87171;
-  --status-info:  #60a5fa;
+  --scroll-thumb: rgba(161, 161, 170, 0.25);
+  --scroll-thumb-hover: rgba(161, 161, 170, 0.45);
+}
 
-  /* Header gradient — used by navbar, footer, every SectionHeader */
-  --header-grad: linear-gradient(135deg, #111827 0%, #1e293b 100%);
-
-  /* ── Apply ───────────────────────────────────────────────────────────── */
-  background: var(--bg-page);
-  color: var(--text-primary);
-
-  --bs-dark-rgb: 45, 45, 45;
-
-  &::before {
-    background:
-      radial-gradient(1000px circle at 10% 6%,  rgba(96, 165, 250, 0.28), transparent 60%),
-      radial-gradient(900px  circle at 92% 18%, rgba(167, 139, 250, 0.22), transparent 60%),
-      radial-gradient(1100px circle at 55% 115%, rgba(34, 211, 238, 0.22), transparent 60%),
-      radial-gradient(750px  circle at 25% 80%, rgba(245, 158, 11, 0.12), transparent 55%),
-      radial-gradient(700px  circle at 80% 65%, rgba(244, 63, 94, 0.10), transparent 55%);
-  }
-
-  table {
-    --bs-table-bg: var(--bg-surface);
-    --bs-table-color: var(--text-secondary);
-    --bs-table-striped-color: var(--text-secondary);
-    --bs-border-color: var(--border-default);
-  }
+body {
+  --bs-body-bg: var(--bg-page);
+  --bs-body-color: var(--text-primary);
+  --bs-link-color: var(--accent-ink);
+  --bs-link-hover-color: var(--accent-ink);
 
   .pagination {
     --bs-pagination-bg: var(--bg-surface);
     --bs-pagination-border-color: var(--border-default);
     --bs-pagination-color: var(--text-primary);
-
     --bs-pagination-hover-bg: var(--bg-elevated);
     --bs-pagination-hover-border-color: var(--border-default);
-    --bs-pagination-hover-color: #ffffff;
-
-    --bs-pagination-active-bg: var(--bg-elevated);
+    --bs-pagination-hover-color: var(--text-primary);
+    --bs-pagination-focus-bg: var(--bg-elevated);
+    --bs-pagination-focus-color: var(--accent-ink);
+    --bs-pagination-active-bg: var(--accent-muted);
     --bs-pagination-active-border-color: var(--border-accent);
-    --bs-pagination-active-color: #ffffff;
-
+    --bs-pagination-active-color: var(--accent-ink);
     --bs-pagination-disabled-bg: var(--bg-surface);
     --bs-pagination-disabled-border-color: var(--border-default);
     --bs-pagination-disabled-color: var(--text-muted);
@@ -81,56 +99,16 @@ body[data-theme="dark"] {
   .dropdown-menu {
     --bs-dropdown-bg: var(--bg-surface);
     --bs-dropdown-color: var(--text-primary);
-
     --bs-dropdown-link-color: var(--text-primary);
-    --bs-dropdown-link-hover-color: #ffffff;
+    --bs-dropdown-link-hover-color: var(--text-primary);
     --bs-dropdown-link-hover-bg: var(--bg-elevated);
-    --bs-dropdown-link-active-color: #ffffff;
-    --bs-dropdown-link-active-bg: var(--bg-elevated);
-
+    --bs-dropdown-link-active-color: var(--accent-ink);
+    --bs-dropdown-link-active-bg: var(--accent-muted);
     --bs-dropdown-divider-bg: var(--border-default);
   }
 
-  .card:not(.stat-card) {
+  .card {
     --bs-card-bg: var(--bg-surface);
-    --bs-card-color: var(--text-secondary);
-
-    .card-header {
-      --bs-card-cap-color: var(--text-secondary);
-    }
+    --bs-card-color: var(--text-primary);
   }
-
-  .btn-outline-dark {
-    --bs-btn-color: var(--text-primary);
-    --bs-btn-border-color: var(--border-default);
-    --bs-btn-hover-color: #fff;
-    --bs-btn-hover-bg: var(--bg-elevated);
-    --bs-btn-hover-border-color: var(--accent-blue);
-  }
-
-  .form-check-input {
-    background-color: var(--bg-elevated);
-    border-color: var(--border-default);
-  }
-  .form-check-input:checked {
-    background-color: var(--accent-blue);
-    border-color: var(--accent-blue);
-  }
-
-  /* Bootstrap utility overrides */
-  .text-dark { color: var(--text-primary) !important; }
-  .text-white { color: var(--text-secondary) !important; }
-  .text-muted { color: var(--text-muted) !important; }
-
-  /* d3 axes */
-  .axis path,
-  .axis line {
-    fill: none;
-    stroke: var(--text-muted);
-    stroke-width: 1;
-    shape-rendering: crispEdges;
-    opacity: 0.2;
-  }
-  .axis text,
-  .tick text { fill: var(--text-muted); }
 }

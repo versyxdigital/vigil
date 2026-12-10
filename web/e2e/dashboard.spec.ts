@@ -207,6 +207,28 @@ test("shows the cards without the live charts in static mode", async ({ page }) 
   expect(seen).toEqual([]);
 });
 
+test("uses thresholds from the live reading in the compact window", async ({ page }) => {
+  await page.setViewportSize({ width: 420, height: 650 });
+  await page.addInitScript(() => Object.assign(window, { ipc: { postMessage() {} } }));
+  await collector(page, (socket) => {
+    socket.send(JSON.stringify({
+      ...reading(70),
+      usage_thresholds: { cpu: { warning: 55, critical: 70 } },
+    }));
+  });
+
+  await page.goto("/");
+
+  const titleBar = page.locator(".site-navbar.is-window");
+  await expect(titleBar.locator(".status-chip")).toHaveCount(0);
+  await expect(titleBar.getByRole("status")).toHaveText("LIVE");
+  await expect(titleBar.locator(".status-dot")).toHaveCSS("background-color", "rgb(52, 211, 153)");
+  const cpu = page.locator(".compact-card", { hasText: /CPU/ });
+  await expect(cpu).toHaveClass(/usage-critical/);
+  await expect(cpu.getByTitle("CPU utilisation: critical")).toHaveText("70.0%");
+  await expect(cpu.locator(".value-number")).toHaveCSS("color", "rgb(248, 113, 113)");
+});
+
 test("reconnects on its own when the feed is lost", async ({ page }) => {
   const seen = errors(page);
   const calls = await collector(page, (socket, before) => {

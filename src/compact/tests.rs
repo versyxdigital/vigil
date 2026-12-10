@@ -10,13 +10,14 @@ use slint::platform::{PointerEventButton, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition};
 
 use super::view::{self, History};
+use crate::native::save_preview;
 use crate::native::surface::{self, Frame, Surface};
 use crate::native::ui::{Charts, CompactWindow, Theme};
-use crate::native::{self, save_preview};
 use crate::server::probes::ProbeResult;
 use crate::snapshot::{DiskInfo, DiskIo, Gpu, GpuMemory, Process, ProcessCpu, Snapshot};
 
-const PAGE_DARK: [u8; 3] = [0x0a, 0x0e, 0x17];
+const PAGE_DARK: [u8; 3] = [0x10, 0x10, 0x14];
+const BAR: [u8; 3] = [0x18, 0x18, 0x1e];
 
 /// A made-up Windows machine, a little busy.
 pub(super) fn snapshot(second: u32) -> Snapshot {
@@ -245,7 +246,6 @@ impl Shown {
             (height as f32 * scale) as u32,
         );
         surface.resize(real_width, real_height, scale);
-        native::paint_page(&ui, real_width, real_height, scale);
         let mut shown = Shown {
             ui,
             surface,
@@ -320,36 +320,54 @@ const GPU_CARD: f32 = 46.0 + 6.0;
 /// And with one more disk's card above it; a disk's bar is this far
 /// under the memory card's.
 const DISK_CARD: f32 = 55.0 + 6.0;
-const AMBER: [u8; 3] = [0xfb, 0xbf, 0x24];
-const GREEN: [u8; 3] = [0x34, 0xd3, 0x99];
+const VIOLET: [u8; 3] = [0xa7, 0x8b, 0xfa];
+const AMBER: [u8; 3] = [0xea, 0xb5, 0x4f];
+const RED: [u8; 3] = [0xf8, 0x71, 0x71];
 
 #[test]
 fn draws_the_dashboard_at_its_usual_size() {
     let shown = Shown::new(420, 632, 1.0, true);
     shown.save("compact-dark");
     assert_eq!((shown.frame.width, shown.frame.height), (420, 632));
-    // The title bar is the dark slate of the web version's, not the page.
-    let bar = shown.at(60.0, 16.0);
-    assert!(apart(bar, [0x17, 0x20, 0x31]) < 24, "{bar:?}");
-    // Between two cards the page shows, tinted by its glows.
-    assert!(apart(shown.at(4.0, 300.0), PAGE_DARK) < 60);
-    // The memory card's bar is amber where it is filled and not beyond.
+    assert_eq!(shown.at(60.0, 16.0), BAR);
+    assert_eq!(shown.at(4.0, 300.0), PAGE_DARK);
+    // The memory card's bar is violet where it is filled.
     let bar_y = MEMORY_BAR_Y + GPU_CARD;
-    assert!(apart(shown.at(40.0, bar_y), AMBER) < 40);
-    assert!(apart(shown.at(380.0, bar_y), AMBER) > 100);
+    assert!(apart(shown.at(40.0, bar_y), VIOLET) < 40);
+    assert!(apart(shown.at(380.0, bar_y), VIOLET) > 100);
+}
+
+#[test]
+fn the_caption_is_clear_between_the_mark_and_controls() {
+    for width in [360, 420] {
+        let mut shown = Shown::new(width, 580, 1.0, true);
+        let caption_until = shown.ui.get_caption_until();
+        assert!(caption_until > width as f32 - 190.0);
+        let caption = shown.frame.pixels[..33 * width as usize].to_vec();
+        for row in caption.chunks_exact(width as usize).take(32) {
+            assert!(
+                row[36..caption_until as usize]
+                    .iter()
+                    .all(|pixel| pixel.rgb() == BAR)
+            );
+        }
+        shown.ui.set_live(false);
+        shown.paint();
+        assert_eq!(caption, shown.frame.pixels[..caption.len()]);
+    }
 }
 
 #[test]
 fn the_graphics_card_has_a_card_between_the_processor_and_memory() {
     let shown = Shown::new(420, 632, 1.0, true);
     // Where the memory card's bar would be without it is its own card,
-    // which has a pink sparkline and no bar.
-    assert!(apart(shown.at(40.0, MEMORY_BAR_Y), AMBER) > 100);
-    let pink = (236..332).any(|x| {
+    // which has a violet sparkline and no bar.
+    assert!(apart(shown.at(40.0, MEMORY_BAR_Y), VIOLET) > 100);
+    let trend = (236..332).any(|x| {
         (MEMORY_BAR_Y as u32 - 36..MEMORY_BAR_Y as u32 - 8)
-            .any(|y| apart(shown.at(x as f32, y as f32), [0xf4, 0x72, 0xb6]) < 40)
+            .any(|y| apart(shown.at(x as f32, y as f32), VIOLET) < 40)
     });
-    assert!(pink, "no pink line where the card's sparkline should be");
+    assert!(trend, "no violet line where the card's sparkline should be");
 }
 
 #[test]
@@ -357,53 +375,73 @@ fn a_machine_without_a_graphics_card_has_no_card_for_one() {
     let shown = Shown::of(without_a_graphics_card, 420, 580, 1.0, true);
     shown.save("compact-no-gpu");
     // Memory follows the processor directly, as it always did.
-    assert!(apart(shown.at(40.0, MEMORY_BAR_Y), AMBER) < 40);
-    assert!(apart(shown.at(40.0, MEMORY_BAR_Y + GPU_CARD), AMBER) > 100);
+    assert!(apart(shown.at(40.0, MEMORY_BAR_Y), VIOLET) < 40);
+    assert!(apart(shown.at(40.0, MEMORY_BAR_Y + GPU_CARD), VIOLET) > 100);
 }
 
 #[test]
 fn a_graphics_card_that_turns_up_gets_its_card_then() {
     let mut shown = Shown::of(without_a_graphics_card, 420, 632, 1.0, true);
-    assert!(apart(shown.at(40.0, MEMORY_BAR_Y), AMBER) < 40);
+    assert!(apart(shown.at(40.0, MEMORY_BAR_Y), VIOLET) < 40);
     shown.readings = snapshot;
     shown.read(61);
     shown.paint();
-    assert!(apart(shown.at(40.0, MEMORY_BAR_Y + GPU_CARD), AMBER) < 40);
+    assert!(apart(shown.at(40.0, MEMORY_BAR_Y + GPU_CARD), VIOLET) < 40);
 }
 
 #[test]
 fn every_disk_has_a_card_of_its_own() {
     let shown = Shown::of(with_more_disks, 420, 754, 1.0, true);
     shown.save("compact-disks-dark");
-    // Three green bars under memory's amber one, each as long as its disk
-    // is full: 55%, 84% and 12%.
+    // Only the disk above its warning threshold uses amber.
     let first = MEMORY_BAR_Y + GPU_CARD + DISK_CARD;
-    assert!(apart(shown.at(40.0, first - DISK_CARD), AMBER) < 40);
-    for (card, full_at, empty_at) in [(0.0, 200.0, 260.0), (1.0, 320.0, 380.0), (2.0, 40.0, 80.0)] {
+    assert!(apart(shown.at(40.0, first - DISK_CARD), VIOLET) < 40);
+    for (card, full_at, empty_at, colour) in [
+        (0.0, 200.0, 260.0, VIOLET),
+        (1.0, 320.0, 380.0, AMBER),
+        (2.0, 40.0, 80.0, VIOLET),
+    ] {
         let y = first + card * DISK_CARD;
-        assert!(apart(shown.at(full_at, y), GREEN) < 40, "card {card}");
-        assert!(apart(shown.at(empty_at, y), GREEN) > 100, "card {card}");
+        assert!(apart(shown.at(full_at, y), colour) < 40, "card {card}");
+        assert!(apart(shown.at(empty_at, y), colour) > 100, "card {card}");
     }
     // And no fourth.
-    assert!(apart(shown.at(40.0, first + 3.0 * DISK_CARD), GREEN) > 100);
+    assert!(apart(shown.at(40.0, first + 3.0 * DISK_CARD), VIOLET) > 100);
 
     Shown::of(with_more_disks, 420, 754, 1.0, false).save("compact-disks-light");
+}
+
+#[test]
+fn disk_colour_follows_its_configured_threshold() {
+    fn lower_disk_threshold(second: u32) -> Snapshot {
+        let mut reading = snapshot(second);
+        reading.usage_thresholds.disk.warning = 40.0;
+        reading.usage_thresholds.disk.critical = 50.0;
+        reading
+    }
+    let mut shown = Shown::new(420, 632, 1.0, true);
+    let first_disk_bar = MEMORY_BAR_Y + GPU_CARD + DISK_CARD;
+    assert!(apart(shown.at(40.0, first_disk_bar), VIOLET) < 40);
+    shown.readings = lower_disk_threshold;
+    shown.read(61);
+    shown.paint();
+    assert!(apart(shown.at(40.0, first_disk_bar), RED) < 40);
 }
 
 #[test]
 fn a_disk_that_is_plugged_in_gets_its_card_then() {
     let mut shown = Shown::new(420, 754, 1.0, true);
     let second_card = MEMORY_BAR_Y + GPU_CARD + 2.0 * DISK_CARD;
-    assert!(apart(shown.at(320.0, second_card), GREEN) > 100);
+    assert!(apart(shown.at(320.0, second_card), AMBER) > 100);
     shown.readings = with_more_disks;
     shown.read(61);
     shown.paint();
-    assert!(apart(shown.at(320.0, second_card), GREEN) < 40);
+    assert!(apart(shown.at(320.0, second_card), AMBER) < 40);
     // And loses it when it is taken away again.
     shown.readings = snapshot;
     shown.read(62);
     shown.paint();
-    assert!(apart(shown.at(320.0, second_card), GREEN) > 100);
+    assert!(apart(shown.at(320.0, second_card), AMBER) > 100);
 }
 
 #[test]
@@ -418,7 +456,7 @@ fn draws_sharper_on_a_scaled_display() {
     let shown = Shown::new(420, 580, 1.5, true);
     shown.save("compact-dark-150");
     assert_eq!((shown.frame.width, shown.frame.height), (630, 870));
-    assert!(apart(shown.at(200.0, 16.0), [0x17, 0x20, 0x31]) < 24);
+    assert_eq!(shown.at(200.0, 16.0), BAR);
 }
 
 #[test]
@@ -426,9 +464,9 @@ fn the_light_theme_is_light() {
     let shown = Shown::new(420, 632, 1.0, false);
     shown.save("compact-light");
     let page = shown.at(4.0, 300.0);
-    assert!(page.iter().all(|c| *c > 0xc0), "{page:?}");
+    assert_eq!(page, [0xf2, 0xf2, 0xf4]);
     // The title bar stays dark in both themes.
-    assert!(shown.at(200.0, 16.0).iter().all(|c| *c < 0x60));
+    assert_eq!(shown.at(200.0, 16.0), BAR);
 }
 
 #[test]

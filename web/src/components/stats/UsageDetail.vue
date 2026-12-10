@@ -1,9 +1,11 @@
 <script setup lang="ts">
+import type { UsageBand } from "@/utilities/usage";
 import type { UsageInformation } from "@/interfaces/SystemInformation";
 import { formatSize } from "@/utilities/format-size";
 
 defineProps<{
   detail: UsageInformation;
+  band?: UsageBand;
   /** What is fitted, where that is known: "DDR4 · Corsair" for memory. */
   hardware?: string;
 }>();
@@ -11,7 +13,7 @@ defineProps<{
 
 <template>
   <div class="metric-block">
-    <div class="metric-primary metric-num">
+    <div class="metric-primary metric-num" :class="band && `usage-${band}`" :title="band ? `Utilisation: ${band}` : undefined">
       <span class="metric-value">{{ detail.percent }}</span>
       <span class="metric-unit">%</span>
     </div>
@@ -19,10 +21,7 @@ defineProps<{
     <div class="usage-bar">
       <div
         class="usage-bar-fill"
-        :class="{
-          'is-warn': detail.percent >= 75 && detail.percent < 90,
-          'is-crit': detail.percent >= 90,
-        }"
+        :class="`usage-${band ?? 'normal'}`"
         :style="{ width: Math.min(100, Math.max(2, detail.percent)) + '%' }"
       ></div>
     </div>
@@ -53,11 +52,11 @@ defineProps<{
 .metric-value {
   font-size: var(--fs-hero);
   font-weight: 400;
-  color: #111827;
+  color: var(--text-primary);
 }
 .metric-unit {
   font-size: var(--fs-body);
-  color: #6b7280;
+  color: var(--text-muted);
   font-weight: 500;
   margin-left: 4px;
 }
@@ -67,7 +66,7 @@ defineProps<{
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.18em;
-  color: #6b7280;
+  color: var(--text-muted);
   margin-top: 6px;
   margin-bottom: 0.5rem;
 }
@@ -83,21 +82,19 @@ defineProps<{
 
 .usage-bar {
   height: 4px;
-  background: rgba(15, 23, 42, 0.06);
+  background: var(--bg-elevated);
   border-radius: 999px;
   overflow: hidden;
 }
 .usage-bar-fill {
   height: 100%;
-  background: linear-gradient(90deg, #10b981, #34d399);
+  background: var(--usage-tone);
   border-radius: 999px;
   transition: width 0.5s ease, background 0.3s ease;
 }
-.usage-bar-fill.is-warn { background: linear-gradient(90deg, #f59e0b, #fbbf24); }
-.usage-bar-fill.is-crit { background: linear-gradient(90deg, #ef4444, #f87171); }
 
 .metric-rows {
-  border-top: 1px solid rgba(15, 23, 42, 0.06);
+  border-top: 1px solid var(--border-subtle);
   padding-top: 0.55rem;
   display: flex;
   flex-direction: column;
@@ -117,14 +114,14 @@ defineProps<{
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.row-label { color: #6b7280; }
+.row-label { color: var(--text-muted); }
 .row-value {
-  color: #1f2937;
+  color: var(--text-secondary);
   font-weight: 600;
   font-feature-settings: "tnum";
   font-variant-numeric: tabular-nums;
 }
-.row-unit { color: #9ca3af; font-weight: 500; font-size: var(--fs-micro); margin-left: 3px; }
+.row-unit { color: var(--text-dim); font-weight: 500; font-size: var(--fs-micro); margin-left: 3px; }
 
 body[data-theme="dark"] .metric-value { color: var(--text-primary); }
 body[data-theme="dark"] .metric-unit  { color: var(--text-muted); }

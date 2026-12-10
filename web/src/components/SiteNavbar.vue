@@ -51,7 +51,7 @@ const node = computed(() => {
 
 <template>
   <nav
-    class="navbar navbar-expand-lg site-navbar shadow-lg"
+    class="navbar navbar-expand-lg site-navbar"
     :class="{ 'is-window': frame.framed.value, 'is-compact': compact }"
     @mousedown="barPressed"
   >
@@ -86,13 +86,13 @@ const node = computed(() => {
                whether its data is coming. -->
           <span
             v-if="$route.name !== 'settings'"
-            class="status-chip"
-            :class="`status-${system.status}`"
+            class="status-indicator"
+            :class="[`status-${system.status}`, { 'status-chip': !frame.framed.value }]"
             :title="STATUS[system.status].title"
             role="status"
           >
-            <span class="status-dot"></span>
-            <span class="status-text">{{ STATUS[system.status].text }}</span>
+            <span class="status-dot" aria-hidden="true"></span>
+            <span :class="{ 'visually-hidden': frame.framed.value }">{{ STATUS[system.status].text }}</span>
           </span>
 
           <!-- Node identifier -->
@@ -238,33 +238,12 @@ const node = computed(() => {
 
 <style scoped>
 .site-navbar {
-  background: var(--header-grad);
-  color: #f1f5f9;
+  background: var(--chrome-bg);
+  color: var(--chrome-text);
   position: sticky;
   top: 0;
   z-index: 1030;
-  overflow: hidden;
-  border-bottom: 1px solid rgba(96, 165, 250, 0.22);
-}
-.site-navbar::before {
-  content: "";
-  position: absolute;
-  inset: 0;
-  background-image:
-    linear-gradient(rgba(96, 165, 250, 0.04) 1px, transparent 1px),
-    linear-gradient(90deg, rgba(96, 165, 250, 0.04) 1px, transparent 1px);
-  background-size: 32px 32px;
-  pointer-events: none;
-  opacity: 0.6;
-}
-.site-navbar::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  background:
-    radial-gradient(700px circle at 0% 0%, rgba(59, 130, 246, 0.16), transparent 50%),
-    radial-gradient(500px circle at 100% 100%, rgba(34, 211, 238, 0.1), transparent 50%);
-  pointer-events: none;
+  border-bottom: 1px solid var(--chrome-edge);
 }
 .nav-container { position: relative; z-index: 1; }
 
@@ -289,44 +268,37 @@ const node = computed(() => {
 .control-divider {
   width: 1px;
   height: 22px;
-  background: rgba(255, 255, 255, 0.1);
+  background: var(--chrome-edge);
   margin: 0 0.1rem;
 }
 
 /* ---------- Status chip ---------- */
-.status-chip {
+.status-indicator {
   display: inline-flex;
   align-items: center;
   gap: 0.45rem;
-  padding: 0.32rem 0.7rem;
-  border-radius: 6px;
   font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: var(--fs-micro);
   font-weight: 700;
   letter-spacing: 0.16em;
-  background: rgba(255, 255, 255, 0.04);
-  border: 1px solid rgba(255, 255, 255, 0.08);
   white-space: nowrap;
+}
+.status-chip {
+  padding: 0.32rem 0.7rem;
+  border: 1px solid var(--chrome-edge);
+  border-radius: 6px;
 }
 .status-dot {
   width: 7px;
   height: 7px;
   border-radius: 50%;
   background: currentColor;
-  box-shadow: 0 0 10px currentColor;
 }
 .status-live         { color: #34d399; }
-.status-connecting   { color: #94a3b8; }
+.status-connecting   { color: var(--chrome-muted); }
 .status-reconnecting { color: #f87171; }
-.status-static       { color: #fbbf24; }
+.status-static       { color: #eab54f; }
 .status-offline      { color: #f87171; }
-/* Pulses while readings arrive, and while the feed is being tried. */
-.status-live .status-dot,
-.status-connecting .status-dot,
-.status-reconnecting .status-dot {
-  animation: live-pulse 1.4s ease-in-out infinite;
-}
-
 /* ---------- Node identifier chip ---------- */
 .node-chip {
   display: inline-flex;
@@ -338,13 +310,13 @@ const node = computed(() => {
   font-size: var(--fs-micro);
   font-weight: 600;
   letter-spacing: 0.06em;
-  color: #cbd5e1;
-  background: rgba(255, 255, 255, 0.03);
-  border: 1px solid rgba(255, 255, 255, 0.06);
+  color: var(--chrome-text);
+  background: var(--chrome-control);
+  border: 1px solid var(--chrome-control);
   max-width: 220px;
   overflow: hidden;
 }
-.node-icon { font-size: var(--fs-caption); color: #60a5fa; flex-shrink: 0; }
+.node-icon { font-size: var(--fs-caption); color: var(--chrome-muted); flex-shrink: 0; }
 .node-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* ---------- Settings button ---------- */
@@ -355,10 +327,10 @@ const node = computed(() => {
   width: 30px;
   height: 24px;
   border-radius: 999px;
-  color: #cbd5e1;
+  color: var(--chrome-text);
   font-size: var(--fs-caption);
-  background: rgba(255, 255, 255, 0.06);
-  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: var(--chrome-control);
+  border: 1px solid var(--chrome-edge);
   transition: background 0.2s ease, border-color 0.2s ease, color 0.2s ease;
 }
 /* As a button rather than a link, it brings padding of its own. */
@@ -370,8 +342,8 @@ button.nav-button {
 .nav-button:hover,
 .nav-button:focus-visible {
   color: #ffffff;
-  background: rgba(255, 255, 255, 0.1);
-  border-color: rgba(255, 255, 255, 0.18);
+  background: var(--chrome-edge);
+  border-color: var(--chrome-accent);
 }
 
 /* ---------- Title bar of the full dashboard's window ---------- */
@@ -401,7 +373,6 @@ button.nav-button {
 .is-window .navbar-brand :deep(.site-logo) {
   width: 24px;
   height: 24px;
-  filter: drop-shadow(0 2px 8px rgba(34, 211, 238, 0.35));
 }
 /* Never folds into a menu: the row is short enough at any window size. */
 .is-window .navbar-toggler { display: none; }
@@ -418,7 +389,6 @@ button.nav-button {
   min-width: 0;
 }
 .is-window .control-divider { display: block; height: 16px; }
-.is-window .status-chip,
 .is-window .node-chip {
   padding: 0.2rem 0.55rem;
 }
@@ -440,7 +410,7 @@ button.nav-button {
   padding: 0;
   border: 0;
   background: transparent;
-  color: #cbd5e1;
+  color: var(--chrome-text);
   transition: background 0.12s ease, color 0.12s ease;
 }
 .window-button svg {
@@ -453,12 +423,12 @@ button.nav-button {
 }
 .window-close svg { shape-rendering: geometricPrecision; }
 .window-button:hover {
-  background: rgba(255, 255, 255, 0.1);
+  background: var(--chrome-edge);
   color: #ffffff;
 }
 .window-button:active { background: rgba(255, 255, 255, 0.16); }
 .window-button:focus-visible {
-  outline: 2px solid #60a5fa;
+  outline: 2px solid var(--chrome-accent);
   outline-offset: -2px;
 }
 .window-close:hover {
@@ -505,11 +475,6 @@ button.nav-button {
 }
 .is-compact .nav-controls { gap: 0.35rem; }
 .is-compact .control-divider { display: none; }
-.is-compact .status-chip {
-  gap: 0.35rem;
-  padding: 0.12rem 0.45rem;
-  font-size: 9px;
-}
 .is-compact .status-dot {
   width: 6px;
   height: 6px;
@@ -534,11 +499,6 @@ button.nav-button {
   transform: translateX(20px);
 }
 .is-compact .window-button { width: 40px; }
-/* Narrower than this, the word goes and the dot says it. */
-@media (max-width: 379.98px) {
-  .is-compact .status-text { display: none; }
-}
-
 /* ---------- Toggle switches ---------- */
 .nav-toggle {
   position: relative;
@@ -562,13 +522,13 @@ button.nav-button {
   height: 24px;
   padding: 0 6px;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.06);
-  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: var(--chrome-control);
+  border: 1px solid var(--chrome-edge);
   transition: background 0.2s ease, border-color 0.2s ease;
 }
 .nav-toggle:hover .nav-toggle-track {
-  background: rgba(255, 255, 255, 0.1);
-  border-color: rgba(255, 255, 255, 0.18);
+  background: var(--chrome-edge);
+  border-color: var(--chrome-accent);
 }
 
 .track-icon {
@@ -576,8 +536,8 @@ button.nav-button {
   z-index: 1;
   transition: color 0.2s ease;
 }
-.track-icon-left  { color: #fbbf24; }
-.track-icon-right { color: #94a3b8; }
+.track-icon-left  { color: var(--chrome-muted); }
+.track-icon-right { color: var(--chrome-muted); }
 
 .nav-toggle-thumb {
   position: absolute;
@@ -585,21 +545,23 @@ button.nav-button {
   left: 2px;
   width: 18px;
   height: 18px;
-  background: #f9fafb;
+  background: var(--chrome-text);
   border-radius: 50%;
-  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.45);
   transition: transform 0.25s cubic-bezier(0.34, 1.56, 0.64, 1);
 }
 .nav-toggle input:checked ~ .nav-toggle-track .nav-toggle-thumb {
   transform: translateX(26px);
 }
-.nav-toggle input:checked ~ .nav-toggle-track .track-icon-left  { color: #6b7280; }
-.nav-toggle input:checked ~ .nav-toggle-track .track-icon-right { color: #c084fc; }
-
-@keyframes live-pulse {
-  0%, 100% { opacity: 1; }
-  50%      { opacity: 0.4; }
+.nav-toggle input:focus-visible ~ .nav-toggle-track {
+  outline: 2px solid var(--chrome-accent);
+  outline-offset: 2px;
 }
+.nav-toggle input:checked ~ .nav-toggle-track {
+  background: var(--chrome-selection);
+  border-color: var(--chrome-accent);
+}
+.nav-toggle input:checked ~ .nav-toggle-track .nav-toggle-thumb { background: var(--accent); }
+.nav-toggle input:checked ~ .nav-toggle-track .track-icon-right { color: var(--accent-on); }
 
 /* ---------- Mobile ---------- */
 @media (max-width: 991.98px) {

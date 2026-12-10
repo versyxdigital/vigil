@@ -3,6 +3,8 @@
 // opened for development with VIGIL_CONTROL_PORT and VIGIL_CONTROL_TOKEN
 // (see src/server/control.rs in the collector).
 
+import type { UsageThresholds } from "@/utilities/usage";
+
 export interface Probe {
   name: string;
   url: string;
@@ -18,6 +20,7 @@ export interface Settings {
   ws_push_interval: number;
   probes: Probe[];
   probe_timeout: number;
+  usage_thresholds?: UsageThresholds;
 }
 
 export interface ControlStatus {

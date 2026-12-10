@@ -117,7 +117,7 @@ impl Supervisor {
         search: bool,
         active_ws: Arc<AtomicUsize>,
     ) -> Self {
-        let sampler = Sampler::new(settings.ws_push_interval);
+        let sampler = Sampler::new(settings.ws_push_interval, settings.usage_thresholds);
         let push_interval_ms = Arc::new(AtomicU64::new(sampler.interval().as_millis() as u64));
         let max_ws = Arc::new(AtomicUsize::new(settings.max_ws_connections));
         let (status, _) = watch::channel(Status::default());
@@ -286,6 +286,7 @@ impl Supervisor {
         self.max_ws
             .store(settings.max_ws_connections, Ordering::Release);
         self.sampler.set_interval(settings.ws_push_interval);
+        self.sampler.set_usage_thresholds(settings.usage_thresholds);
         self.push_interval_ms.store(
             self.sampler.interval().as_millis() as u64,
             Ordering::Release,

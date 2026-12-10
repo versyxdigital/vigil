@@ -245,25 +245,28 @@ doesn't wait at all. So after `ws_push_interval` is lengthened (from 1 s
 to 60 s, say) an open page may show RECONNECTING once or twice, briefly,
 while it learns the new rate.
 
-### The chip and the loading overlay
+### Connection status and the loading overlay
 
-The navbar's chip shows `system.status`, where the data stands rather
-than only the mode chosen. The live switch still shows the mode.
+The navbar shows `system.status`, which tracks the current data feed.
+The live switch shows the selected connection mode.
 
-| `status` | Text | When | Colour | Dot |
-|---|---|---|---|---|
-| `live` | LIVE | Live mode, frames arriving | green `#34d399` | pulses |
-| `connecting` | CONNECTING | Live mode, before the first frame | slate `#94a3b8` | pulses |
-| `reconnecting` | RECONNECTING | Live mode, after a try failed or the feed was lost, until a frame arrives | red `#f87171` | pulses |
-| `static` | STATIC | Static mode | amber `#fbbf24` | steady |
-| `offline` | OFFLINE | Static mode, the last `/system` read failed | red `#f87171` | steady |
+| `status` | Text | When | Colour |
+|---|---|---|---|
+| `live` | LIVE | Live mode, frames arriving | Green |
+| `connecting` | CONNECTING | Live mode, before the first frame | Grey |
+| `reconnecting` | RECONNECTING | Live mode, after a try failed or the feed was lost, until a frame arrives | Red |
+| `static` | STATIC | Static mode | Amber |
+| `offline` | OFFLINE | Static mode, the last `/system` read failed | Red |
 
-Each state has its class (`status-live` …) and a tooltip; the static
-ones give the 30 s interval. The chip has `role="status"`.
+Each state has its class (`status-live` …) and a tooltip. The static
+ones give the 30 s interval. The indicator has `role="status"`. The
+browser shows the label. The WebView2 title bar shows a steady dot and
+exposes the state in the tooltip and visually hidden text.
 
 [PageLoading.vue](../web/src/components/PageLoading.vue) is up only until
-the dashboard first has data, and never comes back after that: later
-failures show only in the chip. `DashboardView` draws nothing until then.
+the dashboard first has data, and never comes back after that. The
+navbar indicator shows later failures. `DashboardView` draws nothing
+until then.
 Its messages run "Connecting to system monitor...", "Opening websocket
 connection...", "Websocket connected, loading dashboard...". In live mode
 it goes with the first frame, in static mode with the first good
@@ -307,8 +310,8 @@ bottom row `col-lg-8`/`col-lg-4`.
 
 Top Processes uses only `processes`, the list by memory; the lists by CPU
 and GPU are used only in the compact layout. The charts view merges
-entries with the same name, charts their memory and colours them with
-`seriesToColor` (a fixed map, else a hash of the name). The table view
+entries with the same name and charts their memory in muted violet and
+grey shades. The table view
 (`DataTable`) has one column per key of the first entry (`pid`, `name`,
 `username`, `mem`, `cpu` as a share of one core, and `gpu` where sent)
 and starts sorted by the `sortKey` and `sortOrder` it is given: `mem`,
@@ -336,11 +339,16 @@ is one column of `CompactCard` rows, "live" meaning the same as above:
 | GPU, with a card | `gpuModel(name)`, `usage`, `mem.used`/`total`, `temp` when above 0 | `gpu`, floor 25 |
 | Memory | `memoryName(mem)`, `percent` with a bar, used/total/free | `mem`, fixed 0–100 |
 | Disk, one per `shownDisks` entry | `diskName` ("C: · Games", trailing backslashes trimmed), `percent` with a bar, used/total, throughput | `disks[mountpoint]`, floor 1 MiB/s |
-| Network | ↓ `rx` (cyan), ↑ `tx` (rose) | `tx` and `rx` on one scale, floor 64 KiB/s |
+| Network | ↓ `rx`, ↑ `tx` | `tx` and `rx` use two violet tones on one scale, floor 64 KiB/s |
 | Services, Top processes | `CompactServices`, `CompactProcesses` | — |
 
-Temperatures are coloured by `mapTemperatureColor`: green, orange above
+Temperatures are coloured by `mapTemperatureColor`: green, amber above
 50 °C, red above 70 °C.
+
+Utilisation readings in both layouts use the current snapshot’s
+`usage_thresholds`. Normal values use violet meters, while warning and
+critical values take amber and red. Older payloads use the standard
+thresholds documented in [Configuration](../README.md#configuration).
 
 **Disks.** The list is `realtime.disks` when live and non-empty, else
 `data.disks`. `shownDisks` ([hardware.ts](../web/src/utilities/hardware.ts))
@@ -436,13 +444,10 @@ included; an icon has to be added there to be drawn. Nothing converts
 
 ## Theme
 
-`body[data-theme]` is `dark` or `light`. Light is the base in
-[main.scss](../web/src/assets/main.scss); dark overrides live under
-`body[data-theme="dark"]`: the dark palette in
-[dark.scss](../web/src/assets/dark.scss), a few rules in main.scss itself,
-and each component's scoped styles. The compact layout sets its own `--c-*`
-and `--t-*` tokens on `.compact-root` for both themes. The design language
-is in [web/BRANDING.md](../web/BRANDING.md).
+`body[data-theme]` selects the graphite or light palette in
+[the dashboard styles](../web/src/assets). The full and compact layouts
+use violet for controls and normal telemetry. [The branding guide](../web/BRANDING.md)
+describes the shared web and native palette.
 
 `theme.load()` applies the saved choice, or dark when there is none. The
 navbar's sun/moon switch calls `theme.toggle()`, which calls `set()` and

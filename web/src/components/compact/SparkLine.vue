@@ -14,6 +14,7 @@ export interface SparkSeries {
   values: number[];
   /** Any CSS colour, a theme variable included. */
   color: string;
+  dashed?: boolean;
 }
 
 const props = withDefaults(
@@ -57,7 +58,7 @@ const paths = computed(() =>
       d3Area()
         .curve(curveMonotoneX)
         .y0(HEIGHT)(points) ?? "";
-    return { id: `${uid}-${i}`, color: s.color, stroke, fill, drawn: points.length > 1 };
+    return { id: `${uid}-${i}`, color: s.color, dashed: s.dashed, stroke, fill, drawn: points.length > 1 };
   }),
 );
 </script>
@@ -73,14 +74,14 @@ const paths = computed(() =>
     <title>{{ label }}</title>
     <defs>
       <linearGradient v-for="p in paths" :id="p.id" :key="p.id" x1="0" y1="0" x2="0" y2="1">
-        <stop offset="0%" :style="{ stopColor: p.color }" stop-opacity="0.28" />
+        <stop offset="0%" :style="{ stopColor: p.color }" stop-opacity="0.16" />
         <stop offset="100%" :style="{ stopColor: p.color }" stop-opacity="0" />
       </linearGradient>
     </defs>
     <template v-for="p in paths" :key="p.id">
       <template v-if="p.drawn">
-        <path :d="p.fill" :fill="`url(#${p.id})`" />
-        <path class="spark-line" :d="p.stroke" :style="{ stroke: p.color }" />
+        <path :d="p.fill" v-if="!p.dashed" :fill="`url(#${p.id})`" />
+        <path class="spark-line" :d="p.stroke" :style="{ stroke: p.color, strokeDasharray: p.dashed ? '3 3' : undefined }" />
       </template>
     </template>
   </svg>

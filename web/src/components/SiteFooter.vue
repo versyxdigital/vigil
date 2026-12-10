@@ -32,33 +32,12 @@ import { config } from "@/config";
 
 <style scoped>
 .site-footer {
-  background: var(--header-grad);
-  color: #cbd5e1;
+  background: var(--bg-surface);
+  color: var(--text-secondary);
   position: relative;
   overflow: hidden;
-  border-top: 1px solid rgba(96, 165, 250, 0.22);
+  border-top: 1px solid var(--border-default);
 }
-.site-footer::before {
-  content: "";
-  position: absolute;
-  inset: 0;
-  background-image:
-    linear-gradient(rgba(96, 165, 250, 0.04) 1px, transparent 1px),
-    linear-gradient(90deg, rgba(96, 165, 250, 0.04) 1px, transparent 1px);
-  background-size: 32px 32px;
-  pointer-events: none;
-  opacity: 0.5;
-}
-.site-footer::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  background:
-    radial-gradient(600px circle at 0% 0%, rgba(59, 130, 246, 0.08), transparent 50%),
-    radial-gradient(500px circle at 100% 100%, rgba(34, 211, 238, 0.06), transparent 50%);
-  pointer-events: none;
-}
-
 .footer-inner {
   position: relative;
   z-index: 1;
@@ -71,27 +50,27 @@ import { config } from "@/config";
 
 .footer-text {
   font-size: var(--fs-caption);
-  color: #9ca3af;
+  color: var(--text-muted);
   display: inline-flex;
   align-items: center;
   gap: 0.45rem;
   flex-wrap: wrap;
 }
 .footer-link {
-  color: #34d399;
+  color: var(--accent-ink);
   text-decoration: none;
   font-weight: 600;
   transition: color 0.15s ease;
 }
 .footer-link:hover {
-  color: #6ee7b7;
+  color: var(--accent-ink);
   text-decoration: underline;
 }
 .footer-sep {
-  color: rgba(96, 165, 250, 0.4);
+  color: var(--border-default);
   font-weight: 700;
 }
-.footer-attr { color: #9ca3af; }
+.footer-attr { color: var(--text-muted); }
 
 .footer-meta {
   display: inline-flex;
@@ -105,9 +84,9 @@ import { config } from "@/config";
   align-items: center;
   padding: 0.18rem 0.55rem;
   border-radius: 4px;
-  background: rgba(255, 255, 255, 0.04);
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  color: #94a3b8;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-default);
+  color: var(--text-muted);
   font-size: var(--fs-micro);
   font-weight: 600;
   letter-spacing: 0.06em;

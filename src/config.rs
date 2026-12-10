@@ -35,6 +35,129 @@ fn default_probes() -> Vec<Probe> {
     ]
 }
 
+/// The utilisation percentages at which a metric enters each band.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct UsageThreshold {
+    pub warning: f64,
+    pub critical: f64,
+}
+
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsageBand {
+    Normal,
+    Warning,
+    Critical,
+}
+
+impl UsageThreshold {
+    fn valid(self) -> bool {
+        0.0 < self.warning && self.warning < self.critical && self.critical <= 100.0
+    }
+
+    fn or_default(self, default: Self) -> Self {
+        if self.valid() { self } else { default }
+    }
+
+    /// Rates at a threshold already belong to the higher band.
+    #[cfg(any(windows, test))]
+    pub fn band(self, percent: f64) -> UsageBand {
+        if percent >= self.critical {
+            UsageBand::Critical
+        } else if percent >= self.warning {
+            UsageBand::Warning
+        } else {
+            UsageBand::Normal
+        }
+    }
+}
+
+/// The thresholds shared by the compact window and the dashboard.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(from = "UsageThresholdChanges")]
+pub struct UsageThresholds {
+    pub cpu: UsageThreshold,
+    pub gpu: UsageThreshold,
+    pub memory: UsageThreshold,
+    pub disk: UsageThreshold,
+}
+
+impl Default for UsageThresholds {
+    fn default() -> Self {
+        let regular = UsageThreshold {
+            warning: 80.0,
+            critical: 95.0,
+        };
+        Self {
+            cpu: regular,
+            gpu: UsageThreshold {
+                warning: 85.0,
+                ..regular
+            },
+            memory: regular,
+            disk: regular,
+        }
+    }
+}
+
+impl UsageThresholds {
+    /// A hand-edited file can specify an invalid pair. Keep the other
+    /// metrics' settings and fall back for that metric alone.
+    fn with_valid_pairs(self) -> Self {
+        let defaults = Self::default();
+        Self {
+            cpu: self.cpu.or_default(defaults.cpu),
+            gpu: self.gpu.or_default(defaults.gpu),
+            memory: self.memory.or_default(defaults.memory),
+            disk: self.disk.or_default(defaults.disk),
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct UsageThresholdChange {
+    warning: Option<f64>,
+    critical: Option<f64>,
+}
+
+impl UsageThresholdChange {
+    fn over(self, existing: UsageThreshold) -> UsageThreshold {
+        UsageThreshold {
+            warning: self.warning.unwrap_or(existing.warning),
+            critical: self.critical.unwrap_or(existing.critical),
+        }
+    }
+}
+
+/// Missing thresholds use the default on file reads and the saved value
+/// in a control API update.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct UsageThresholdChanges {
+    cpu: UsageThresholdChange,
+    gpu: UsageThresholdChange,
+    memory: UsageThresholdChange,
+    disk: UsageThresholdChange,
+}
+
+impl UsageThresholdChanges {
+    fn over(self, existing: UsageThresholds) -> UsageThresholds {
+        UsageThresholds {
+            cpu: self.cpu.over(existing.cpu),
+            gpu: self.gpu.over(existing.gpu),
+            memory: self.memory.over(existing.memory),
+            disk: self.disk.over(existing.disk),
+        }
+    }
+}
+
+impl From<UsageThresholdChanges> for UsageThresholds {
+    fn from(changes: UsageThresholdChanges) -> Self {
+        changes.over(Self::default())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
     #[serde(default = "default_log_enabled")]
@@ -53,6 +176,8 @@ pub struct Settings {
     pub probes: Vec<Probe>,
     #[serde(default = "default_probe_timeout")]
     pub probe_timeout: f64,
+    #[serde(default)]
+    pub usage_thresholds: UsageThresholds,
 }
 
 fn default_log_enabled() -> bool {
@@ -88,6 +213,7 @@ impl Default for Settings {
             ws_push_interval: DEFAULT_WS_PUSH_INTERVAL,
             probes: default_probes(),
             probe_timeout: DEFAULT_PROBE_TIMEOUT,
+            usage_thresholds: UsageThresholds::default(),
         }
     }
 }
@@ -123,6 +249,18 @@ impl Settings {
         if !(MIN_PROBE_TIMEOUT..=MAX_PROBE_TIMEOUT).contains(&self.probe_timeout) {
             return Err("The service check timeout must be between 0.1 and 120 seconds.".into());
         }
+        for (name, threshold) in [
+            ("CPU", self.usage_thresholds.cpu),
+            ("GPU", self.usage_thresholds.gpu),
+            ("memory", self.usage_thresholds.memory),
+            ("disk", self.usage_thresholds.disk),
+        ] {
+            if !threshold.valid() {
+                return Err(format!(
+                    "The {name} warning threshold must be above 0%, below the critical threshold, and the critical threshold must be at most 100%."
+                ));
+            }
+        }
         if !LOG_LEVELS.contains(&self.log_level.to_uppercase().as_str()) {
             return Err("The log level must be DEBUG, INFO, WARNING or ERROR.".into());
         }
@@ -154,13 +292,23 @@ impl Settings {
         let mut value = serde_json::to_value(self).map_err(|e| e.to_string())?;
         if let Some(current) = value.as_object_mut() {
             for (key, new) in changes {
+                if key == "usage_thresholds" {
+                    continue;
+                }
                 if !current.contains_key(key) {
                     return Err(format!("\"{key}\" isn't a setting."));
                 }
                 current.insert(key.clone(), new.clone());
             }
         }
-        serde_json::from_value(value).map_err(|e| format!("That setting isn't valid: {e}"))
+        let invalid = |error| format!("That setting isn't valid: {error}");
+        let mut settings: Self = serde_json::from_value(value).map_err(invalid)?;
+        if let Some(new) = changes.get("usage_thresholds") {
+            let changes: UsageThresholdChanges =
+                serde_json::from_value(new.clone()).map_err(invalid)?;
+            settings.usage_thresholds = changes.over(self.usage_thresholds);
+        }
+        Ok(settings)
     }
 }
 
@@ -299,7 +447,9 @@ fn load_settings_at(dir: &Path) -> (Settings, Vec<Note>) {
 /// ``Out-File`` save UTF-8 with a byte order mark, which serde_json
 /// rejects; strip it so a settings file edited on Windows still parses.
 fn parse_settings(raw: &str) -> serde_json::Result<Settings> {
-    serde_json::from_str(raw.strip_prefix('\u{feff}').unwrap_or(raw))
+    let mut settings: Settings = serde_json::from_str(raw.strip_prefix('\u{feff}').unwrap_or(raw))?;
+    settings.usage_thresholds = settings.usage_thresholds.with_valid_pairs();
+    Ok(settings)
 }
 
 /// Writes the settings file. The new contents go to a file beside it
@@ -553,8 +703,8 @@ mod tests {
     use std::path::PathBuf;
 
     use super::{
-        Settings, WindowPlace, WindowState, is_web_address, load_settings_at, peek_settings_at,
-        worth_logging,
+        Settings, UsageBand, UsageThresholds, WindowPlace, WindowState, is_web_address,
+        load_settings_at, parse_settings, peek_settings_at, worth_logging,
     };
 
     #[test]
@@ -646,6 +796,51 @@ mod tests {
         assert!(bad(|s| s.probes[0].url = "ftp://x".into()).contains("http"));
         assert!(bad(|s| s.probe_timeout = 120.5).contains("timeout"));
         assert!(bad(|s| s.probe_timeout = f64::NAN).contains("timeout"));
+        assert!(bad(|s| s.usage_thresholds.cpu.warning = 95.0).contains("CPU warning threshold"));
+        assert!(bad(|s| s.usage_thresholds.gpu.critical = 100.1).contains("GPU warning threshold"));
+        assert!(
+            bad(|s| s.usage_thresholds.memory.warning = 0.0).contains("memory warning threshold")
+        );
+    }
+
+    #[test]
+    fn manual_thresholds_keep_other_settings_and_default_invalid_pairs() {
+        let settings = parse_settings(
+            r#"{"port_number":4700,"usage_thresholds":{
+                "cpu":{"warning":75},"gpu":{"critical":92},"disk":{"warning":95,"critical":90}
+            }}"#,
+        )
+        .unwrap();
+        let defaults = UsageThresholds::default();
+        let thresholds = settings.usage_thresholds;
+        assert_eq!(settings.port_number, 4700);
+        assert_eq!(thresholds.cpu.warning, 75.0);
+        assert_eq!(thresholds.cpu.critical, defaults.cpu.critical);
+        assert_eq!(thresholds.gpu.warning, defaults.gpu.warning);
+        assert_eq!(thresholds.gpu.critical, 92.0);
+        assert_eq!(thresholds.memory, defaults.memory);
+        assert_eq!(thresholds.disk, defaults.disk);
+    }
+
+    #[test]
+    fn a_threshold_patch_preserves_other_fields_and_bands_include_the_boundary() {
+        let settings = parse_settings(
+            r#"{"usage_thresholds":{"gpu":{"warning":75,"critical":88},"disk":{"warning":87}}}"#,
+        )
+        .unwrap();
+        let changed = settings
+            .merged(&serde_json::json!({ "usage_thresholds": { "gpu": { "warning": 70.0 } } }))
+            .unwrap();
+        let thresholds = changed.usage_thresholds;
+        assert_eq!(thresholds.disk, settings.usage_thresholds.disk);
+        assert_eq!(
+            thresholds.gpu.critical,
+            settings.usage_thresholds.gpu.critical
+        );
+        assert_eq!(thresholds.gpu.band(69.9), UsageBand::Normal);
+        assert_eq!(thresholds.gpu.band(70.0), UsageBand::Warning);
+        assert_eq!(thresholds.gpu.band(88.0), UsageBand::Critical);
+        assert!(changed.validate().is_ok());
     }
 
     #[test]

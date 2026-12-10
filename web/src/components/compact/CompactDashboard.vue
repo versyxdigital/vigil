@@ -8,6 +8,7 @@ import { computed } from "vue";
 import { useSystemStore } from "@/stores/system";
 import { formatSize } from "@/utilities/format-size";
 import { formatRate } from "@/utilities/format-rate";
+import { usageBand, type UsageMetric } from "@/utilities/usage";
 import { mapTemperatureColor } from "@/utilities/color-map";
 import { diskName, diskThroughput, gpuModel, memoryName, shownDisks } from "@/utilities/hardware";
 import CompactCard from "./CompactCard.vue";
@@ -104,13 +105,15 @@ const disks = computed(() => {
 const rx = computed(() => rate(now.value.network?.rx_bytes_per_sec));
 const tx = computed(() => rate(now.value.network?.tx_bytes_per_sec));
 
-const RX = "var(--t-cyan)";
-const TX = "var(--t-rose)";
+const band = (metric: UsageMetric, value?: number) =>
+  usageBand(value, metric, system.usageThresholds);
+const PRIMARY = "var(--accent-ink)";
+const COMPARE = "var(--accent-compare)";
 </script>
 
 <template>
   <div class="compact-root">
-    <CompactCard :title="platform?.distro || 'Platform'" tone="blue">
+    <CompactCard :title="platform?.distro || 'Platform'">
       <template #icon><img :src="platformLogo" alt="" /></template>
       <template #sub>
         <span class="k">Kernel</span> {{ platform?.kernel || "–" }}
@@ -125,7 +128,7 @@ const TX = "var(--t-rose)";
       title="CPU"
       :name="now.cpu?.name || undefined"
       icon="fa-solid fa-microchip"
-      tone="purple"
+      :band="band('cpu', now.cpu?.usage)"
       :value="percent(now.cpu?.usage, 1)"
       unit="%"
     >
@@ -139,7 +142,7 @@ const TX = "var(--t-rose)";
       </template>
       <template #spark>
         <SparkLine
-          :series="[{ values: system.history.cpu, color: 'var(--t-purple)' }]"
+          :series="[{ values: system.history.cpu, color: PRIMARY }]"
           :floor="25"
           label="CPU use over the last minute"
         />
@@ -151,7 +154,7 @@ const TX = "var(--t-rose)";
       title="GPU"
       :name="gpuModel(gpu.name) || undefined"
       icon="fa-solid fa-gpu-card"
-      tone="pink"
+      :band="band('gpu', gpu.usage)"
       :value="percent(gpu.usage, 1)"
       unit="%"
     >
@@ -163,7 +166,7 @@ const TX = "var(--t-rose)";
       </template>
       <template #spark>
         <SparkLine
-          :series="[{ values: system.history.gpu, color: 'var(--t-pink)' }]"
+          :series="[{ values: system.history.gpu, color: PRIMARY }]"
           :floor="25"
           label="GPU use over the last minute"
         />
@@ -174,7 +177,7 @@ const TX = "var(--t-rose)";
       title="Memory"
       :name="memoryName(now.mem) || undefined"
       icon="fa-solid fa-memory"
-      tone="amber"
+      :band="band('memory', now.mem?.percent)"
       :value="percent(now.mem?.percent, 1)"
       unit="%"
       :bar="now.mem?.percent ?? 0"
@@ -184,7 +187,7 @@ const TX = "var(--t-rose)";
       </template>
       <template #spark>
         <SparkLine
-          :series="[{ values: system.history.mem, color: 'var(--t-amber)' }]"
+          :series="[{ values: system.history.mem, color: PRIMARY }]"
           :max="100"
           label="Memory use over the last minute"
         />
@@ -197,7 +200,7 @@ const TX = "var(--t-rose)";
       title="Disk"
       :name="disk.name"
       icon="fa-solid fa-hard-drive"
-      tone="green"
+      :band="band('disk', disk.percent)"
       :value="percent(disk.percent, 1)"
       unit="%"
       :bar="disk.percent ?? 0"
@@ -210,24 +213,24 @@ const TX = "var(--t-rose)";
       </template>
       <template v-if="disk.history" #spark>
         <SparkLine
-          :series="[{ values: disk.history, color: 'var(--t-green)' }]"
+          :series="[{ values: disk.history, color: PRIMARY }]"
           :floor="1024 * 1024"
           :label="`Reads and writes${disk.name ? ` of ${disk.name}` : ''} over the last minute`"
         />
       </template>
     </CompactCard>
 
-    <CompactCard title="Network" icon="fa-solid fa-tower-broadcast" tone="cyan">
+    <CompactCard title="Network" icon="fa-solid fa-tower-broadcast">
       <template #sub>
-        <span :style="{ color: RX }">↓ {{ rx.value }} {{ rx.unit }}</span>
+        <span :style="{ color: PRIMARY }">↓ {{ rx.value }} {{ rx.unit }}</span>
         ·
-        <span :style="{ color: TX }">↑ {{ tx.value }} {{ tx.unit }}</span>
+        <span :style="{ color: COMPARE }">↑ {{ tx.value }} {{ tx.unit }}</span>
       </template>
       <template #spark>
         <SparkLine
           :series="[
-            { values: system.history.tx, color: TX },
-            { values: system.history.rx, color: RX },
+            { values: system.history.tx, color: COMPARE, dashed: true },
+            { values: system.history.rx, color: PRIMARY },
           ]"
           :floor="64 * 1024"
           label="Network traffic in and out over the last minute"
@@ -274,51 +277,17 @@ const TX = "var(--t-rose)";
      components. -->
 <style>
 .compact-root {
-  --c-surface: var(--surface-glass);
-  --c-border: rgba(15, 23, 42, 0.08);
-  --c-hair: rgba(15, 23, 42, 0.07);
-  --c-track: rgba(15, 23, 42, 0.09);
-  --c-text: #1e293b;
-  --c-muted: #64748b;
-  --c-dim: #8492a6;
-  --c-accent: #2563eb;
-  --c-ok: #059669;
-  --c-warn: #d97706;
-  --c-crit: #dc2626;
-  /* The accent of each card, its sparkline and its bar. On a light surface
-     these are a step deeper than in the dark theme, where the same hues
-     are lit up to stand out from near-black. */
-  --t-blue: #3b82f6;
-  --t-purple: #9a5cf0;
-  --t-pink: #db3f93;
-  --t-amber: #d98a0b;
-  --t-green: #10a37a;
-  --t-cyan: #0e9bb8;
-  --t-rose: #e5486a;
-  --t-red: #e0484d;
-  --t-slate: #64748b;
-}
-body[data-theme="dark"] .compact-root {
-  --c-surface: rgba(15, 23, 42, 0.6);
-  --c-border: rgba(148, 163, 184, 0.14);
-  --c-hair: rgba(148, 163, 184, 0.09);
-  --c-track: rgba(148, 163, 184, 0.14);
-  --c-text: #f1f5f9;
-  --c-muted: #94a3b8;
-  --c-dim: #64748b;
-  --c-accent: #60a5fa;
-  --c-ok: #34d399;
-  --c-warn: #fbbf24;
-  --c-crit: #f87171;
-  --t-blue: #60a5fa;
-  --t-purple: #c084fc;
-  --t-pink: #f472b6;
-  --t-amber: #fbbf24;
-  --t-green: #34d399;
-  --t-cyan: #22d3ee;
-  --t-rose: #fb7185;
-  --t-red: #f87171;
-  --t-slate: #cbd5e1;
+  --c-surface: var(--bg-surface);
+  --c-border: var(--border-default);
+  --c-hair: var(--border-subtle);
+  --c-track: var(--bg-elevated);
+  --c-text: var(--text-primary);
+  --c-muted: var(--text-secondary);
+  --c-dim: var(--text-dim);
+  --c-accent: var(--accent-ink);
+  --c-ok: var(--status-ok);
+  --c-warn: var(--status-warn);
+  --c-crit: var(--status-crit);
 }
 
 .compact-root .compact-panel {
@@ -345,14 +314,8 @@ body[data-theme="dark"] .compact-root {
   height: 20px;
   border-radius: 6px;
   font-size: 10px;
-  color: var(--t-green);
-  background: rgba(16, 185, 129, 0.15);
-  box-shadow: inset 0 0 0 1px rgba(16, 185, 129, 0.25);
-}
-.compact-root .panel-icon.tone-red {
-  color: var(--t-red);
-  background: rgba(239, 68, 68, 0.15);
-  box-shadow: inset 0 0 0 1px rgba(239, 68, 68, 0.25);
+  color: var(--text-secondary);
+  background: var(--bg-elevated);
 }
 .compact-root .panel-title {
   margin: 0;

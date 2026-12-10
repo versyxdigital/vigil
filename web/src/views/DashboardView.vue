@@ -21,6 +21,7 @@ import DiskList from "@/components/stats/DiskList.vue";
 import DataTable from "@/components/DataTable.vue";
 import CompactDashboard from "@/components/compact/CompactDashboard.vue";
 import { useCompactLayout } from "@/composables/useCompactLayout";
+import { usageBand } from "@/utilities/usage";
 import { memoryName } from "@/utilities/hardware";
 
 useDocumentTitle("Host Overview");
@@ -33,6 +34,16 @@ const { compact } = useCompactLayout();
 // The graphics card, on a machine that has one the collector can read.
 // With it the top row holds five cards instead of four.
 const gpu = computed(() => (system.live ? system.realtime.gpu : system.data.gpu) ?? null);
+const bands = computed(() => {
+  const metrics = system.live ? system.realtime : system.data;
+  const thresholds = system.usageThresholds;
+  return {
+    cpu: usageBand(metrics.cpu?.usage, "cpu", thresholds),
+    gpu: usageBand(metrics.gpu?.usage, "gpu", thresholds),
+    memory: usageBand(metrics.mem?.percent, "memory", thresholds),
+    disk: usageBand(metrics.disk?.percent, "disk", thresholds),
+  };
+});
 const statColumn = computed(() =>
   gpu.value ? "col-sm-12 col-md-6 col-lg" : "col-sm-12 col-md-6 col-lg-3",
 );
@@ -67,7 +78,7 @@ onBeforeMount(() => {
           <!-- Alone on its row at the width where the cards go two by
                two, when there are five of them. -->
           <div class="d-flex align-items-stretch" :class="[statColumn, { 'col-md-12': gpu }]">
-            <StatCard title="Platform" icon="fa-solid fa-server" tone="blue">
+            <StatCard title="Platform" icon="fa-solid fa-server">
               <template #detail>
                 <PlatformDetail
                   :detail="system.data.platform"
@@ -77,25 +88,27 @@ onBeforeMount(() => {
             </StatCard>
           </div>
           <div class="d-flex align-items-stretch" :class="statColumn">
-            <StatCard title="CPU" icon="fa-solid fa-microchip" tone="purple">
+            <StatCard title="CPU" icon="fa-solid fa-microchip">
               <template #detail>
                 <CpuDetail
+                  :band="bands.cpu"
                   :detail="system.live ? system.realtime.cpu : system.data.cpu"
                 />
               </template>
             </StatCard>
           </div>
           <div v-if="gpu" class="d-flex align-items-stretch" :class="statColumn">
-            <StatCard title="GPU" icon="fa-solid fa-gpu-card" tone="pink">
+            <StatCard title="GPU" icon="fa-solid fa-gpu-card">
               <template #detail>
-                <GpuDetail :detail="gpu" />
+                <GpuDetail :detail="gpu" :band="bands.gpu" />
               </template>
             </StatCard>
           </div>
           <div class="d-flex align-items-stretch" :class="statColumn">
-            <StatCard title="Memory" icon="fa-solid fa-memory" tone="amber">
+            <StatCard title="Memory" icon="fa-solid fa-memory">
               <template #detail>
                 <UsageDetail
+                  :band="bands.memory"
                   :detail="system.live ? system.realtime.mem : system.data.mem"
                   :hardware="memoryName(system.data.mem) || undefined"
                 />
@@ -103,9 +116,10 @@ onBeforeMount(() => {
             </StatCard>
           </div>
           <div class="d-flex align-items-stretch" :class="statColumn">
-            <StatCard title="Disk" icon="fa-solid fa-hard-drive" tone="green">
+            <StatCard title="Disk" icon="fa-solid fa-hard-drive">
               <template #detail>
                 <UsageDetail
+                  :band="bands.disk"
                   :detail="system.live ? system.realtime.disk : system.data.disk"
                 />
               </template>
@@ -121,18 +135,18 @@ onBeforeMount(() => {
             <ServiceStatus class="flex-fill" />
           </div>
           <div class="col-sm-12 col-lg-6 d-flex">
-            <div class="card panel-card border-0 shadow-lg flex-fill">
+            <div class="card panel-card flex-fill">
               <SectionHeader
                 title="System Resources"
-                subtitle="Real-time utilization"
+                subtitle="Live utilisation"
                 icon="fa-solid fa-gauge-high"
-                tone="blue"
               />
               <div class="panel-body resource-gauges-body">
                 <div class="resource-gauge-cell">
                   <GaugeChart
                     title="CPU"
                     id="cpu"
+                    :band="bands.cpu"
                     :metric="
                       system.live
                         ? system.realtime.cpu.usage
@@ -142,12 +156,13 @@ onBeforeMount(() => {
                   />
                 </div>
                 <div v-if="gpu" class="resource-gauge-cell">
-                  <GaugeChart title="GPU" id="gpu" :metric="gpu.usage" format="{y}%" />
+                  <GaugeChart title="GPU" id="gpu" :band="bands.gpu" :metric="gpu.usage" format="{y}%" />
                 </div>
                 <div class="resource-gauge-cell">
                   <GaugeChart
                     title="Memory"
                     id="mem"
+                    :band="bands.memory"
                     :metric="
                       system.live
                         ? system.realtime.mem.percent
@@ -160,6 +175,7 @@ onBeforeMount(() => {
                   <GaugeChart
                     title="Disk"
                     id="disk"
+                    :band="bands.disk"
                     :metric="
                       system.live
                         ? system.realtime.disk.percent
@@ -178,12 +194,11 @@ onBeforeMount(() => {
       <section id="d3-line-charts" v-if="system.live" class="page-section">
         <div class="row g-2">
           <div class="col-sm-12 col-md-6 col-lg-3">
-            <div class="card panel-card border-0 shadow-lg">
+            <div class="card panel-card">
               <SectionHeader
                 title="Network Traffic"
                 subtitle="Live in/out · 30s"
                 icon="fa-solid fa-tower-broadcast"
-                tone="blue"
               />
               <div class="panel-body p-0">
                 <NetworkTrafficChart
@@ -194,12 +209,11 @@ onBeforeMount(() => {
             </div>
           </div>
           <div class="col-sm-12 col-md-6 col-lg-3">
-            <div class="card panel-card border-0 shadow-lg">
+            <div class="card panel-card">
               <SectionHeader
                 title="Disk I/O"
                 subtitle="Live read/write · 30s"
                 icon="fa-solid fa-hard-drive"
-                tone="green"
               />
               <div class="panel-body p-0">
                 <DiskIoChart
@@ -212,18 +226,17 @@ onBeforeMount(() => {
             </div>
           </div>
           <div class="col-sm-12 col-md-6 col-lg-3">
-            <div class="card panel-card border-0 shadow-lg">
+            <div class="card panel-card">
               <SectionHeader
                 title="CPU Usage"
                 subtitle="Last 30s · %"
                 icon="fa-solid fa-wave-square"
-                tone="purple"
               />
               <div class="panel-body p-0">
                 <RealtimeLineChart
                   :data-point="system.realtime.cpu.usage"
+                  :band="bands.cpu"
                   :y-axis-range="[0, 100]"
-                  tone="purple"
                   unit="%"
                   :decimals="0"
                 />
@@ -231,18 +244,17 @@ onBeforeMount(() => {
             </div>
           </div>
           <div class="col-sm-12 col-md-6 col-lg-3">
-            <div class="card panel-card border-0 shadow-lg">
+            <div class="card panel-card">
               <SectionHeader
                 title="Memory Usage"
                 subtitle="System total · 30s · GiB"
                 icon="fa-solid fa-wave-square"
-                tone="amber"
               />
               <div class="panel-body p-0">
                 <RealtimeLineChart
                   :data-point="system.realtime.mem.used"
+                  :band="bands.memory"
                   :y-axis-range="[0, memAxisMax]"
-                  tone="amber"
                   unit="GiB"
                   :decimals="1"
                 />
@@ -256,12 +268,11 @@ onBeforeMount(() => {
       <section id="processes-and-storage" class="page-section">
         <div class="row g-2">
           <div class="col-sm-12 col-lg-8 d-flex">
-            <div class="card panel-card border-0 shadow-lg flex-fill">
+            <div class="card panel-card flex-fill">
               <SectionHeader
                 title="Top Processes"
                 subtitle="Per-process memory · top 10"
                 icon="fa-solid fa-list-ul"
-                tone="green"
               >
                 <template #right>
                   <div
@@ -333,15 +344,15 @@ onBeforeMount(() => {
             </div>
           </div>
           <div class="col-sm-12 col-lg-4 d-flex">
-            <div class="card panel-card border-0 shadow-lg flex-fill">
+            <div class="card panel-card flex-fill">
               <SectionHeader
                 title="Storage"
                 subtitle="Mounted partitions"
                 icon="fa-solid fa-hard-drive"
-                tone="green"
               />
               <div class="panel-body">
                 <DiskList
+                  :thresholds="system.usageThresholds"
                   :disks="
                     system.live && system.realtime.disks?.length
                       ? system.realtime.disks
@@ -387,9 +398,9 @@ onBeforeMount(() => {
 
 /* View toggle in the Top Processes panel header */
 .view-toggle .btn {
-  background: rgba(148, 163, 184, 0.08);
-  color: #cbd5e1;
-  border: 1px solid rgba(96, 165, 250, 0.22);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  border: 1px solid var(--border-default);
   padding: 0.25rem 0.55rem;
   line-height: 1;
   position: relative;
@@ -399,17 +410,17 @@ onBeforeMount(() => {
   border-left: none;
 }
 .view-toggle .btn:hover {
-  background: rgba(96, 165, 250, 0.14);
-  color: #f1f5f9;
+  background: var(--bg-hover);
+  color: var(--text-primary);
 }
 .view-toggle .btn.active {
-  background: rgba(16, 185, 129, 0.18);
-  color: #34d399;
-  border-color: rgba(16, 185, 129, 0.4);
-  box-shadow: inset 0 0 0 1px rgba(16, 185, 129, 0.25);
+  background: var(--accent-muted);
+  color: var(--accent-ink);
+  border-color: var(--border-accent);
 }
-.view-toggle .btn:focus {
-  outline: none;
-  box-shadow: 0 0 0 2px rgba(96, 165, 250, 0.35);
+.view-toggle .btn:focus-visible {
+  outline: 2px solid var(--accent-ink);
+  outline-offset: 2px;
+  z-index: 2;
 }
 </style>

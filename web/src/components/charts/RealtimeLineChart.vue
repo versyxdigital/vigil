@@ -5,36 +5,24 @@ import { useResizeObserver } from "@/utilities/resize-observer";
 import { frameLoop, type FrameLoop } from "@/utilities/frame-loop";
 import type { RealtimeDataPoint } from "@/interfaces/ChartRegistry";
 
-type Tone = "blue" | "purple" | "amber" | "green" | "cyan" | "rose";
+import type { UsageBand } from "@/utilities/usage";
 
 const props = withDefaults(
   defineProps<{
     dataPoint: number;
     yAxisRange: number[];
-    tone?: Tone;
+    band?: UsageBand;
     unit?: string;
     decimals?: number;
   }>(),
   {
-    tone: "cyan",
+    band: "normal",
     unit: "",
     decimals: 1,
   },
 );
 
-const TONES: Record<
-  Tone,
-  { primary: string; secondary: string; glow: string }
-> = {
-  blue:   { primary: "#60a5fa", secondary: "#93c5fd", glow: "rgba(96, 165, 250, 0.55)" },
-  purple: { primary: "#a78bfa", secondary: "#c4b5fd", glow: "rgba(167, 139, 250, 0.55)" },
-  amber:  { primary: "#f59e0b", secondary: "#fbbf24", glow: "rgba(245, 158, 11, 0.55)" },
-  green:  { primary: "#10b981", secondary: "#34d399", glow: "rgba(16, 185, 129, 0.55)" },
-  cyan:   { primary: "#22d3ee", secondary: "#67e8f9", glow: "rgba(34, 211, 238, 0.55)" },
-  rose:   { primary: "#f43f5e", secondary: "#fb7185", glow: "rgba(244, 63, 94, 0.55)" },
-};
-
-const tone = computed(() => TONES[props.tone]);
+const TREND = "var(--accent-ink)";
 
 const svgRef = ref<SVGSVGElement | null>(null);
 const { resizeRef, resizeState } = useResizeObserver();
@@ -64,28 +52,12 @@ const draw = () => {
   svg.selectAll("*").remove();
   data = [];
 
-  const margin = { top: 10, bottom: 28, left: 34, right: 10 };
+  const margin = { top: 34, bottom: 28, left: 34, right: 10 };
   const width = resizeState.dimensions.width - margin.left - margin.right;
   const height = resizeState.dimensions.height - margin.top - margin.bottom;
   if (width <= 0 || height <= 0) return;
 
   const defs = svg.append("defs");
-
-  const strokeGrad = defs
-    .append("linearGradient")
-    .attr("id", `${uid}-stroke`)
-    .attr("x1", "0")
-    .attr("y1", "0")
-    .attr("x2", "1")
-    .attr("y2", "0");
-  strokeGrad
-    .append("stop")
-    .attr("offset", "0%")
-    .attr("stop-color", tone.value.secondary);
-  strokeGrad
-    .append("stop")
-    .attr("offset", "100%")
-    .attr("stop-color", tone.value.primary);
 
   const areaGrad = defs
     .append("linearGradient")
@@ -97,25 +69,13 @@ const draw = () => {
   areaGrad
     .append("stop")
     .attr("offset", "0%")
-    .attr("stop-color", tone.value.primary)
-    .attr("stop-opacity", 0.32);
+    .attr("stop-color", TREND)
+    .attr("stop-opacity", 0.16);
   areaGrad
     .append("stop")
     .attr("offset", "100%")
-    .attr("stop-color", tone.value.primary)
+    .attr("stop-color", TREND)
     .attr("stop-opacity", 0);
-
-  const filter = defs
-    .append("filter")
-    .attr("id", `${uid}-glow`)
-    .attr("x", "-50%")
-    .attr("y", "-50%")
-    .attr("width", "200%")
-    .attr("height", "200%");
-  filter.append("feGaussianBlur").attr("stdDeviation", "3").attr("result", "blur");
-  const merge = filter.append("feMerge");
-  merge.append("feMergeNode").attr("in", "blur");
-  merge.append("feMergeNode").attr("in", "SourceGraphic");
 
   defs
     .append("clipPath")
@@ -221,16 +181,15 @@ const draw = () => {
   const linePath = paths
     .append("path")
     .attr("fill", "none")
-    .attr("stroke", `url(#${uid}-stroke)`)
-    .attr("stroke-width", 2.25)
+    .attr("stroke", TREND)
+    .attr("stroke-width", 2)
     .attr("stroke-linecap", "round")
-    .attr("stroke-linejoin", "round")
-    .attr("filter", `url(#${uid}-glow)`);
+    .attr("stroke-linejoin", "round");
 
   const headHalo = g
     .append("circle")
     .attr("r", 7)
-    .attr("fill", tone.value.primary)
+    .attr("fill", TREND)
     .attr("opacity", 0.25)
     .style("display", "none");
 
@@ -238,9 +197,8 @@ const draw = () => {
     .append("circle")
     .attr("r", 3.5)
     .attr("fill", "#ffffff")
-    .attr("stroke", tone.value.primary)
+    .attr("stroke", TREND)
     .attr("stroke-width", 1.5)
-    .attr("filter", `url(#${uid}-glow)`)
     .style("display", "none");
 
   const sample = () => {
@@ -304,15 +262,10 @@ onUnmounted(teardown);
   <div class="realtime-line-wrapper" ref="resizeRef">
     <div
       class="rt-readout"
-      :style="{
-        color: tone.primary,
-        textShadow: `0 0 14px ${tone.glow}`,
-      }"
+      :class="`usage-${band}`"
+      :title="`Utilisation: ${band}`"
     >
-      <span
-        class="rt-pulse"
-        :style="{ background: tone.primary, boxShadow: `0 0 8px ${tone.glow}` }"
-      ></span>
+      <span class="rt-pulse"></span>
       <span class="rt-value">{{ formattedLive }}</span>
       <span class="rt-unit">{{ unit }}</span>
     </div>
@@ -338,6 +291,7 @@ onUnmounted(teardown);
 }
 
 .rt-readout {
+  color: var(--usage-tone);
   position: absolute;
   top: 0.6rem;
   right: 0.9rem;
@@ -350,14 +304,13 @@ onUnmounted(teardown);
   line-height: 1;
   letter-spacing: -0.01em;
   z-index: 1;
-  pointer-events: none;
 }
 .rt-pulse {
   width: 7px;
   height: 7px;
   border-radius: 50%;
   align-self: center;
-  animation: rt-pulse 1.6s ease-in-out infinite;
+  background: currentColor;
 }
 .rt-value {
   font-variant-numeric: tabular-nums;
@@ -369,29 +322,26 @@ onUnmounted(teardown);
   letter-spacing: 0.06em;
 }
 
-@keyframes rt-pulse {
-  0%, 100% { opacity: 1; transform: scale(1); }
-  50%      { opacity: 0.55; transform: scale(0.7); }
-}
+
 
 /* d3 axis styling — subtle, no spine, dashed grid */
 :deep(.rt-axis path.domain) {
   stroke: none;
 }
 :deep(.rt-axis line) {
-  stroke: rgba(15, 23, 42, 0.18);
+  stroke: var(--border-default);
   stroke-dasharray: 2 4;
   shape-rendering: crispEdges;
 }
 :deep(.rt-axis text) {
-  fill: #94a3b8;
+  fill: var(--text-muted);
   font-family: "Lato", system-ui, sans-serif;
   font-size: 10px;
   letter-spacing: 0.04em;
 }
 
 body[data-theme="dark"] .realtime-line-wrapper :deep(.rt-axis line) {
-  stroke: rgba(148, 163, 184, 0.28);
+  stroke: var(--border-default);
 }
 body[data-theme="dark"] .realtime-line-wrapper :deep(.rt-axis text) {
   fill: var(--text-muted);

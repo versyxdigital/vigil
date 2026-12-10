@@ -1,15 +1,17 @@
 <script setup lang="ts">
+import type { UsageBand } from "@/utilities/usage";
 import type { CpuInformation } from "@/interfaces/SystemInformation";
 import { mapTemperatureColor } from "@/utilities/color-map";
 
 defineProps<{
   detail: CpuInformation;
+  band?: UsageBand;
 }>();
 </script>
 
 <template>
   <div class="metric-block">
-    <div class="metric-primary metric-num">
+    <div class="metric-primary metric-num" :class="band && `usage-${band}`" :title="band ? `Utilisation: ${band}` : undefined">
       <span class="metric-value">{{ detail.usage }}</span>
       <span class="metric-unit">%</span>
     </div>
@@ -51,11 +53,11 @@ defineProps<{
 .metric-value {
   font-size: var(--fs-hero);
   font-weight: 400;
-  color: #111827;
+  color: var(--text-primary);
 }
 .metric-unit {
   font-size: var(--fs-body);
-  color: #6b7280;
+  color: var(--text-muted);
   font-weight: 500;
   margin-left: 4px;
 }
@@ -65,7 +67,7 @@ defineProps<{
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.18em;
-  color: #6b7280;
+  color: var(--text-muted);
   margin-top: 6px;
 }
 .row-value.mono {
@@ -79,7 +81,7 @@ defineProps<{
 }
 
 .metric-rows {
-  border-top: 1px solid rgba(15, 23, 42, 0.06);
+  border-top: 1px solid var(--border-subtle);
   padding-top: 0.55rem;
   display: flex;
   flex-direction: column;
@@ -99,15 +101,15 @@ defineProps<{
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.row-label { color: #6b7280; }
+.row-label { color: var(--text-muted); }
 .row-value {
-  color: #1f2937;
+  color: var(--text-secondary);
   font-weight: 600;
   font-feature-settings: "tnum";
   font-variant-numeric: tabular-nums;
 }
-.row-na { color: #9ca3af; }
-.row-unit { color: #9ca3af; font-weight: 500; font-size: var(--fs-micro); margin-left: 3px; }
+.row-na { color: var(--text-dim); }
+.row-unit { color: var(--text-dim); font-weight: 500; font-size: var(--fs-micro); margin-left: 3px; }
 
 body[data-theme="dark"] .metric-value { color: var(--text-primary); }
 body[data-theme="dark"] .metric-unit  { color: var(--text-muted); }

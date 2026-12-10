@@ -197,20 +197,17 @@ impl Shell {
         !minimized
     }
 
-    /// Tells the layout the size and scaling the window has now, and says
-    /// what they are: its width and height in real pixels, and how many
-    /// of those make a layout pixel.
-    pub fn fit(&self) -> Option<(u32, u32, f32)> {
+    /// Tells the layout the size and scaling the window has now.
+    pub fn fit(&self) {
         let mut client = RECT::default();
         // SAFETY: a query of this thread's own window into a valid
         // out-pointer.
         if unsafe { GetClientRect(self.hwnd, &mut client) } == 0 {
-            return None;
+            return;
         }
         let scale = self.scale();
         let (width, height) = (client.right.max(0) as u32, client.bottom.max(0) as u32);
         self.surface.resize(width, height, scale);
-        Some((width, height, scale))
     }
 
     /// Passes a mouse or keyboard event on to the layout.

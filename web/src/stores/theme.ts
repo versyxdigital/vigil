@@ -10,7 +10,7 @@ export const useThemeStore = defineStore("theme", {
   }),
   actions: {
     load() {
-      // Brand is dark-first (BRANDING §3.2); default new visitors to dark.
+      // Default new visitors to the dark theme.
       // Existing visitors with a saved preference (light or dark) are
       // restored by Pinia persist before this runs, so this only kicks
       // in on first load with nothing in localStorage.

@@ -27,8 +27,8 @@ use super::view::{Job, Outcome, Request, Section, View, Work};
 use crate::config::{self, WindowKind, WindowLook, WindowPlace};
 use crate::frame;
 use crate::native::shell::{self, FIRST_OWN_TIMER, Make, Shell};
+use crate::native::surface;
 use crate::native::ui::{SettingsWindow, Theme};
-use crate::native::{self, surface};
 use crate::server::control::Panel;
 
 const CLASS_NAME: &str = "VigilSettingsWindow";
@@ -166,7 +166,7 @@ fn raise(
     });
     OPEN.set(Some(open.clone()));
 
-    open.fit();
+    open.shell.fit();
     open.look();
     // SAFETY: a plain call on this thread's own window.
     unsafe { SetTimer(hwnd, LOOK_TIMER, LOOK_EVERY_MS, None) };
@@ -178,7 +178,6 @@ fn raise(
 pub fn theme_changed(dark: bool) {
     if let Some(open) = open() {
         open.view.ui().global::<Theme>().set_dark(dark);
-        open.fit();
     }
 }
 
@@ -198,15 +197,6 @@ fn shut() -> Option<WindowPlace> {
 }
 
 impl Open {
-    /// Tells the layout the size and scaling the window has now, and
-    /// paints the page behind the cards to fit (and in the theme of the
-    /// moment, so this is also what follows a change of theme).
-    fn fit(&self) {
-        if let Some((width, height, scale)) = self.shell.fit() {
-            native::paint_page(self.view.ui(), width, height, scale);
-        }
-    }
-
     /// Brings what the window shows up to date: where things stand, the
     /// log, and the notes that have been up long enough.
     fn look(&self) {
@@ -341,7 +331,7 @@ unsafe extern "system" fn window_proc(
             WM_SIZE => {
                 let was = open.shell.minimized();
                 if open.shell.sized(wparam) {
-                    open.fit();
+                    open.shell.fit();
                     if was {
                         open.look();
                     }
@@ -350,7 +340,7 @@ unsafe extern "system" fn window_proc(
             }
             WM_DPICHANGED => {
                 frame::follow_scaling(hwnd, lparam);
-                open.fit();
+                open.shell.fit();
                 0
             }
             // Over somewhere to type, the pointer is the bar it is in

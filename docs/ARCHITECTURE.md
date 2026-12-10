@@ -40,7 +40,8 @@ src/
 ├── cli.rs               clap flags: --address, --port, --foreground
 ├── config.rs            settings.json: load (first-run defaults, legacy directory migration,
 │                        BOM), peek_settings (a read that never writes), validate,
-│                        is_web_address, merged, atomic save; MIN_/MAX_PROBE_TIMEOUT;
+│                        is_web_address, merged, atomic save; utilisation thresholds;
+│                        MIN_/MAX_PROBE_TIMEOUT;
 │                        window.json (private port, window places, theme, live)
 ├── log.rs               tracing: stdout, app.log (4 MiB cap; written only while logging
 │                        is on) and the last 2000 lines in memory; level and on/off
@@ -57,12 +58,9 @@ src/
 ├── ico.rs               picks the right-sized image out of favicon.ico for the tray
 │                        icon, its menu and the windows' taskbar icons
 ├── native/              what Vigil's own windows are drawn with (Slint, no browser)
-│   ├── mod.rs           includes what Slint makes of ui/vigil.slint; hands the page
-│   │                    picture to a layout; saves test previews
+│   ├── mod.rs           includes what Slint makes of ui/vigil.slint; saves test previews
 │   ├── surface.rs       Slint's platform and window adapter: where Slint paints, a
 │   │                    block of pixels in memory
-│   ├── backdrop.rs      the page behind a window's cards, painted per size, scaling
-│   │                    and theme
 │   ├── bar.rs           which part of a window's top drags it or resizes it
 │   ├── keys.rs          Windows' key presses as Slint's
 │   ├── clipboard.rs     what Copy and Paste in a text field use
@@ -818,22 +816,14 @@ renderer, with no WebView2, no GPU and no windowing library.
   controls drags.
 - **Shared with Settings.** Everything above that isn't about readings is
   in [src/native/](../src/native/mod.rs) and frame.rs: `surface.rs`,
-  `backdrop.rs`, `bar.rs`, `keys.rs`, `clipboard.rs`, and `shell.rs`, the
+  `bar.rs`, `keys.rs`, `clipboard.rs`, and `shell.rs`, the
   Win32 window with its painting, mouse, keyboard, hit testing and clock.
   `host.rs` here keeps a `Shell` and answers only the messages that are
   the compact window's own.
-- **What Slint's software renderer doesn't do**, and how the layout gets
-  by: no gradients inside paths (the tint under a sparkline is a small
-  picture painted in `spark.rs`; the logo's gradient faces come out flat,
-  in each one's first colour), no drop shadows and no clipping to rounded
-  corners (the glows around the web version's icons are left out).
-  Gradients on rectangles do work.
-- **The page behind the cards** is a picture too
-  ([backdrop.rs](../src/native/backdrop.rs)), painted when the window's
-  size, scaling or theme changes. As five overlapping round gradients in the
-  layout, it was worked out again for every repainted pixel and was
-  nearly all of the cost of a reading: about 18 ms at 150% scaling on a
-  2.1 GHz cloud processor, against about 2.5 ms with the picture.
+- **Painting the layout.** Shared Slint components use solid surfaces
+  from `Theme`. The mark is a set of flat violet faces. `spark.rs`
+  paints the tint under each sparkline. The compact window’s title bar
+  uses the mark and controls, and the Settings title bar reads **Settings**.
 - **Fonts and icons** are built in: Montserrat, IBM Plex Mono and Lato
   ([ui/fonts](../ui/fonts/README.md), Open Font License), imported once in
   [ui/common.slint](../ui/common.slint), and outlines from Font Awesome
@@ -841,22 +831,21 @@ renderer, with no WebView2, no GPU and no windowing library.
   the graphics card, which is Vigil's own (the same outline is in the web
   dashboard). The Windows mark and the Vigil logo are Vigil's own paths.
 - **Theme and live.** The moon in the bar switches the theme
-  (`Host.set-dark`): it is saved at once, then `Ask::Theme` repaints the
-  page picture and tells the full dashboard's page (`window::set_theme`, a
+  (`Host.set-dark`): it is saved at once, then `Ask::Theme` tells the
+  full dashboard's page (`window::set_theme`, a
   `vigil:theme` event) and Settings (`settings::theme_changed`). When the
   page's own switch is used, `compact::theme_changed` makes this window and
   Settings follow, and saves it even while this window is closed. Whether
   the window follows the readings live or is static is set from Settings'
   Connections tab (`compact::set_live`, which catches up at once when
-  switched to live); the LIVE/STATIC badge in the bar shows it. Both are
+  switched to live). That tab shows the current mode. Both are
   kept in `window.json` (`light`, `paused`).
 - **Kept in step with the page.** `view.rs` words every figure as
   `web/src/components/compact/` does (units, uptime, the 800 ms "slow"
   threshold, the temperature colours), `spark.rs` draws `SparkLine.vue`'s
-  curve (a port of d3's `curveMonotoneX`), `backdrop.rs` uses the
-  stylesheets' `body::before` glows, and `common.slint`'s `Theme` is
-  `CompactDashboard.vue`'s palette. A change to one side belongs on the
-  other.
+  curve (a port of d3's `curveMonotoneX`), and `common.slint`'s `Theme`
+  follows the web palette. Both use the utilisation thresholds supplied
+  in each snapshot to colour metric values and meters.
 - **Tests.** `tests.rs` draws the window headlessly on every platform and
   checks pixels (`VIGIL_PREVIEW_DIR` saves the pictures). On Windows,
   `host.rs` also has a test that opens the real window with made-up
@@ -972,6 +961,7 @@ Windows; under systemd, the `HOME` of the unit's `User=`):
 | `port_number` | `4500` | 1–65535 | at once: the listener moves (while stopped, at the next Start) |
 | `max_ws_connections` | `20` | 0–10000 (0 turns every live dashboard away) | to new connections |
 | `ws_push_interval` | `1.0` | 0.1–3600 seconds | from the next tick: the running sampler is retimed |
+| `usage_thresholds` | CPU, memory, disk 80/95, GPU 85/95 | `cpu`, `gpu`, `memory` and `disk` pairs with `0 < warning < critical <= 100` | from the next sampler tick |
 | `probes` | two `{name, url}` checks, `edcs.app` and `api.edcs.app` | at most 50; each needs a name and an `http://` or `https://` URL, in any letter case (saved as typed) | at the next check |
 | `probe_timeout` | `5.0` | 0.1–120 seconds | at the next check |
 | `logging_enabled` | `true` | `true` / `false` | at once (with `RUST_LOG` set, to `app.log` only) |
@@ -1004,8 +994,8 @@ How it is read ([config.rs](../src/config.rs)):
   refuses them), the sampler clamps the interval to 0.1 s–1 day, the
   service checks hold the timeout to 0.1–120 s (`MIN_PROBE_TIMEOUT`,
   `MAX_PROBE_TIMEOUT`; a value that isn't a finite number means the
-  default 5 s), and an unknown log level means `INFO`; anything else is
-  used as written.
+  default 5 s), and an unknown log level means `INFO`. An invalid numeric
+  utilisation threshold pair takes the defaults for that metric.
 - A change from Settings or the control API is merged, validated
   (`Settings::validate`), applied by the supervisor, and only then saved.
   `save_settings` writes `settings.json.tmp` beside the file and renames it
@@ -1023,6 +1013,13 @@ place. The first tick at the new rate comes one new period after the last
 tick, or at once if that time has already passed, never as a burst of
 catch-up ticks. `PROCESS_SCAN_EVERY` (5) and `DISK_LIST_REFRESH_EVERY` (60)
 count ticks, so they scale with the interval.
+
+`usage_thresholds` can be edited in the file and loaded at startup or
+through Restart. `PUT /control/settings` also accepts partial updates to
+the threshold pairs. The sampler publishes the effective pairs in the
+shared snapshot and both public data formats. The host uses them for
+display only, so a threshold change leaves the readings and sample rate
+alone.
 
 ### window.json
 
@@ -1100,7 +1097,7 @@ collector.
 | Where | Runs on | Covers |
 |---|---|---|
 | `compact/tests.rs`, `settings/tests.rs` | every platform | draw the windows without a screen and check pixels; Settings' also type and press. `VIGIL_PREVIEW_DIR` saves the pictures |
-| `compact/view.rs`, `compact/spark.rs`, `settings/form.rs`, `settings/log.rs`, `native/{surface,backdrop,bar,keys}.rs`, `ico.rs` | every platform | the wording, disk and history rules, sparkline curves, form verdicts, log folding, pixel blending, the page picture, hit-test parts, key mapping, icon picking (including the real favicon.ico) |
+| `compact/view.rs`, `compact/spark.rs`, `settings/form.rs`, `settings/log.rs`, `native/{surface,bar,keys}.rs`, `ico.rs` | every platform | the wording, disk and history rules, sparkline curves, form verdicts, log folding, pixel blending, hit-test parts, key mapping, icon picking (including the real favicon.ico) |
 | `compact/host.rs`, `settings/host.rs` | Windows | the real windows: open, paint, mouse, keys (Settings, with a stand-in supervisor), close, and close again; which service links open (`link_to_open`) |
 | `tray.rs`, `window.rs`, `frame.rs`, `native/shell.rs` | Windows | the menu's status words, tooltip, colour-code stripping, the menu's dot, the sign-out wait (`ShutDown`); the page's words and theme script, coordinate packing, which links leave, closing again or mid-borrow, a quit while the control is made (`not_made`); the place check; position decoding |
 | `sampler.rs` | every platform | the tick's range; the `Clock` taking on a new period (from the last tick, no burst, ending with its `Sampler`); `set_interval` passing on only real changes; the real sampler starting at an interval set while stopped, and retimed without starting again |

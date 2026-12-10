@@ -10,25 +10,9 @@ export const mapTextContrast = <ColorMap>{
 };
 
 export const mapTemperatureColor = (value: number) => {
-  let color = "#41B883"; // green
-  if (value > 50 && value <= 70) {
-    color = "#ff906b"; // orange
-  } else if (value > 70) {
-    color = "#ff4136"; // red
-  }
-
-  return color;
-};
-
-export const mapUsageColor = (value: number) => {
-  let color = "#41B883"; // green
-  if (value > 50 && value <= 70) {
-    color = "#ff906b"; // orange
-  } else if (value > 70) {
-    color = "#ff4136"; // red
-  }
-
-  return color;
+  if (value > 70) return "var(--status-crit)";
+  if (value > 50) return "var(--status-warn)";
+  return "var(--status-ok)";
 };
 
 export const mapSpeedtestColor = (metric: string, { min, max }: { min: number; max: number }) => {

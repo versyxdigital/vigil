@@ -7,7 +7,6 @@ describe("StatCard", () => {
   const testProps = {
     title: "Lorem Ipsum",
     icon: "fa-solid fa-server",
-    tone: "amber" as const,
   };
 
   const getWrapper = () =>
@@ -29,6 +28,6 @@ describe("StatCard", () => {
     expect(testSubject.exists()).toBeTruthy();
     expect(testSubject.props()).toEqual(testProps);
     expect(testSubject.text()).toContain("Lorem Ipsum");
-    expect(testSubject.find(".stat-icon").classes()).toContain("tone-amber");
+    expect(testSubject.find(".stat-icon").exists()).toBeTruthy();
   });
 });

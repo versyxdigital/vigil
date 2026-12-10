@@ -59,9 +59,9 @@ const CLASS_NAME: &str = "VigilWindow";
 /// (see useCompactLayout.ts in web/), as it does in a browser.
 const DEFAULT_SIZE: (i32, i32) = (1180, 760);
 const MIN_SIZE: (i32, i32) = (360, 300);
-/// The dashboard's dark page colour, shown until the page has drawn so
-/// the window doesn't flash white.
-const BACKGROUND: (u8, u8, u8, u8) = (0x0a, 0x0e, 0x17, 0xff);
+/// The dashboard's canvas colours, shown until the page has drawn.
+const DARK_CANVAS: (u8, u8, u8, u8) = (0x10, 0x10, 0x14, 0xff);
+const LIGHT_CANVAS: (u8, u8, u8, u8) = (0xf2, 0xf2, 0xf4, 0xff);
 
 /// Posted to the window by the page's title bar, with an ``Ask`` in
 /// ``wparam``. Posted rather than acted on at once because the request
@@ -436,10 +436,11 @@ fn webview(hwnd: HWND, origin: &str, token: &str) -> wry::Result<WebView> {
     // folder it must be able to write to. Its default is beside the
     // program, which fails under Program Files.
     let mut context = WebContext::new(Some(data_dir()));
+    let dark = config::window_look().dark;
     WebViewBuilder::new_with_web_context(&mut context)
         .with_url(url)
-        .with_initialization_script(start_in_theme(config::window_look().dark))
-        .with_background_color(BACKGROUND)
+        .with_initialization_script(start_in_theme(dark))
+        .with_background_color(if dark { DARK_CANVAS } else { LIGHT_CANVAS })
         .with_devtools(cfg!(debug_assertions))
         // The page's title bar. Only our own pages get this far: the
         // navigation handler below keeps every other site out.

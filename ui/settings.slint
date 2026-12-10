@@ -8,7 +8,7 @@
 // and does what its buttons ask.
 
 import { Glyph, Icons } from "icons.slint";
-import { Theme, Type, Icon, Meter, Tile, PanelTitle, Backdrop, WindowButton, BarBack } from "common.slint";
+import { Theme, Type, Icon, Meter, Tile, PanelTitle, WindowButton, BarBack } from "common.slint";
 
 // ─── What the window shows and asks for ───────────────────────────────
 
@@ -207,13 +207,13 @@ component Button inherits Rectangle {
 
     property <bool> lit: area.has-hover && root.enabled;
     property <float> strength: root.enabled ? 1 : 0.45;
-    property <color> ink: (root.kind == 1 ? #ffffff : root.kind == 2 ? Theme.crit : root.kind == 3 ? Theme.soft : Theme.text).with-alpha(self.strength);
+    property <color> ink: (root.kind == 1 ? Theme.primary-ink : root.kind == 2 ? Theme.crit : root.kind == 3 ? Theme.soft : Theme.text).with-alpha(self.strength);
 
     height: root.small ? 18px : 24px;
     width: words.preferred-width;
     border-radius: 6px;
     border-width: 1px;
-    background: root.kind == 1 ? (area.pressed ? #1e40af : root.lit ? Theme.primary-hover : Theme.primary).with-alpha(self.strength)
+    background: root.kind == 1 ? (root.lit ? Theme.primary-hover : Theme.accent).with-alpha(self.strength)
         : root.kind == 2 ? (root.lit ? Theme.crit.with-alpha(0.12) : transparent)
         : root.kind == 3 ? (root.lit ? Theme.hover : transparent)
         : root.lit ? Theme.hover : Theme.field;
@@ -392,7 +392,7 @@ component Toggle inherits Rectangle {
             width: 12px;
             height: 12px;
             border-radius: 6px;
-            background: #f9fafb;
+            background: #f4f4f5;
             animate x {
                 duration: 150ms;
                 easing: ease-out;
@@ -416,16 +416,12 @@ component Levels inherits Rectangle {
     callback picked(string);
     width: row.preferred-width;
     height: 22px;
-    border-radius: 6px;
-    background: Theme.field;
-    border-width: 1px;
-    border-color: Theme.field-border;
     row := HorizontalLayout {
         padding: 2px;
         for name in ["DEBUG", "INFO", "WARNING", "ERROR"]: choice := Rectangle {
             property <bool> active: root.level == name;
             border-radius: 4px;
-            background: self.active ? Theme.accent.with-alpha(0.18)
+            background: self.active ? Theme.accent-muted
                 : area.has-hover ? Theme.hover : transparent;
             area := TouchArea {
                 enabled: root.enabled && !choice.active;
@@ -455,15 +451,14 @@ component Levels inherits Rectangle {
 component Panel inherits Rectangle {
     in property <string> title;
     in property <Glyph> glyph;
-    in property <color> tone;
-    in property <color> tint;
+    in property <bool> flat;
     // A word about its state on the right of the heading, if any.
     in property <string> pill;
     in property <color> pill-color;
 
     border-radius: 9px;
-    background: Theme.surface;
-    border-width: 1px;
+    background: root.flat ? transparent : Theme.surface;
+    border-width: root.flat ? 0px : 1px;
     border-color: Theme.border;
 
     VerticalLayout {
@@ -473,16 +468,15 @@ component Panel inherits Rectangle {
             padding-left: 10px;
             padding-right: 10px;
             spacing: 9px;
-            VerticalLayout {
+            if !root.flat: VerticalLayout {
                 alignment: center;
                 Tile {
                     width: 20px;
                     height: 20px;
-                    tint: root.tint;
                     Icon {
                         glyph: root.glyph;
                         size: 10px;
-                        fill: root.tone;
+                        fill: Theme.muted;
                     }
                 }
             }
@@ -542,8 +536,6 @@ component Panel inherits Rectangle {
 component ServerPanel inherits Panel {
     title: "SERVER";
     glyph: Icons.server;
-    tone: Theme.blue;
-    tint: #3b82f6;
     pill: Form.serving ? "SERVING" : Form.server-error != "" ? "NOT SERVING" : "STOPPED";
     pill-color: Form.serving ? Theme.ok : Form.server-error != "" ? Theme.crit : Theme.muted;
 
@@ -617,8 +609,6 @@ component AccessPanel inherits Panel {
 
     title: "WHO CAN CONNECT";
     glyph: Icons.users;
-    tone: Theme.cyan;
-    tint: #22d3ee;
 
     VerticalLayout {
         spacing: 4px;
@@ -717,8 +707,6 @@ component AccessPanel inherits Panel {
 component ViewersPanel inherits Panel {
     title: "CONNECTIONS";
     glyph: Icons.users;
-    tone: Theme.purple;
-    tint: #a855f7;
 
     VerticalLayout {
         spacing: 3px;
@@ -747,7 +735,7 @@ component ViewersPanel inherits Panel {
         Meter {
             height: 4px;
             share: Form.connections-max == 0 ? 0 : 100 * Form.connections-active / Form.connections-max;
-            tone: Theme.purple;
+            tone: Theme.accent;
         }
     }
     Help {
@@ -765,8 +753,6 @@ component LimitsPanel inherits Panel {
 
     title: "LIMITS";
     glyph: Icons.gauge-high;
-    tone: Theme.amber;
-    tint: #f59e0b;
 
     HorizontalLayout {
         spacing: 10px;
@@ -841,10 +827,8 @@ component LimitsPanel inherits Panel {
 component LivePanel inherits Panel {
     title: "COMPACT WINDOW";
     glyph: Icons.bolt;
-    tone: Form.live ? Theme.ok : Theme.amber;
-    tint: Form.live ? #34d399 : #f59e0b;
     pill: Form.live ? "LIVE" : "STATIC";
-    pill-color: Form.live ? Theme.ok : Theme.amber;
+    pill-color: Form.live ? Theme.ok : Theme.warn;
 
     HorizontalLayout {
         alignment: start;
@@ -866,9 +850,7 @@ component LivePanel inherits Panel {
 
 component LogsPanel inherits Panel {
     title: "LOGS";
-    glyph: Icons.list-ul;
-    tone: Theme.muted;
-    tint: #94a3b8;
+    flat: true;
 
     HorizontalLayout {
         spacing: 8px;
@@ -952,9 +934,9 @@ component LogView inherits Rectangle {
     property <int> top: Form.log-follow ? self.last-top : clamp(self.left-at, 0, self.last-top);
 
     border-radius: 9px;
-    background: #0a0e17;
+    background: Theme.surface;
     border-width: 1px;
-    border-color: #94a3b829;
+    border-color: Theme.border;
     clip: true;
 
     TouchArea {
@@ -976,7 +958,7 @@ component LogView inherits Rectangle {
         text: self.line.text;
         font-family: Type.mono;
         font-size: 10px;
-        color: self.line.level == 1 ? #f87171 : self.line.level == 2 ? #fbbf24 : self.line.level == 3 ? #64748b : #cbd5e1;
+        color: self.line.level == 1 ? Theme.crit : self.line.level == 2 ? Theme.warn : self.line.level == 3 ? Theme.muted : Theme.soft;
         vertical-alignment: center;
         overflow: clip;
     }
@@ -988,7 +970,7 @@ component LogView inherits Rectangle {
         text: Form.log-any ? "No lines match." : Form.logging ? "Nothing logged yet." : "Logging is off.";
         font-family: Type.mono;
         font-size: 10px;
-        color: #64748b;
+        color: Theme.muted;
         vertical-alignment: center;
     }
 
@@ -999,7 +981,7 @@ component LogView inherits Rectangle {
         width: 4px;
         height: max(24px, (root.height - 4px) * root.in-view / root.rows);
         border-radius: 2px;
-        background: #94a3b83d;
+        background: Theme.scroll-thumb;
     }
 }
 
@@ -1015,8 +997,6 @@ component ChecksPanel inherits Panel {
 
     title: "SERVICE CHECKS";
     glyph: Icons.heart-pulse;
-    tone: Theme.red;
-    tint: #ef4444;
 
     if Form.checks.length == 0: Help {
         text: "No checks. The Services line on the dashboard stays hidden.";
@@ -1139,8 +1119,6 @@ component AboutPanel inherits Panel {
 
     title: "ABOUT";
     glyph: Icons.circle-info;
-    tone: Theme.amber;
-    tint: #f59e0b;
 
     VerticalLayout {
         spacing: 6px;
@@ -1282,7 +1260,7 @@ component SettingsBar inherits BarBack {
         font-weight: 700;
         font-size: 9.5px;
         letter-spacing: 1.52px;
-        color: #cbd5e1;
+        color: Theme.bar-text;
         vertical-alignment: center;
     }
 
@@ -1323,63 +1301,38 @@ component SettingsBar inherits BarBack {
     }
 }
 
-struct TabName {
-    name: string,
-    glyph: Glyph,
-}
-
 component Tabs inherits Rectangle {
     in-out property <int> current;
-    // Whether there is room for each tab's picture beside its name.
-    in property <bool> pictures: true;
-    property <[TabName]> names: [
-        { name: "Server", glyph: Icons.server },
-        { name: "Connections", glyph: Icons.users },
-        { name: "Logs", glyph: Icons.list-ul },
-        { name: "Checks", glyph: Icons.heart-pulse },
-        { name: "About", glyph: Icons.circle-info },
-    ];
 
     height: 30px;
-    border-radius: 9px;
-    background: Theme.surface;
-    border-width: 1px;
-    border-color: Theme.border;
+    Rectangle {
+        y: parent.height - 1px;
+        height: 1px;
+        background: Theme.border;
+    }
 
     HorizontalLayout {
-        padding: 3px;
-        spacing: 2px;
-        for tab[index] in root.names: cell := Rectangle {
+        for name[index] in ["Server", "Connections", "Logs", "Checks", "About"]: cell := Rectangle {
             property <bool> active: root.current == index;
-            property <color> ink: self.active ? Theme.accent : area.has-hover ? Theme.text : Theme.muted;
             horizontal-stretch: 1;
-            border-radius: 6px;
-            background: self.active ? Theme.accent.with-alpha(0.14) : area.has-hover ? Theme.hover : transparent;
+            background: area.has-hover && !self.active ? Theme.hover : transparent;
             area := TouchArea {
                 clicked => {
                     root.current = index;
                 }
             }
-            HorizontalLayout {
-                alignment: center;
-                padding-left: 6px;
-                padding-right: 6px;
-                spacing: 5px;
-                if root.pictures: VerticalLayout {
-                    alignment: center;
-                    Icon {
-                        glyph: tab.glyph;
-                        size: 9px;
-                        fill: cell.ink;
-                    }
-                }
-                Text {
-                    text: tab.name;
-                    font-size: 10.5px;
-                    font-weight: 600;
-                    color: cell.ink;
-                    vertical-alignment: center;
-                }
+            Text {
+                text: name;
+                font-size: 10.5px;
+                font-weight: 600;
+                color: cell.active ? Theme.accent : area.has-hover ? Theme.text : Theme.muted;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            if cell.active: Rectangle {
+                y: parent.height - 2px;
+                height: 2px;
+                background: Theme.primary;
             }
         }
     }
@@ -1441,8 +1394,6 @@ export component SettingsWindow inherits Window {
     default-font-family: "Montserrat";
     default-font-size: 11px;
 
-    Backdrop { }
-
     bar := SettingsBar {
         y: 0;
     }
@@ -1452,7 +1403,6 @@ export component SettingsWindow inherits Window {
         y: bar.height + 8px;
         width: root.width - 16px;
         current <=> Form.tab;
-        pictures: root.width >= 404px;
     }
 
     if Form.tab == 0: Scrolled {

@@ -24,12 +24,11 @@ function relTime(ts: number | null): string {
 </script>
 
 <template>
-  <div class="card panel-card border-0 shadow-lg">
+  <div class="card panel-card">
     <SectionHeader
       title="Service Status"
       :subtitle="`${state.length} monitored`"
       icon="fa-solid fa-heart-pulse"
-      tone="red"
     >
       <template #right>
         <span class="overall-pill" :class="`tone-${overall.tone}`">
@@ -46,7 +45,6 @@ function relTime(ts: number | null): string {
         class="service-row"
         :class="`is-${svc.status}`"
       >
-        <span class="indicator-bar" :title="labelFor(svc.status)"></span>
 
         <div class="service-info">
           <div class="d-flex align-items-center gap-2 flex-wrap">
@@ -134,7 +132,7 @@ function relTime(ts: number | null): string {
     flex-direction: column;
     align-items: stretch;
     gap: 0.6rem;
-    padding: 0.85rem 1rem 0.85rem 1.25rem;
+    padding: 0.85rem 1rem;
   }
   .service-metrics {
     text-align: left;
@@ -159,24 +157,22 @@ function relTime(ts: number | null): string {
   font-weight: 700;
   letter-spacing: 0.12em;
   text-transform: uppercase;
-  background: rgba(255, 255, 255, 0.06);
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: var(--bg-elevated);
 }
 .overall-pill-dot {
   width: 8px;
   height: 8px;
   border-radius: 50%;
   background: currentColor;
-  box-shadow: 0 0 10px currentColor;
 }
-.tone-operational { color: #34d399; }
-.tone-degraded    { color: #fbbf24; }
-.tone-down        { color: #f87171; }
-.tone-pending     { color: #9ca3af; }
+.tone-operational { color: var(--status-ok); }
+.tone-degraded    { color: var(--status-warn); }
+.tone-down        { color: var(--status-crit); }
+.tone-pending     { color: var(--text-dim); }
 
 /* ---------- Rows ---------- */
 .service-list {
-  background: var(--surface);
+  background: var(--bg-surface);
 }
 
 .service-row {
@@ -184,28 +180,12 @@ function relTime(ts: number | null): string {
   display: flex;
   align-items: center;
   gap: 1rem;
-  padding: 1rem 1.4rem 1rem 1.65rem;
-  border-bottom: 1px solid rgba(15, 23, 42, 0.06);
+  padding: 1rem 1.4rem;
+  border-bottom: 1px solid var(--border-subtle);
   transition: background 0.18s ease;
 }
 .service-row:last-child { border-bottom: none; }
-.service-row:hover { background: rgba(15, 23, 42, 0.02); }
-
-.indicator-bar {
-  position: absolute;
-  left: 0; top: 0; bottom: 0;
-  width: 4px;
-  background: var(--indicator);
-  transition: background 0.3s ease, box-shadow 0.3s ease;
-}
-.service-row.is-online   { --indicator: #10b981; }
-.service-row.is-slow     { --indicator: #f59e0b; }
-.service-row.is-offline  { --indicator: #ef4444; }
-.service-row.is-pending  { --indicator: #9ca3af; }
-
-.service-row.is-offline .indicator-bar {
-  box-shadow: 0 0 18px rgba(239, 68, 68, 0.45);
-}
+.service-row:hover { background: var(--bg-hover); }
 
 .service-info { flex: 1 1 auto; min-width: 0; }
 
@@ -214,50 +194,12 @@ function relTime(ts: number | null): string {
   border-radius: 50%;
   flex-shrink: 0;
 }
-/* The online dot's ring is a second disc behind it that grows and fades.
-   Growing a box-shadow looks the same but is repainted by the page on
-   every frame, for every service, for as long as the dashboard is open;
-   a transform and an opacity are left to the compositor. */
-.dot-online {
-  --ring: rgba(16, 185, 129, 0.55);
-  position: relative;
-}
-.dot-online::before,
-.dot-online::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  border-radius: 50%;
-}
-.dot-online::before {
-  background: var(--ring);
-  animation: pulse-online 2.2s infinite;
-}
-.dot-online::after {
-  background: #10b981;
-}
-.dot-slow {
-  background: #f59e0b;
-  animation: pulse-slow 1.6s infinite;
-}
-.dot-offline {
-  background: #ef4444;
-  box-shadow: 0 0 8px rgba(239, 68, 68, 0.55);
-}
-.dot-pending { background: #9ca3af; }
+.dot-online  { background: var(--status-ok); }
+.dot-slow    { background: var(--status-warn); }
+.dot-offline { background: var(--status-crit); }
+.dot-pending { background: var(--text-muted); }
 
-/* From the dot's own 10px to 10px further out all round. */
-@keyframes pulse-online {
-  0%   { transform: scale(1); opacity: 1; }
-  70%  { transform: scale(3); opacity: 0; }
-  100% { transform: scale(1); opacity: 0; }
-}
-@keyframes pulse-slow {
-  0%, 100% { opacity: 1; transform: scale(1); }
-  50%      { opacity: 0.55; transform: scale(0.85); }
-}
-
-.service-name { font-weight: 600; font-size: var(--fs-body); color: #1f2937; }
+.service-name { font-weight: 600; font-size: var(--fs-body); color: var(--text-secondary); }
 
 .code-badge {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
@@ -265,32 +207,32 @@ function relTime(ts: number | null): string {
   padding: 2px 7px; border-radius: 5px;
   letter-spacing: 0.04em;
 }
-.code-2xx { background: rgba(16, 185, 129, 0.12); color: #047857; }
-.code-3xx { background: rgba(59, 130, 246, 0.12); color: #1d4ed8; }
-.code-4xx { background: rgba(245, 158, 11, 0.14); color: #b45309; }
-.code-5xx { background: rgba(239, 68, 68, 0.12);  color: #b91c1c; }
+.code-2xx { background: var(--bg-elevated); color: var(--status-ok); }
+.code-3xx { background: var(--bg-elevated); color: var(--status-info); }
+.code-4xx { background: var(--bg-elevated); color: var(--status-warn); }
+.code-5xx { background: var(--bg-elevated);  color: var(--status-crit); }
 
 .status-label {
   font-size: var(--fs-micro); font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.12em;
-  color: #6b7280;
+  color: var(--text-muted);
 }
-.is-online   .status-label { color: #047857; }
-.is-slow     .status-label { color: #b45309; }
-.is-offline  .status-label { color: #b91c1c; }
+.is-online   .status-label { color: var(--status-ok); }
+.is-slow     .status-label { color: var(--status-warn); }
+.is-offline  .status-label { color: var(--status-crit); }
 
 .service-url {
   display: inline-block;
   margin-top: 4px;
   margin-left: 18px;
   font-size: var(--fs-caption);
-  color: #6b7280;
+  color: var(--text-muted);
   text-decoration: none;
   word-break: break-all;
   transition: color 0.15s ease;
 }
-.service-url:hover { color: #2563eb; text-decoration: underline; }
+.service-url:hover { color: var(--accent-ink); text-decoration: underline; }
 
 .service-metrics { flex: 0 0 auto; text-align: right; min-width: 130px; }
 
@@ -299,11 +241,11 @@ function relTime(ts: number | null): string {
   font-variant-numeric: tabular-nums;
   line-height: 1;
 }
-.latency-value { font-size: var(--fs-display); font-weight: 400; color: #111827; }
-.latency-unit { font-size: var(--fs-caption); color: #6b7280; font-weight: 500; margin-left: 3px; }
-.latency-pending { font-size: var(--fs-heading); color: #9ca3af; font-weight: 600; }
+.latency-value { font-size: var(--fs-display); font-weight: 400; color: var(--text-primary); }
+.latency-unit { font-size: var(--fs-caption); color: var(--text-muted); font-weight: 500; margin-left: 3px; }
+.latency-pending { font-size: var(--fs-heading); color: var(--text-dim); font-weight: 600; }
 .latency-error {
-  font-size: var(--fs-caption); color: #b91c1c; font-weight: 500;
+  font-size: var(--fs-caption); color: var(--status-crit); font-weight: 500;
   display: inline-block; max-width: 180px;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
@@ -311,59 +253,28 @@ function relTime(ts: number | null): string {
 .latency-bar {
   margin-top: 8px; height: 4px; width: 130px;
   margin-left: auto;
-  background: rgba(15, 23, 42, 0.06);
+  background: var(--bg-elevated);
   border-radius: 999px; overflow: hidden;
 }
 .latency-bar-fill {
   height: 100%; border-radius: 999px;
   transition: width 0.5s ease, background 0.3s ease;
 }
-.is-online .latency-bar-fill { background: linear-gradient(90deg, #10b981, #34d399); }
-.is-slow   .latency-bar-fill { background: linear-gradient(90deg, #f59e0b, #fbbf24); }
+.is-online .latency-bar-fill { background: var(--status-ok); }
+.is-slow   .latency-bar-fill { background: var(--status-warn); }
 
 .checked-at {
   margin-top: 6px;
   font-size: var(--fs-micro);
-  color: #9ca3af;
+  color: var(--text-dim);
   letter-spacing: 0.04em;
 }
 
 @media (max-width: 575.98px) {
-  .service-row { padding: 0.85rem 1rem 0.85rem 1.25rem; gap: 0.75rem; }
+  .service-row { padding: 0.85rem 1rem; gap: 0.75rem; }
   .service-metrics { min-width: 100px; }
   .latency-bar { width: 100px; }
   .latency-value { font-size: var(--fs-heading); }
 }
 
-/* ---------- Dark theme ---------- */
-body[data-theme="dark"] .service-list { background: var(--bg-surface); }
-body[data-theme="dark"] .service-row { border-bottom-color: var(--border-subtle); }
-body[data-theme="dark"] .service-row:hover { background: var(--bg-hover); }
-body[data-theme="dark"] .service-name { color: var(--text-primary); }
-body[data-theme="dark"] .service-url { color: var(--text-muted); }
-body[data-theme="dark"] .service-url:hover { color: var(--accent-blue); }
-
-body[data-theme="dark"] .status-label              { color: var(--text-muted); }
-body[data-theme="dark"] .is-online   .status-label { color: var(--status-ok); }
-body[data-theme="dark"] .is-slow     .status-label { color: var(--status-warn); }
-body[data-theme="dark"] .is-offline  .status-label { color: var(--status-crit); }
-
-body[data-theme="dark"] .code-2xx { background: rgba(52, 211, 153, 0.16); color: var(--status-ok); }
-body[data-theme="dark"] .code-3xx { background: rgba(96, 165, 250, 0.18); color: var(--accent-blue); }
-body[data-theme="dark"] .code-4xx { background: rgba(251, 191, 36, 0.18); color: var(--status-warn); }
-body[data-theme="dark"] .code-5xx { background: rgba(248, 113, 113, 0.18); color: var(--status-crit); }
-
-body[data-theme="dark"] .latency-value   { color: var(--text-primary); }
-body[data-theme="dark"] .latency-unit    { color: var(--text-muted); }
-body[data-theme="dark"] .latency-pending { color: var(--text-dim); }
-body[data-theme="dark"] .latency-error   { color: var(--status-crit); }
-body[data-theme="dark"] .latency-bar     { background: var(--border-default); }
-body[data-theme="dark"] .checked-at      { color: var(--text-dim); }
-
-body[data-theme="dark"] .service-row.is-offline .indicator-bar {
-  box-shadow: 0 0 22px rgba(248, 113, 113, 0.5);
-}
-body[data-theme="dark"] .dot-online {
-  --ring: rgba(52, 211, 153, 0.55);
-}
 </style>

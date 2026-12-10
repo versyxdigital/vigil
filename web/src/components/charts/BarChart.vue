@@ -59,14 +59,6 @@ watch(
   () => runIntro(),
 );
 
-const hexToRgba = (hex: string, alpha: number) => {
-  const h = (hex || "#888888").replace("#", "");
-  const full = h.length === 3 ? h.split("").map((c) => c + c).join("") : h;
-  const v = parseInt(full, 16);
-  return `rgba(${(v >> 16) & 255},${(v >> 8) & 255},${v & 255},${alpha})`;
-};
-
-// Process memory arrives in MiB; larger values step up to GiB / TiB.
 const fmt = (n: number) => {
   const f = formatSize(n, "MiB");
   if (f.unit === "MiB") return n.toFixed(n < 10 ? 1 : 0) + " MiB";
@@ -94,23 +86,12 @@ const hovered = ref<string | null>(null);
           class="bar-fill"
           :style="{
             width: `${((s.data?.[0] || 0) / max) * 100 * progress}%`,
-            background: `linear-gradient(90deg, ${hexToRgba(s.color, 0.35)}, ${s.color})`,
-            boxShadow: `0 0 12px ${hexToRgba(s.color, 0.45)}`,
-          }"
-        ></div>
-        <div
-          class="bar-end"
-          :style="{
-            left: `${((s.data?.[0] || 0) / max) * 100 * progress}%`,
             background: s.color,
-            boxShadow: `0 0 8px ${hexToRgba(s.color, 0.7)}`,
-            opacity: progress,
           }"
         ></div>
       </div>
       <div
         class="bar-value"
-        :style="{ color: hovered === s.name ? s.color : undefined }"
       >
         {{ fmt(s.data?.[0] || 0) }}
       </div>
@@ -141,7 +122,7 @@ const hovered = ref<string | null>(null);
 .bar-rank-num {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 0.65rem;
-  color: #94a3b8;
+  color: var(--text-muted);
   letter-spacing: 0.06em;
   text-align: right;
 }
@@ -150,7 +131,7 @@ const hovered = ref<string | null>(null);
   font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.1em;
-  color: #475569;
+  color: var(--text-secondary);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -158,7 +139,7 @@ const hovered = ref<string | null>(null);
 .bar-track {
   position: relative;
   height: 14px;
-  background: rgba(15, 23, 42, 0.05);
+  background: var(--bg-elevated);
   border-radius: 3px;
 }
 .bar-fill {
@@ -166,29 +147,19 @@ const hovered = ref<string | null>(null);
   border-radius: 3px;
   transition: width 0.45s cubic-bezier(0.22, 1, 0.36, 1);
 }
-.bar-end {
-  position: absolute;
-  top: 50%;
-  transform: translate(-50%, -50%);
-  width: 6px;
-  height: 18px;
-  border-radius: 1px;
-  transition: left 0.45s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.3s;
-  pointer-events: none;
-}
 .bar-value {
   font-size: 1rem;
   font-weight: 300;
   text-align: right;
   font-variant-numeric: tabular-nums;
-  color: #0f172a;
+  color: var(--text-primary);
   letter-spacing: -0.01em;
   transition: color 0.2s ease;
 }
 .bar-empty {
   text-align: center;
   font-size: var(--fs-caption);
-  color: #94a3b8;
+  color: var(--text-muted);
   text-transform: uppercase;
   letter-spacing: 0.18em;
   padding: 1.5rem 0;
@@ -214,6 +185,6 @@ body[data-theme="dark"] .bar-value {
   color: var(--text-primary);
 }
 body[data-theme="dark"] .bar-track {
-  background: rgba(148, 163, 184, 0.1);
+  background: var(--bg-elevated);
 }
 </style>
