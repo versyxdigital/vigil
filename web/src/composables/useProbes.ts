@@ -53,11 +53,28 @@ export function useProbes() {
   const state = ref<ServiceState[]>([]);
   const now = ref(Date.now());
 
+  let pollTimer: ReturnType<typeof setInterval> | null = null;
+  let clockTimer: ReturnType<typeof setInterval> | null = null;
+  let inFlight: AbortController | null = null;
+  let lastCompletedAt = 0;
+  let disposed = false;
+
   async function refresh() {
+    if (disposed || document.hidden) return;
+    inFlight?.abort();
+    const controller = new AbortController();
+    inFlight = controller;
     try {
-      const response = await fetch(probesUrl, { cache: "no-store" });
+      const response = await fetch(probesUrl, {
+        cache: "no-store",
+        signal: controller.signal,
+      });
       if (!response.ok) throw new Error(`probes endpoint returned ${response.status}`);
       const body = (await response.json()) as { probes: ProbeResult[] };
+      if (disposed || controller.signal.aborted) return;
+      const checkedAt = Date.now();
+      lastCompletedAt = checkedAt;
+      now.value = checkedAt;
       state.value = body.probes.map((p) => ({
         name: p.name,
         url: p.url,
@@ -65,9 +82,13 @@ export function useProbes() {
         latency: p.latency_ms,
         statusCode: p.status_code,
         error: p.error,
-        checkedAt: Date.now(),
+        checkedAt,
       }));
     } catch (err) {
+      if (disposed || controller.signal.aborted) return;
+      const checkedAt = Date.now();
+      lastCompletedAt = checkedAt;
+      now.value = checkedAt;
       state.value = [
         {
           name: "probe service",
@@ -76,9 +97,11 @@ export function useProbes() {
           latency: null,
           statusCode: null,
           error: err instanceof Error ? err.message : "unreachable",
-          checkedAt: Date.now(),
+          checkedAt,
         },
       ];
+    } finally {
+      if (inFlight === controller) inFlight = null;
     }
   }
 
@@ -98,18 +121,58 @@ export function useProbes() {
     return { tone: "operational", label: "All Operational" };
   });
 
-  let pollTimer: ReturnType<typeof setInterval> | null = null;
-  let clockTimer: ReturnType<typeof setInterval> | null = null;
+  function stopTimers() {
+    if (pollTimer !== null) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+    if (clockTimer !== null) {
+      clearInterval(clockTimer);
+      clockTimer = null;
+    }
+  }
+
+  function startTimers() {
+    if (disposed || document.hidden) return;
+    if (pollTimer === null) {
+      pollTimer = setInterval(() => void refresh(), pollInterval);
+    }
+    if (clockTimer === null) {
+      clockTimer = setInterval(() => {
+        now.value = Date.now();
+      }, 1000);
+    }
+  }
+
+  function onVisibilityChange() {
+    if (disposed) return;
+    if (document.hidden) {
+      stopTimers();
+      inFlight?.abort();
+      inFlight = null;
+    } else {
+      now.value = Date.now();
+      if (lastCompletedAt === 0 || Date.now() - lastCompletedAt >= pollInterval) {
+        void refresh();
+      }
+      startTimers();
+    }
+  }
 
   onMounted(() => {
-    refresh();
-    pollTimer = setInterval(refresh, pollInterval);
-    clockTimer = setInterval(() => (now.value = Date.now()), 1000);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    if (!document.hidden) {
+      void refresh();
+      startTimers();
+    }
   });
 
   onBeforeUnmount(() => {
-    if (pollTimer) clearInterval(pollTimer);
-    if (clockTimer) clearInterval(clockTimer);
+    disposed = true;
+    document.removeEventListener("visibilitychange", onVisibilityChange);
+    stopTimers();
+    inFlight?.abort();
+    inFlight = null;
   });
 
   return { state, overall, now };

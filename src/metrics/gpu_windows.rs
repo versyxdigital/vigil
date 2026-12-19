@@ -26,6 +26,10 @@ const POLL_EVERY: Duration = Duration::from_secs(1);
 /// How many polls pass between looks at which cards there are, and
 /// between tries at opening the counters that couldn't be opened.
 const LOOK_EVERY: u64 = 30;
+/// Consecutive missed samples before assuming a driver reset (TDR) broke
+/// an open PDH query and reopening it. The first poll of a rate counter
+/// always misses once, so 3 leaves a clean margin.
+const REOPEN_AFTER: u32 = 3;
 
 const ENGINES: &str = "\\GPU Engine(*)\\Utilization Percentage";
 const DEDICATED: &str = "\\GPU Adapter Memory(*)\\Dedicated Usage";
@@ -74,6 +78,8 @@ struct Counters {
     engines: Pdh,
     dedicated: Option<Pdh>,
     shared: Option<Pdh>,
+    dedicated_misses: u32,
+    shared_misses: u32,
 }
 
 impl Counters {
@@ -82,6 +88,8 @@ impl Counters {
             engines: Pdh::open(ENGINES)?,
             dedicated: Pdh::open(DEDICATED),
             shared: Pdh::open(SHARED),
+            dedicated_misses: 0,
+            shared_misses: 0,
         })
     }
 
@@ -90,16 +98,79 @@ impl Counters {
     fn open_missing(&mut self) {
         if self.dedicated.is_none() {
             self.dedicated = Pdh::open(DEDICATED);
+            self.dedicated_misses = 0;
         }
         if self.shared.is_none() {
             self.shared = Pdh::open(SHARED);
+            self.shared_misses = 0;
         }
+    }
+
+    /// Samples one optional memory counter, dropping it after
+    /// ``REOPEN_AFTER`` consecutive failures so ``open_missing`` reopens it
+    /// after a driver reset.
+    fn sample_memory(slot: &mut Option<Pdh>, misses: &mut u32) -> Option<Vec<(String, f64)>> {
+        let pdh = slot.as_mut()?;
+        match pdh.sample() {
+            Some(values) => {
+                *misses = 0;
+                Some(values)
+            }
+            None => {
+                *misses = misses.saturating_add(1);
+                if *misses >= REOPEN_AFTER {
+                    *slot = None;
+                    *misses = 0;
+                }
+                None
+            }
+        }
+    }
+}
+
+/// Tracks missed engine samples so a GPU driver reset (TDR) reopens broken
+/// PDH handles promptly without churning handles on machines that have no
+/// GPU engines at all.
+#[derive(Default)]
+struct EngineHealth {
+    had_reading: bool,
+    misses: u32,
+}
+
+impl EngineHealth {
+    fn on_fresh(&mut self) {
+        self.had_reading = true;
+        self.misses = 0;
+    }
+
+    /// Records a missed engine sample and says whether to reopen counters
+    /// right away (true after ``REOPEN_AFTER`` misses on a reader that had
+    /// previously produced readings).
+    fn on_miss(&mut self) -> bool {
+        self.misses = self.misses.saturating_add(1);
+        if self.had_reading && self.misses >= REOPEN_AFTER {
+            self.had_reading = false;
+            self.misses = 0;
+            return true;
+        }
+        false
+    }
+
+    /// On the periodic look tick, says whether an open counter that has
+    /// been silent for at least ``REOPEN_AFTER`` polls should be reopened.
+    fn should_reopen_on_look(&mut self) -> bool {
+        if self.misses >= REOPEN_AFTER {
+            self.misses = 0;
+            return true;
+        }
+        false
     }
 }
 
 fn poll(latest: Weak<Mutex<Latest>>) {
     let mut counters: Option<Counters> = None;
     let mut adapters: Vec<Adapter> = Vec::new();
+    let mut health = EngineHealth::default();
     // What the log last said was being read, so it says so once.
     let mut said: Option<Option<String>> = None;
     let mut tick: u64 = 0;
@@ -111,6 +182,9 @@ fn poll(latest: Weak<Mutex<Latest>>) {
 
         if tick.is_multiple_of(LOOK_EVERY) {
             adapters = kmt::adapters();
+            if counters.is_some() && health.should_reopen_on_look() {
+                counters = None;
+            }
             match counters.as_mut() {
                 Some(open) => open.open_missing(),
                 None => counters = Counters::open(),
@@ -118,10 +192,25 @@ fn poll(latest: Weak<Mutex<Latest>>) {
         }
         tick = tick.wrapping_add(1);
 
-        let read = read(counters.as_mut(), &adapters);
+        let mut reading = read(counters.as_mut(), &adapters);
+        match &reading {
+            Read::Fresh(_, _) if counters.is_some() => health.on_fresh(),
+            Read::NotYet if counters.is_some() && health.on_miss() => {
+                // A driver reset invalidates both adapter LUIDs and PDH
+                // handles; refresh both straight away.
+                tracing::debug!("GPU engine counters stopped answering; reopening");
+                adapters = kmt::adapters();
+                counters = Counters::open();
+                if counters.is_none() {
+                    reading = Read::Fresh(None, None);
+                }
+            }
+            _ => {}
+        }
+
         // The first sample of a rate has no value: keep what is shown
         // rather than flash an empty card.
-        if let Read::Fresh(gpu, by_process) = read {
+        if let Read::Fresh(gpu, by_process) = reading {
             let name = gpu.as_ref().map(|g| g.name.clone());
             if said.as_ref() != Some(&name) {
                 match &name {
@@ -158,8 +247,9 @@ fn read(counters: Option<&mut Counters>, adapters: &[Adapter]) -> Read {
     let Some(adapter) = gpu_counters::primary(adapters) else {
         return Read::Fresh(None, by_process);
     };
-    let dedicated = counters.dedicated.as_mut().and_then(Pdh::sample);
-    let shared = counters.shared.as_mut().and_then(Pdh::sample);
+    let dedicated =
+        Counters::sample_memory(&mut counters.dedicated, &mut counters.dedicated_misses);
+    let shared = Counters::sample_memory(&mut counters.shared, &mut counters.shared_misses);
     // A laptop's sleeping card is left asleep: asking its driver for the
     // temperature could wake it, so that waits until something uses it.
     let awake = !adapter.sleeps || gpu_counters::usage(&engines, adapter.luid) > 0.0;
@@ -286,7 +376,9 @@ mod kmt {
             name,
             // Integrated graphics count their token memory as one or the
             // other of these.
-            dedicated: memory.DedicatedVideoMemorySize + memory.DedicatedSystemMemorySize,
+            dedicated: memory
+                .DedicatedVideoMemorySize
+                .saturating_add(memory.DedicatedSystemMemorySize),
             shared: memory.SharedSystemMemorySize,
             sleeps: kind & HYBRID_DISCRETE != 0,
         })
@@ -317,7 +409,33 @@ mod kmt {
 
 #[cfg(test)]
 mod tests {
-    use super::{Counters, kmt, read};
+    use super::{Counters, EngineHealth, REOPEN_AFTER, kmt, read};
+
+    #[test]
+    fn engine_health_reopens_promptly_after_driver_reset_without_churn_when_empty() {
+        let mut health = EngineHealth::default();
+        // Before any reading has ever arrived (e.g. a GPU-less VM), misses
+        // wait for the periodic look tick rather than churning handles.
+        for _ in 0..REOPEN_AFTER {
+            assert!(!health.on_miss());
+        }
+        assert!(health.should_reopen_on_look());
+        assert!(!health.should_reopen_on_look());
+
+        // Once readings have arrived, REOPEN_AFTER consecutive misses
+        // trigger an immediate reopen (e.g. after a GPU driver reset).
+        health.on_fresh();
+        for _ in 1..REOPEN_AFTER {
+            assert!(!health.on_miss());
+        }
+        assert!(health.on_miss());
+        // If reopening still gets no data, subsequent misses back off to
+        // the periodic look tick.
+        for _ in 0..REOPEN_AFTER {
+            assert!(!health.on_miss());
+        }
+        assert!(health.should_reopen_on_look());
+    }
 
     /// Whatever this machine has (a build server has no card, and Wine
     /// has no counters), looking must neither fail nor hang.

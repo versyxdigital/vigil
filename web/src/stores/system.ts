@@ -288,14 +288,18 @@ export const useSystemStore = defineStore("system", {
       socket.onmessage = (event) => {
         // Any frame, even one that can't be read, shows the link works.
         lastFrame = this.frameCame(socket, lastFrame);
-        let data: RealtimeSystemResponse;
+        let parsed: unknown;
         try {
-          data = JSON.parse(event.data) as RealtimeSystemResponse;
+          parsed = JSON.parse(event.data);
         } catch (error) {
           console.log({ error });
           return;
         }
-        this.liveUpdate(data);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          console.log({ error: "unexpected websocket payload" });
+          return;
+        }
+        this.liveUpdate(parsed as RealtimeSystemResponse);
         if (!this.live) {
           this.live = true;
           this.failed = false;
@@ -404,7 +408,7 @@ export const useSystemStore = defineStore("system", {
     liveUpdate(realtime: RealtimeSystemResponse) {
       this.$patch({ realtime });
       this.realtime.usage_thresholds = realtime.usage_thresholds;
-      this.realtime.processes = realtime.processes;
+      this.realtime.processes = realtime.processes ?? [];
       this.realtime.processes_by_cpu = realtime.processes_by_cpu ?? [];
       this.realtime.processes_by_gpu = realtime.processes_by_gpu ?? [];
       this.realtime.disks = realtime.disks ?? [];
@@ -435,17 +439,19 @@ export const useSystemStore = defineStore("system", {
       const response: Array<{ name: string; color: string; data: Array<number> }> = [];
 
       series.forEach((point) => {
+        const raw = Number(point[key]);
+        const value = Number.isFinite(raw) ? raw : 0;
         const dp = response.find((dp) => {
           return dp.name === point.name;
         });
 
         if (dp) {
-          dp.data[0] += point.mem;
+          dp.data[0] += value;
         } else {
           response.push({
             name: point.name,
             color: PROCESS_SHADES[response.length % PROCESS_SHADES.length],
-            data: [(<unknown>point[key]) as number],
+            data: [value],
           });
         }
       });
@@ -455,17 +461,19 @@ export const useSystemStore = defineStore("system", {
     formatPieChartDataForProcesses(series: Array<ProcessInformation>) {
       const response: Array<{ name: string; color: string; y: number }> = [];
       series.forEach((point) => {
+        const raw = Number(point.mem);
+        const value = Number.isFinite(raw) ? raw : 0;
         const dp = response.find((dp) => {
           return dp.name === point.name;
         });
 
         if (dp) {
-          dp.y += point.mem;
+          dp.y += value;
         } else {
           response.push({
             name: point.name,
             color: PROCESS_SHADES[response.length % PROCESS_SHADES.length],
-            y: (<unknown>point.mem) as number,
+            y: value,
           });
         }
       });

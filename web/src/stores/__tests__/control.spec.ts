@@ -40,6 +40,41 @@ describe("Control Store", () => {
 
     expect(await control.detect()).toBe(false);
     expect(control.status).toBeNull();
+    // A 404 is cached so the browser doesn't keep probing the public server.
+    expect(await control.detect()).toBe(false);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("shares one in-flight request when detect is called concurrently", async () => {
+    let finish!: (res: Response) => void;
+    fetchMock.mockReturnValueOnce(new Promise<Response>((resolve) => (finish = resolve)));
+    const control = useControlStore();
+
+    const first = control.detect();
+    const second = control.detect();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    finish(new Response(JSON.stringify(status), { status: 200 }));
+    expect(await Promise.all([first, second])).toEqual([true, true]);
+    expect(control.status).toEqual(status);
+  });
+
+  it("retries detect after a transient network or 5xx error", async () => {
+    fetchMock
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      .mockReturnValueOnce(answer(503))
+      .mockReturnValueOnce(answer(200, status));
+    const control = useControlStore();
+
+    expect(await control.detect()).toBe(false);
+    expect(control.available).toBeNull();
+
+    expect(await control.detect()).toBe(false);
+    expect(control.available).toBeNull();
+
+    expect(await control.detect()).toBe(true);
+    expect(control.available).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 
   it("sends only the changed keys and keeps what comes back", async () => {

@@ -350,16 +350,18 @@ Each lives in [metrics/](../src/metrics/). They come in three kinds:
   Refreshed only on the slow tier, so it can be up to 4 ticks old.
 - `cores`: logical CPUs (`sys.cpus().len()`), read when the state is built.
 - `temp` on Unix: sysinfo's `Components`, refreshed every tick. It takes
-  the first component, in sysinfo's own order, that has a finite reading
-  and whose label contains "package", "tctl", "tdie" or "cpu"
-  (case-insensitive). The four words are not ranked against each other: a
-  "cpu" sensor listed before a "package" one wins. Failing that, it takes
-  the first finite reading of any component, which may be a disk, graphics
-  or ACPI sensor. On Linux only, if no component has a reading (or
-  `Components` couldn't be built), it reads the first
+  the first component, in sysinfo's own order, that has a plausible
+  reading (finite and 5–125 °C) and whose label contains "package",
+  "tctl", "tdie" or "cpu" (case-insensitive). The four words are not
+  ranked against each other: a "cpu" sensor listed before a "package"
+  one wins. Failing that, it takes the first plausible reading of any
+  component, which may be a disk, graphics or ACPI sensor. On Linux
+  only, if no component has a plausible reading (or `Components`
+  couldn't be built), it reads the first
   `/sys/class/thermal/thermal_zone*`, in directory order, whose `type` is
-  `x86_pkg_temp`, `cpu-thermal`, `cpu_thermal` or `soc_thermal`. macOS has
-  no further fallback. Rounded to 0.1 °C, and `0` with no source.
+  `x86_pkg_temp`, `cpu-thermal`, `cpu_thermal` or `soc_thermal` and
+  whose reading is 5–125 °C. macOS has no further fallback. Rounded to
+  0.1 °C, and `0` with no source.
 - `temp` on Windows: see below.
 - `load`: `[1m, 5m, 15m]` via `libc::getloadavg(3)` for full kernel
   precision (sysinfo's `/proc/loadavg` parser truncates to 2 decimals).
@@ -392,16 +394,20 @@ which the tick loads. Each poll takes the first of:
 3. LibreHardwareMonitor's, then OpenHardwareMonitor's, WMI namespace:
    sensors under a CPU node (an identifier containing `cpu/`), in the order
    CPU Package, Core (Tctl/Tdie), Core (Tdie), Core (Tctl), Core Max, Core
-   Average, else the hottest of them. While neither namespace is there it
-   tries again at most every 30 s (`WMI_RETRY_EVERY`). A failed query drops
-   the connection.
+   Average, else the hottest of them. While neither namespace reports a CPU
+   temperature it tries again at most every 30 s (`WMI_RETRY_EVERY`). Both
+   a failed query and an empty answer (a namespace left behind after its
+   app exited) drop the connection so the monitor doesn't stay stuck on a
+   dead namespace.
 4. The "Thermal Zone Information" PDH counters: High Precision Temperature
    (tenths of a kelvin), or Temperature (whole kelvins) where that is
-   missing. A zone counts only once its value has moved by 0.05 K or more
-   since the thread started, because many desktops report a fixed
-   placeholder. Among live zones one named for the CPU wins, else the
-   hottest. Zones are sampled on every poll even while an app wins, so a
-   live zone is already known when the app exits.
+   missing. If opening fails (for example right after boot) or sampling
+   fails three times in a row (`ZONES_REOPEN_AFTER`), opening is tried
+   again every 30 s (`ZONES_RETRY_EVERY`). A zone counts only once its
+   value has moved by 0.05 K or more since the thread started, because many
+   desktops report a fixed placeholder. Among live zones one named for the
+   CPU wins, else the hottest. Zones are sampled on every poll even while
+   an app wins, so a live zone is already known when the app exits.
 
 Every source must give a finite reading of 5–125 °C. HWiNFO's and
 Afterburner's are converted from °F when the app is set to show it.
@@ -450,8 +456,13 @@ where the total is known, and gives a `percent` of 0 where it isn't.
   - The engine counter is required. Where it can't be opened, `gpu` is
     `null` with no per-process figures, and opening is tried again every
     30 polls. A memory counter that can't be opened while the engine
-    counter is open is tried again at the same 30-poll look; until it
-    opens, the card's used memory reads 0.
+    counter is open (or that fails three samples in a row) is tried again
+    at the same 30-poll look; until it opens, the card's used memory reads
+    0. If an active engine counter stops returning valid data for three
+    polls in a row (`REOPEN_AFTER`, e.g. after a GPU driver reset), the
+    thread immediately refreshes the adapter list and reopens the counters
+    (and retries on the 30-poll look otherwise, avoiding churn on machines
+    without GPU engines).
   - Each poll asks the chosen card's driver for its temperature (tenths of
     a °C), except for a laptop's discrete card (`HybridDiscrete`), which is
     asked only while its engines are busy, so asking doesn't wake it; it
@@ -646,8 +657,9 @@ group reported as "pss" can mix the two.
 
 PSS detection ([`detect_pss`](../src/metrics/process.rs)) runs once, on
 the first scan, and is cached in a `OnceLock` for the life of the process.
-It walks the other processes' pids in ascending order, skipping our own
-(always readable, so it would prove nothing): the first readable
+It walks the other userland processes' pids in ascending order, skipping
+our own (always readable, so it would prove nothing) and skipping kernel
+threads (whose `smaps_rollup` is empty even for root): the first readable
 `smaps_rollup` means PSS, and the first unreadable one whose `/proc/<pid>`
 still exists means RSS (a process that has exited in between is skipped).
 The ascending order matches psutil's `/proc` listdir order — without it,
@@ -783,21 +795,21 @@ pin the temperature and `null`-or-left-out rules above.
 
 | File | Tests | What they check |
 |---|---|---|
-| [sampler.rs](../src/sampler.rs) | 9 | `tick_interval`'s range; when the first tick at a new period comes (`next_tick` and the `Clock`): no wait for the old period, no burst, a longer period counted from the last tick; the clock ending with its `Sampler`; `set_interval` passing on only a real change; and, with the real sampler on this machine, a rate set while stopped, and a running loop retimed with nothing published on the spot |
+| [sampler.rs](../src/sampler.rs) | 10 | `tick_interval`'s range; when the first tick at a new period comes (`next_tick` and the `Clock`): no wait for the old period, no burst, a longer period counted from the last tick; the clock ending with its `Sampler`; `set_interval` passing on only a real change; threshold updates in snapshots; and, with the real sampler on this machine, a rate set while stopped, and a running loop retimed with nothing published on the spot |
 | [snapshot.rs](../src/snapshot.rs) | 7 | `temp` as integer 0 or a float; `gpu` `null` but present, and in both views; `disks` with and without `io` in both views; `processes_by_gpu` and per-process `gpu` sent only where known |
 | [metrics/disk.rs](../src/metrics/disk.rs) | 7 | the `df` denominator, an empty filesystem, the primary mount, `/proc/diskstats` parsing, rates, drive root to `\\.\C:`; on Windows only, writing 8 MiB to the temp folder's volume and checking its write counters rose by at least 4 MiB |
 | [metrics/gpu_counters.rs](../src/metrics/gpu_counters.rs) | 8 | instance names, the busiest engine, the cap at 100, per-process figures, the card chosen, own or shared memory, unreadable memory |
 | [metrics/gpu_linux.rs](../src/metrics/gpu_linux.rs) | 11 | a made-up `/sys/class/drm` in the temp folder: card choice, a tie going to the lowest card number, a sleeping card, a missing temperature, the first plausible sensor reading, names from `pci.ids`; Linux only |
-| [metrics/gpu_windows.rs](../src/metrics/gpu_windows.rs) | 2 | a smoke test that lists the real cards and reads twice, and a memory counter opened again after failing; Windows only |
-| [metrics/temp_windows.rs](../src/metrics/temp_windows.rs) | 1 | each WMI namespace named as its own app in the log; Windows only |
+| [metrics/gpu_windows.rs](../src/metrics/gpu_windows.rs) | 3 | a smoke test that lists the real cards and reads twice, a memory counter opened again after failing, and driver-reset counter recovery (`EngineHealth`); Windows only |
+| [metrics/temp_windows.rs](../src/metrics/temp_windows.rs) | 2 | each WMI namespace named as its own app in the log, and empty-namespace fallback / backoff after a monitor exits; Windows only |
 | [metrics/net.rs](../src/metrics/net.rs) | 5 | throughput: the first reading, each interface's change added up, an adapter that comes back, one that goes, a counter that goes backwards |
 | [metrics/gpu.rs](../src/metrics/gpu.rs) | 1 | video memory in GiB |
-| [metrics/temp_parse.rs](../src/metrics/temp_parse.rs) | 12 | HWiNFO (4), Afterburner (3), LibreHardwareMonitor (2) and thermal zones (3) |
-| [metrics/smbios.rs](../src/metrics/smbios.rs) | 5 | kinds and makers, mixed modules, blanks, cut-short or garbled tables, JEDEC numbers |
-| [metrics/cpu.rs](../src/metrics/cpu.rs) | 1 | brand strings tidied into models |
+| [metrics/temp_parse.rs](../src/metrics/temp_parse.rs) | 14 | HWiNFO (4), Afterburner (3), LibreHardwareMonitor (2), thermal zones (3) and checked overflow/corrupt-header bounds (2) |
+| [metrics/smbios.rs](../src/metrics/smbios.rs) | 5 | kinds and makers, mixed modules, blanks (including `"0x0000"`), cut-short or garbled tables, JEDEC numbers |
+| [metrics/cpu.rs](../src/metrics/cpu.rs) | 3 | brand strings tidied into models, Unix component plausibility filtering, thermal-zone parsing |
 | [metrics/mod.rs](../src/metrics/mod.rs) | 1 | `without_marks` |
 | [metrics/platform.rs](../src/metrics/platform.rs) | 1 | `format_uptime` |
-| [metrics/process.rs](../src/metrics/process.rs) | 1 | the order of the list by GPU |
+| [metrics/process.rs](../src/metrics/process.rs) | 2 | deterministic tie-breaking for memory/CPU lists and the order of the list by GPU |
 
 `gpu_counters.rs` and `temp_parse.rs` are compiled under `cfg(test)` on
 every platform, as are `parse_diskstats` and `volume_device` in disk.rs, so

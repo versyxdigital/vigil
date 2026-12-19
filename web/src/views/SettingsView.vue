@@ -185,6 +185,14 @@ function saveConnections() {
 const follow = ref(true);
 const filter = ref("");
 const logBox = ref<HTMLElement | null>(null);
+/** How close to the bottom of the log counts as following it. */
+const FOLLOW_EDGE_PX = 8;
+
+/** Normalises the saved log level to one of ``LOG_LEVELS`` (``WARN`` -> ``WARNING``). */
+const shownLogLevel = computed(() => {
+  const raw = (control.settings?.log_level ?? "INFO").trim().toUpperCase();
+  return raw === "WARN" ? "WARNING" : raw;
+});
 
 const shownLogs = computed(() => {
   const needle = filter.value.trim().toLowerCase();
@@ -200,6 +208,13 @@ function levelOf(text: string) {
 function scrollToEnd() {
   const box = logBox.value;
   if (box) box.scrollTop = box.scrollHeight;
+}
+
+function onLogScroll() {
+  const box = logBox.value;
+  if (!box) return;
+  const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight <= FOLLOW_EDGE_PX;
+  if (follow.value !== atBottom) follow.value = atBottom;
 }
 
 watch(
@@ -219,11 +234,15 @@ function openLogs() {
 
 /* ---------- Service checks ---------- */
 
-const checksForm = reactive({ probes: <Probe[]>[], timeout: 5 });
+type ProbeRow = Probe & { id: number };
+let nextProbeId = 1;
+const probeRow = (probe: Probe): ProbeRow => ({ ...probe, id: nextProbeId++ });
+
+const checksForm = reactive({ probes: <ProbeRow[]>[], timeout: 5 });
 
 function fillChecksForm() {
   if (!control.settings) return;
-  checksForm.probes = control.settings.probes.map((p) => ({ ...p }));
+  checksForm.probes = control.settings.probes.map(probeRow);
   checksForm.timeout = control.settings.probe_timeout;
 }
 
@@ -249,7 +268,7 @@ const checksProblem = computed(() => {
 const checksDirty = computed(() => Object.keys(checksChanges.value).length > 0);
 
 function addCheck() {
-  checksForm.probes.push({ name: "", url: "https://" });
+  checksForm.probes.push(probeRow({ name: "", url: "https://" }));
 }
 
 function saveChecks() {
@@ -287,32 +306,51 @@ async function quit() {
 /* ---------- Keeping up to date ---------- */
 
 let timer: number | undefined;
+let polling = false;
+let unmounted = false;
+
+async function loadInitial() {
+  await Promise.all([control.refreshStatus(), control.loadSettings(), control.pollLogs()]);
+  if (unmounted) return;
+  fillServerForm();
+  fillConnectionsForm();
+  fillChecksForm();
+  ready.value = true;
+  lost.value = false;
+  nextTick(scrollToEnd);
+}
 
 async function poll() {
-  if (document.hidden) return;
+  if (document.hidden || polling || unmounted) return;
+  polling = true;
   try {
-    await Promise.all([control.refreshStatus(), control.pollLogs()]);
-    lost.value = false;
+    if (!ready.value) {
+      await loadInitial();
+    } else {
+      await Promise.all([control.refreshStatus(), control.pollLogs()]);
+      if (!unmounted) lost.value = false;
+    }
   } catch {
-    lost.value = true;
+    if (!unmounted) lost.value = true;
+  } finally {
+    polling = false;
   }
 }
 
 onMounted(async () => {
+  polling = true;
   try {
-    await Promise.all([control.refreshStatus(), control.loadSettings(), control.pollLogs()]);
-    fillServerForm();
-    fillConnectionsForm();
-    fillChecksForm();
-    ready.value = true;
-    nextTick(scrollToEnd);
+    await loadInitial();
   } catch {
-    lost.value = true;
+    if (!unmounted) lost.value = true;
+  } finally {
+    polling = false;
   }
-  timer = window.setInterval(poll, POLL_MS);
+  if (!unmounted) timer = window.setInterval(poll, POLL_MS);
 });
 
 onBeforeUnmount(() => {
+  unmounted = true;
   window.clearInterval(timer);
   Object.values(noteTimers).forEach((t) => window.clearTimeout(t));
 });
@@ -638,7 +676,7 @@ watch(
                 <span>Level</span>
                 <select
                   class="s-input s-select"
-                  :value="control.settings.log_level.toUpperCase()"
+                  :value="shownLogLevel"
                   :disabled="busy.logs || status.log_level_locked"
                   @change="
                     setLogging({ log_level: ($event.target as HTMLSelectElement).value })
@@ -683,6 +721,7 @@ watch(
               tabindex="0"
               role="log"
               aria-label="Log"
+              @scroll="onLogScroll"
             >
               <div v-if="shownLogs.length === 0" class="log-empty">
                 {{
@@ -723,7 +762,7 @@ watch(
                   </div>
                   <div
                     v-for="(probe, index) in checksForm.probes"
-                    :key="index"
+                    :key="probe.id"
                     class="check-row"
                   >
                     <input

@@ -58,21 +58,34 @@ const arcs = computed<Arc[]>(() => {
 
 const progress = ref(0);
 let stopTween: (() => void) | null = null;
+let introduced = false;
 
 const runIntro = () => {
   stopTween?.();
   progress.value = 0;
+  introduced = true;
   stopTween = tween(900, (t) => {
     progress.value = 1 - Math.pow(1 - t, 3);
   });
 };
 
-onMounted(() => runIntro());
+onMounted(() => {
+  if ((props.series?.length ?? 0) > 0) runIntro();
+});
 onUnmounted(() => stopTween?.());
 
 watch(
-  () => (props.series ?? []).map((s) => s.name).join("|"),
-  () => runIntro(),
+  () => (props.series?.length ?? 0) > 0,
+  (hasData) => {
+    if (hasData && !introduced) {
+      runIntro();
+    } else if (!hasData) {
+      stopTween?.();
+      stopTween = null;
+      introduced = false;
+      progress.value = 0;
+    }
+  },
 );
 
 const fmt = (n: number) => {

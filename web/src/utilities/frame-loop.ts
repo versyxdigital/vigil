@@ -142,7 +142,10 @@ export function frameLoop(target: Element, draw: () => void): FrameLoop {
 export function tween(durationMs: number, step: (progress: number) => void): () => void {
   const startedAt = performance.now();
   const leave = onFrame((now) => {
-    const progress = Math.min(1, Math.max(0, (now - startedAt) / durationMs));
+    const progress =
+      Number.isFinite(durationMs) && durationMs > 0
+        ? Math.min(1, Math.max(0, (now - startedAt) / durationMs))
+        : 1;
     if (progress >= 1) leave();
     step(progress);
   });

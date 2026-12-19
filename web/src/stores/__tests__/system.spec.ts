@@ -124,6 +124,27 @@ describe("System Store", () => {
     system.liveUpdate(reading(9));
     expect(system.realtime.processes_by_gpu).toEqual([]);
   });
+
+  it("sums the requested metric when merging same-name processes for the bar chart", () => {
+    const system = useSystemStore();
+    const series = [
+      { pid: 1, username: "chris", name: "chrome.exe", mem: 500, cpu: 12.5 },
+      { pid: 2, username: "chris", name: "chrome.exe", mem: 300, cpu: 7.5 },
+      { pid: 3, username: "chris", name: "code.exe", mem: 200, cpu: Number.NaN },
+    ];
+
+    const byCpu = system.formatBarChartDataForSystem(series, "cpu");
+    expect(byCpu.map((d) => [d.name, d.data[0]])).toEqual([
+      ["chrome.exe", 20],
+      ["code.exe", 0],
+    ]);
+
+    const byMem = system.formatBarChartDataForSystem(series, "mem");
+    expect(byMem.map((d) => [d.name, d.data[0]])).toEqual([
+      ["chrome.exe", 800],
+      ["code.exe", 200],
+    ]);
+  });
 });
 
 /** A WebSocket the test opens, feeds and closes by hand. */
@@ -553,5 +574,24 @@ describe("System Store's connection", () => {
     expect(system.running).toBe(false);
     expect(FakeSocket.made).toHaveLength(1);
     expect(get).toHaveBeenCalledTimes(1);
+  });
+
+  it("ignores non-object JSON frames without crashing or corrupting state", async () => {
+    const system = store();
+    system.connect({ websocket: true });
+    await settle();
+    latest().open();
+
+    for (const raw of ["null", "42", '"hello"', "[]"]) {
+      latest().onmessage?.({ data: raw });
+    }
+    expect(system.live).toBe(false);
+    expect(system.status).toBe("connecting");
+    expect(system.realtime.cpu.usage).toBe(0);
+
+    // A well-formed frame afterwards brings the feed live as usual.
+    latest().send(frame());
+    expect(system.live).toBe(true);
+    expect(system.status).toBe("live");
   });
 });

@@ -34,11 +34,17 @@ const SAMPLE_MS = 500;
 const WINDOW_MS = 30_000;
 
 let sampleTimerId: number | null = null;
+let mountFrameId: number | null = null;
 let loop: FrameLoop | null = null;
 let readData: RealtimeDataPoint[] = [];
 let writeData: RealtimeDataPoint[] = [];
+let unmounted = false;
 
 const teardown = () => {
+  if (mountFrameId !== null) {
+    cancelAnimationFrame(mountFrameId);
+    mountFrameId = null;
+  }
   loop?.stop();
   loop = null;
   if (sampleTimerId !== null) clearInterval(sampleTimerId);
@@ -47,6 +53,7 @@ const teardown = () => {
 
 const draw = () => {
   teardown();
+  if (unmounted || !svgRef.value) return;
   const svg = d3.select(svgRef.value);
   svg.selectAll("*").remove();
   readData = [];
@@ -237,7 +244,10 @@ const draw = () => {
 };
 
 onMounted(() => {
-  requestAnimationFrame(() => draw());
+  mountFrameId = requestAnimationFrame(() => {
+    mountFrameId = null;
+    draw();
+  });
 });
 
 watch(
@@ -245,7 +255,10 @@ watch(
   () => draw(),
 );
 
-onUnmounted(teardown);
+onUnmounted(() => {
+  unmounted = true;
+  teardown();
+});
 </script>
 
 <template>

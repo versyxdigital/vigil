@@ -385,7 +385,8 @@ message loop. The window is top-level rather than message-only because
 only top-level windows get `WM_ENDSESSION` (see [Shutdown](#shutdown))
 and the `TaskbarCreated` broadcast (which adds the icon when Explorer
 starts or restarts); `ChangeWindowMessageFilterEx` lets `TaskbarCreated`
-through even when Vigil runs as administrator. Each window it opens is a
+and `WM_OPEN_DASHBOARD` through even when Vigil runs as administrator (while
+leaving `WM_COMMAND` filtered). Each window it opens is a
 thread-local of that thread.
 
 An icon the taskbar can't take (Explorer not started yet, or too busy to
@@ -1097,9 +1098,9 @@ collector.
 | Where | Runs on | Covers |
 |---|---|---|
 | `compact/tests.rs`, `settings/tests.rs` | every platform | draw the windows without a screen and check pixels; Settings' also type and press. `VIGIL_PREVIEW_DIR` saves the pictures |
-| `compact/view.rs`, `compact/spark.rs`, `settings/form.rs`, `settings/log.rs`, `native/{surface,bar,keys}.rs`, `ico.rs` | every platform | the wording, disk and history rules, sparkline curves, form verdicts, log folding, pixel blending, hit-test parts, key mapping, icon picking (including the real favicon.ico) |
+| `compact/view.rs`, `compact/spark.rs`, `settings/form.rs`, `settings/log.rs`, `native/{surface,bar,keys,clipboard}.rs`, `ico.rs` | every platform | the wording, disk and history rules, sparkline curves, form verdicts, log folding, pixel blending, hit-test parts, key mapping, bounded UTF-16 clipboard decoding, icon picking (including the real favicon.ico) |
 | `compact/host.rs`, `settings/host.rs` | Windows | the real windows: open, paint, mouse, keys (Settings, with a stand-in supervisor), close, and close again; which service links open (`link_to_open`) |
-| `tray.rs`, `window.rs`, `frame.rs`, `native/shell.rs` | Windows | the menu's status words, tooltip, colour-code stripping, the menu's dot, the sign-out wait (`ShutDown`); the page's words and theme script, coordinate packing, which links leave, closing again or mid-borrow, a quit while the control is made (`not_made`); the place check; position decoding |
+| `tray.rs`, `window.rs`, `frame.rs`, `native/shell.rs` | Windows | the menu's status words, tooltip, colour-code stripping, the menu's dot, `PendingUrl` coalescing, the sign-out wait (`ShutDown`); the page's words and theme script, coordinate packing, which links leave, closing again or mid-borrow, a quit while the control is made (`not_made`); the place check; position decoding and lost mouse capture (`WM_CAPTURECHANGED`, `WM_CANCELMODE`) |
 | `sampler.rs` | every platform | the tick's range; the `Clock` taking on a new period (from the last tick, no burst, ending with its `Sampler`); `set_interval` passing on only real changes; the real sampler starting at an interval set while stopped, and retimed without starting again |
 | `supervisor.rs` | every platform | binds real `127.0.0.1` ports: stop and start, moving ports, a taken port leaving the server as it was, a live cap change, a CLI port holding until one is chosen, `run` answering commands; a server that stops by itself ending a run nothing else can end, and not one that stays up; in a searching copy, choosing the configured port or the one in use, and a new address keeping the port found; the same address by another name. It never starts the sampler |
 | `server/mod.rs` (`bind_tests`), `server/control.rs`, `server/probes.rs` | every platform | `resolve_addr`, `browsable`, the port search; the `Host` and `Origin` allow-lists, token matching, finding the session cookie; the service checks' timeout held to its range |

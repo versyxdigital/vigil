@@ -30,6 +30,12 @@ const POLL_EVERY: Duration = Duration::from_secs(1);
 /// How often to look for a monitor app's WMI namespace while none is
 /// running. Connecting to a missing namespace costs a COM round trip.
 const WMI_RETRY_EVERY: Duration = Duration::from_secs(30);
+/// How often to retry opening the ACPI thermal zone PDH counter if it
+/// wasn't available at startup (for example right after boot).
+const ZONES_RETRY_EVERY: Duration = Duration::from_secs(30);
+/// Consecutive missed samples before dropping an open thermal-zone handle
+/// so the periodic retry can reopen it.
+const ZONES_REOPEN_AFTER: u32 = 3;
 /// Upper bound on a shared-memory copy, far above either app's real size.
 const MAX_SHARED_MEMORY: usize = 16 * 1024 * 1024;
 
@@ -85,7 +91,9 @@ impl CpuTemp {
 
 fn poll(latest: Weak<AtomicU64>) {
     let mut wmi = Wmi::default();
-    let mut zones = open_thermal_zones();
+    let mut zones: Option<(Pdh, f64)> = None;
+    let mut last_zones_attempt: Option<Instant> = None;
+    let mut zone_misses: u32 = 0;
     let mut tracker = ThermalZones::default();
     let mut current: Option<Option<Source>> = None;
 
@@ -94,12 +102,31 @@ fn poll(latest: Weak<AtomicU64>) {
             return;
         };
 
+        if zones.is_none() && last_zones_attempt.is_none_or(|t| t.elapsed() >= ZONES_RETRY_EVERY) {
+            last_zones_attempt = Some(Instant::now());
+            zones = open_thermal_zones();
+            zone_misses = 0;
+        }
+
         // Sample the zones every tick even while another source wins, so a
         // live zone is already known if that app exits.
-        let zone = zones
-            .as_mut()
-            .and_then(sample_zones)
-            .and_then(|samples| tracker.update(&samples));
+        let zone = match zones.as_mut() {
+            Some(open) => match sample_zones(open) {
+                Some(samples) => {
+                    zone_misses = 0;
+                    tracker.update(&samples)
+                }
+                None => {
+                    zone_misses = zone_misses.saturating_add(1);
+                    if zone_misses >= ZONES_REOPEN_AFTER {
+                        zones = None;
+                        zone_misses = 0;
+                    }
+                    None
+                }
+            },
+            None => None,
+        };
 
         let reading = shared_memory(hwinfo::NAME)
             .and_then(|b| hwinfo::cpu_temp(&b))
@@ -176,15 +203,46 @@ struct WmiSensor {
     value: f64,
 }
 
-/// A connection to whichever hardware monitor's WMI namespace exists.
-#[derive(Default)]
-struct Wmi {
+/// A connection to whichever hardware monitor's WMI namespace currently
+/// reports CPU temperatures.
+struct Wmi<C = wmi::WMIConnection> {
     /// The connection, and which app's namespace it is.
-    conn: Option<(wmi::WMIConnection, Source)>,
+    conn: Option<(C, Source)>,
     last_attempt: Option<Instant>,
 }
 
-impl Wmi {
+impl<C> Default for Wmi<C> {
+    fn default() -> Self {
+        Self {
+            conn: None,
+            last_attempt: None,
+        }
+    }
+}
+
+impl Wmi<wmi::WMIConnection> {
+    /// The CPU temperature, and which app it came from.
+    fn cpu_temp(&mut self) -> Option<(Source, f64)> {
+        self.cpu_temp_with(
+            Instant::now(),
+            |ns| wmi::WMIConnection::with_namespace_path(ns).ok(),
+            |conn| {
+                let rows: Vec<WmiSensor> =
+                    conn.raw_query(Self::QUERY).map_err(|e| e.to_string())?;
+                Ok(rows
+                    .into_iter()
+                    .map(|r| lhm::Sensor {
+                        identifier: r.identifier,
+                        name: r.name,
+                        value: r.value,
+                    })
+                    .collect())
+            },
+        )
+    }
+}
+
+impl<C> Wmi<C> {
     const NAMESPACES: [(&str, Source); 2] = [
         ("ROOT\\LibreHardwareMonitor", Source::LibreHardwareMonitor),
         ("ROOT\\OpenHardwareMonitor", Source::OpenHardwareMonitor),
@@ -192,42 +250,59 @@ impl Wmi {
     const QUERY: &str =
         "SELECT Identifier, Name, Value FROM Sensor WHERE SensorType = 'Temperature'";
 
-    /// The CPU temperature, and which app it came from.
-    fn cpu_temp(&mut self) -> Option<(Source, f64)> {
-        if self.conn.is_none() {
-            if self
-                .last_attempt
-                .is_some_and(|t| t.elapsed() < WMI_RETRY_EVERY)
-            {
-                return None;
+    /// Queries an open connection, or probes the namespaces when none is
+    /// held (at most every ``WMI_RETRY_EVERY``). A namespace that stays
+    /// registered after its app exits returns zero rows rather than an
+    /// error; dropping the connection when no CPU temperature comes back
+    /// avoids polling an empty namespace every second and lets the other
+    /// monitor take over.
+    fn cpu_temp_with(
+        &mut self,
+        now: Instant,
+        mut connect: impl FnMut(&str) -> Option<C>,
+        mut query: impl FnMut(&C) -> Result<Vec<lhm::Sensor>, String>,
+    ) -> Option<(Source, f64)> {
+        if let Some((conn, source)) = self.conn.as_ref() {
+            let source = *source;
+            match query(conn) {
+                Ok(sensors) => {
+                    if let Some(c) = lhm::cpu_temp(&sensors) {
+                        return Some((source, c));
+                    }
+                    self.conn = None;
+                    self.last_attempt = Some(now);
+                    return None;
+                }
+                Err(e) => {
+                    // The app exited (the namespace goes with it) or WMI hiccuped.
+                    tracing::debug!("hardware monitor WMI query failed: {}", e);
+                    self.conn = None;
+                    self.last_attempt = Some(now);
+                    return None;
+                }
             }
-            self.last_attempt = Some(Instant::now());
-            self.conn = Self::NAMESPACES.iter().find_map(|&(ns, source)| {
-                wmi::WMIConnection::with_namespace_path(ns)
-                    .ok()
-                    .map(|conn| (conn, source))
-            });
         }
-        let (conn, source) = self.conn.as_ref()?;
-        let source = *source;
-        let rows: Vec<WmiSensor> = match conn.raw_query(Self::QUERY) {
-            Ok(rows) => rows,
-            Err(e) => {
-                // The app exited (the namespace goes with it) or WMI hiccuped.
-                tracing::debug!("hardware monitor WMI query failed: {}", e);
-                self.conn = None;
-                return None;
+
+        if self
+            .last_attempt
+            .is_some_and(|t| now.saturating_duration_since(t) < WMI_RETRY_EVERY)
+        {
+            return None;
+        }
+        self.last_attempt = Some(now);
+        for &(ns, source) in &Self::NAMESPACES {
+            let Some(conn) = connect(ns) else {
+                continue;
+            };
+            let Ok(sensors) = query(&conn) else {
+                continue;
+            };
+            if let Some(c) = lhm::cpu_temp(&sensors) {
+                self.conn = Some((conn, source));
+                return Some((source, c));
             }
-        };
-        let sensors: Vec<lhm::Sensor> = rows
-            .into_iter()
-            .map(|r| lhm::Sensor {
-                identifier: r.identifier,
-                name: r.name,
-                value: r.value,
-            })
-            .collect();
-        lhm::cpu_temp(&sensors).map(|c| (source, c))
+        }
+        None
     }
 }
 
@@ -258,13 +333,81 @@ fn sample_zones((pdh, to_kelvin): &mut (Pdh, f64)) -> Option<Vec<(String, f64)>>
 
 #[cfg(test)]
 mod tests {
-    use super::Wmi;
+    use std::time::{Duration, Instant};
+
+    use super::{Source, WMI_RETRY_EVERY, Wmi};
+    use crate::metrics::temp_parse::lhm;
+
+    fn cpu_sensor(temp: f64) -> Vec<lhm::Sensor> {
+        vec![lhm::Sensor {
+            identifier: "/intelcpu/0/temperature/0".into(),
+            name: "CPU Package".into(),
+            value: temp,
+        }]
+    }
 
     /// The log names the app whose namespace answered.
     #[test]
     fn each_hardware_monitor_is_named_as_itself() {
-        for (namespace, source) in Wmi::NAMESPACES {
+        for (namespace, source) in Wmi::<()>::NAMESPACES {
             assert_eq!(namespace.strip_prefix("ROOT\\"), Some(source.describe()));
         }
+    }
+
+    #[test]
+    fn empty_wmi_namespace_falls_through_and_exited_monitor_backs_off() {
+        let mut wmi: Wmi<&'static str> = Wmi::default();
+        let start = Instant::now();
+
+        // LibreHardwareMonitor's namespace exists but returns no rows;
+        // OpenHardwareMonitor is running and answers instead.
+        let reading = wmi.cpu_temp_with(
+            start,
+            |ns| match ns {
+                "ROOT\\LibreHardwareMonitor" => Some("lhm"),
+                "ROOT\\OpenHardwareMonitor" => Some("ohm"),
+                _ => None,
+            },
+            |&conn| match conn {
+                "lhm" => Ok(Vec::new()),
+                "ohm" => Ok(cpu_sensor(63.0)),
+                _ => Ok(Vec::new()),
+            },
+        );
+        assert_eq!(reading, Some((Source::OpenHardwareMonitor, 63.0)));
+
+        // OpenHardwareMonitor exits while leaving its WMI namespace empty:
+        // connection is dropped and WMI isn't queried again until retry.
+        let mut queries = 0;
+        let gone = wmi.cpu_temp_with(
+            start + Duration::from_secs(1),
+            |_| panic!("should not reconnect while holding an open handle"),
+            |_| {
+                queries += 1;
+                Ok(Vec::new())
+            },
+        );
+        assert_eq!(gone, None);
+        assert_eq!(queries, 1);
+
+        let mut connects = 0;
+        let waiting = wmi.cpu_temp_with(
+            start + Duration::from_secs(2),
+            |_| {
+                connects += 1;
+                Some("lhm")
+            },
+            |_| Ok(cpu_sensor(55.0)),
+        );
+        assert_eq!(waiting, None);
+        assert_eq!(connects, 0);
+
+        // Once the retry window passes, a newly started monitor is found.
+        let resumed = wmi.cpu_temp_with(
+            start + Duration::from_secs(1) + WMI_RETRY_EVERY,
+            |ns| (ns == "ROOT\\LibreHardwareMonitor").then_some("lhm"),
+            |_| Ok(cpu_sensor(55.0)),
+        );
+        assert_eq!(resumed, Some((Source::LibreHardwareMonitor, 55.0)));
     }
 }

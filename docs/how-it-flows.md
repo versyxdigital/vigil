@@ -148,8 +148,8 @@ $ vigil --port 4500
     `tray` and blocks until it reports ready. The thread turns on
     per-monitor DPI awareness and COM, creates the hidden
     `VigilCollectorTray` window titled `Vigil <url>` (a second copy reads
-    the address from it), lets Explorer's `TaskbarCreated` message
-    through to it even when Vigil runs as administrator, adds the
+    the address from it), lets Explorer's `TaskbarCreated` message and
+    `WM_OPEN_DASHBOARD` through to it even when Vigil runs as administrator, adds the
     notification-area icon, reports ready and runs the Win32 message
     loop. If the taskbar can't take the icon yet (Explorer still
     starting just after sign-in, or too busy), the tray logs

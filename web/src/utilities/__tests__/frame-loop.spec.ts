@@ -178,6 +178,17 @@ describe("the charts' shared clock", () => {
 
     expect(step).toHaveBeenCalledTimes(steps);
   });
+
+  it("finishes immediately with 1 when duration is zero, negative or non-finite", () => {
+    for (const duration of [0, -100, Number.NaN]) {
+      const seen: number[] = [];
+      tween(duration, (progress) => seen.push(progress));
+      vi.advanceTimersByTime(500);
+
+      expect(seen).toEqual([1]);
+      expect(vi.getTimerCount()).toBe(0);
+    }
+  });
 });
 
 describe("easeToward", () => {

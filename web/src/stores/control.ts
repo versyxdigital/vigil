@@ -14,7 +14,15 @@ export const MAX_LOG_LINES = 2000;
 const base = `${config.api.urls.http.replace(/\/$/, "")}/control`;
 
 /** What the collector said was wrong, in its own words. */
-export class ControlError extends Error {}
+export class ControlError extends Error {
+  readonly status?: number;
+  constructor(message: string, status?: number) {
+    super(message);
+    this.status = status;
+  }
+}
+
+const pendingDetect = new WeakMap<object, Promise<boolean>>();
 
 async function call<T>(path: string, init?: RequestInit): Promise<T> {
   let response: Response;
@@ -39,7 +47,7 @@ async function call<T>(path: string, init?: RequestInit): Promise<T> {
       body && typeof body === "object" && "error" in body
         ? String((body as { error: unknown }).error)
         : `The request failed (${response.status}).`;
-    throw new ControlError(message);
+    throw new ControlError(message, response.status);
   }
   return body as T;
 }
@@ -71,14 +79,29 @@ export const useControlStore = defineStore("control", {
      */
     async detect(): Promise<boolean> {
       if (this.available !== null) return this.available;
-      try {
-        const status = await call<ControlStatus | null>("/status");
-        this.available = !!status && typeof status.version === "string";
-        if (this.available) this.status = status;
-      } catch {
-        this.available = false;
-      }
-      return this.available;
+      const pending = pendingDetect.get(this.$state);
+      if (pending) return pending;
+      const request = (async () => {
+        try {
+          const status = await call<ControlStatus | null>("/status");
+          this.available = !!status && typeof status.version === "string";
+          if (this.available) this.status = status;
+          return this.available;
+        } catch (error) {
+          // Only cache a permanent "no" when a listener answered definitively
+          // (404 on the public server, 401/403 without a valid session). A
+          // transient network or 5xx error leaves ``available`` unknown so a
+          // later try can succeed once Vigil is back.
+          if (error instanceof ControlError && error.status !== undefined && error.status < 500) {
+            this.available = false;
+          }
+          return false;
+        } finally {
+          pendingDetect.delete(this.$state);
+        }
+      })();
+      pendingDetect.set(this.$state, request);
+      return request;
     },
     async refreshStatus() {
       this.status = await call<ControlStatus>("/status");

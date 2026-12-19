@@ -58,31 +58,35 @@ impl Pdh {
                 return None;
             }
             let item = std::mem::size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>();
-            let mut buf: Vec<PDH_FMT_COUNTERVALUE_ITEM_W> =
-                Vec::with_capacity((bytes as usize).div_ceil(item));
+            let cap = (bytes as usize).div_ceil(item);
+            let mut buf: Vec<PDH_FMT_COUNTERVALUE_ITEM_W> = Vec::with_capacity(cap);
+            let ptr = buf.as_mut_ptr();
             if PdhGetFormattedCounterArrayW(
                 self.counter,
                 PDH_FMT_DOUBLE,
                 &mut bytes,
                 &mut count,
-                buf.as_mut_ptr(),
+                ptr,
             ) != 0
+                || (count as usize) > cap
             {
                 return None;
             }
-            let items = std::slice::from_raw_parts(buf.as_ptr(), count as usize);
-            Some(
-                items
-                    .iter()
-                    .filter(|i| {
-                        matches!(
-                            i.FmtValue.CStatus,
-                            PDH_CSTATUS_VALID_DATA | PDH_CSTATUS_NEW_DATA
-                        )
-                    })
-                    .map(|i| (wide_to_string(i.szName), i.FmtValue.Anonymous.doubleValue))
-                    .collect(),
-            )
+            let items = std::slice::from_raw_parts(ptr, count as usize);
+            let values: Vec<(String, f64)> = items
+                .iter()
+                .filter(|i| {
+                    matches!(
+                        i.FmtValue.CStatus,
+                        PDH_CSTATUS_VALID_DATA | PDH_CSTATUS_NEW_DATA
+                    )
+                })
+                .map(|i| (wide_to_string(i.szName), i.FmtValue.Anonymous.doubleValue))
+                .collect();
+            // A rate counter's first sample (or a tick right after a driver
+            // reset) returns items whose CStatus isn't valid yet: report
+            // ``None`` rather than an empty list that looks like zero use.
+            (!values.is_empty()).then_some(values)
         }
     }
 }

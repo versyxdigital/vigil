@@ -192,8 +192,9 @@ nothing `main` does before that waits on the tray thread; it only posts
 to it. See [Shutdown propagation](#shutdown-propagation).
 
 The other way round, the runtime reaches the tray with
-`TrayHandle::set_url`, which posts `WM_SERVER_CHANGED` (see
-[Values handed across in a window message](#values-handed-across-in-a-window-message)).
+`TrayHandle::set_url`, which stores the latest address in a shared
+`PendingUrl` slot and posts a parameterless `WM_SERVER_CHANGED` wake-up
+(see [`std::sync::Mutex`](#stdsyncmutex)).
 
 ## Concurrency primitives in use
 
@@ -205,7 +206,7 @@ The other way round, the runtime reaches the tray with
 | `tokio::sync::Notify` | `Running.shutdown` (per public-server run), `window_stop`, the sampler's `stop` |
 | `tokio::sync::mpsc` (unbounded) and `oneshot` | `Command`s to the supervisor and their `Reply` |
 | `std::sync::mpsc` | answers from runtime tasks to the windows; the tray thread's ready signal |
-| `std::sync::Mutex` | `WorkerRegistry`, the log buffer and log file, the GPU reader's latest value, `PEEK_PROBLEM`, the tray's `ShutDown` |
+| `std::sync::Mutex` | `WorkerRegistry`, the log buffer and log file, the GPU reader's latest value, `PEEK_PROBLEM`, the tray's `PendingUrl` and `ShutDown` |
 | `std::sync::Condvar` | the tray's `ShutDown`, which holds a sign-out until `main` has shut down |
 | atomics | `active_ws`, `max_ws`, `push_interval_ms`, the CPU temperature as `f64` bits |
 | `thread_local!` | tray and window state on the tray thread, Slint's platform |
@@ -354,7 +355,7 @@ The tray thread isn't async, so the channels it reads from are std ones:
 
 ### `std::sync::Mutex`
 
-In five places, none of them held across an `.await`:
+In six places, none of them held across an `.await`:
 
 - [`WorkerRegistry`](../src/server/worker.rs) wraps the `HashSet<String>`
   of unclaimed worker ids. The critical sections (insert, remove) are O(1)
@@ -377,6 +378,12 @@ In five places, none of them held across an `.await`:
   is logged again when the problem changes, or when it comes back after a
   clean read. It is locked on whichever thread runs `peek_settings`: a
   blocking-pool thread, or the tray thread as the Settings window opens.
+- `PendingUrl` in [tray.rs](../src/tray.rs) is an `Arc<Mutex<Option<Option<String>>>>`
+  shared between `TrayHandle` and the tray thread's `State`. `set_url` stores
+  the latest address (coalescing rapid changes) and posts a parameterless
+  `WM_SERVER_CHANGED` wake-up; `window_proc` takes it out with `take()`. An
+  outside process posting `WM_SERVER_CHANGED` is therefore harmless, and an
+  unread address drops cleanly when the tray exits. It recovers from poison.
 - `ShutDown` in [tray.rs](../src/tray.rs) is a `Mutex<bool>` with a
   `Condvar`. At sign-out the tray thread waits on it with
   `wait_timeout_while`, for `END_SESSION_WAIT` at most; `Tray`'s `Drop`
@@ -553,8 +560,8 @@ Several types are made to be cloned per request, per task or per window:
   runtime `Handle` and a `reqwest::Client`.
 - `reqwest::Client` — internally `Arc`'d, so cloning shares the connection
   pool.
-- `TrayHandle` ([tray.rs](../src/tray.rs)) — `Copy`; only the hidden
-  window's handle, as a `usize`.
+- `TrayHandle` ([tray.rs](../src/tray.rs)) — `Clone`; the hidden window's
+  handle as a `usize` plus an `Arc` to `PendingUrl`.
 
 If you add a shared resource, follow the same pattern: hold an `Arc`, or a
 type that is already a cheap handle (a channel end, a `reqwest::Client`),
@@ -594,15 +601,6 @@ them to serde.
 thread returns. There is no stop flag and no join: dropping the owner is
 the stop signal, and the thread notices at its next poll, within about a
 second.
-
-### Values handed across in a window message
-
-`TrayHandle::set_url` sends a `Box<Option<String>>` to the tray thread by
-turning it into a raw pointer (`Box::into_raw`) and posting it as
-`WM_SERVER_CHANGED`'s `lparam`. The tray thread's window procedure takes
-ownership back with `Box::from_raw` and frees it. If the post fails
-because the tray has gone, `set_url` takes the box back and frees it
-itself, so the string is freed exactly once either way.
 
 ## Shutdown propagation
 
@@ -725,7 +723,7 @@ waits on `ShutDown` before it answers: until step 7, or for
 on before Vigil has finished stopping" and lets the session end. While
 `ending` is set, the window procedure lets go of what was queued behind
 `WM_ENDSESSION` or arrives later (`WM_TRAY`, `WM_COMMAND`,
-`WM_OPEN_DASHBOARD`, `WM_TIMER` and `TaskbarCreated`), so nothing reopens
+`WM_OPEN_DASHBOARD`, `WM_SERVER_CHANGED`, `WM_TIMER` and `TaskbarCreated`), so nothing reopens
 and the icon doesn't come back. The `WM_CLOSE` from step 3 waits in the
 queue until the tray thread has answered. The closes it leads to do
 nothing the second time, unless `window::close` had to leave the full

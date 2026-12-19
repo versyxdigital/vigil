@@ -5,7 +5,7 @@ use sysinfo::System;
 
 use crate::snapshot::Cpu;
 
-#[cfg(any(unix, windows))]
+#[cfg(any(unix, windows, test))]
 use super::round1;
 use super::{round2, without_marks};
 
@@ -38,10 +38,16 @@ impl Sensors {
     }
 }
 
+/// Accepted CPU temperature range in °C on Unix (matching Windows and
+/// Linux GPU sensors). Filters out disabled or broken sensors that read
+/// 0 °C or bogus values like 254 °C.
+#[cfg(any(unix, test))]
+const PLAUSIBLE_C: std::ops::RangeInclusive<f64> = 5.0..=125.0;
+
 /// What a CPU sensor's label contains (any of them, ignoring case). Not a
 /// ranking: the first sensor in sysinfo's order whose label matches any
 /// of them is the one read.
-#[cfg(unix)]
+#[cfg(any(unix, test))]
 const CPU_TEMP_LABEL_PRIORITY: &[&str] = &["package", "tctl", "tdie", "cpu"];
 #[cfg(target_os = "linux")]
 const CPU_TEMP_THERMAL_TYPES: &[&str] =
@@ -73,35 +79,51 @@ fn read_cpu_temp(_sensors: &Sensors) -> f64 {
     0.0
 }
 
-#[cfg(unix)]
-fn read_via_components(components: &Sensors) -> Option<f64> {
-    // Prefer the first sensor whose label names the CPU (see
+#[cfg(any(unix, test))]
+fn pick_component_temp<'a>(
+    readings: impl IntoIterator<Item = (&'a str, Option<f32>)>,
+) -> Option<f64> {
+    // Prefer the first plausible sensor whose label names the CPU (see
     // ``CPU_TEMP_LABEL_PRIORITY``: case-insensitive substrings, taken in
-    // sysinfo's order rather than by rank); fall back to the first numeric
-    // temperature anything in the list exposes.
+    // sysinfo's order rather than by rank); fall back to the first
+    // plausible reading anything in the list exposes.
     let mut labelled: Option<f64> = None;
-    let mut any_numeric: Option<f64> = None;
+    let mut any_plausible: Option<f64> = None;
 
-    let list = components.components.as_ref()?;
-    for c in list.iter() {
-        let Some(temp) = c.temperature().filter(|t| t.is_finite()) else {
+    for (raw_label, reading) in readings {
+        let Some(temp) = reading
+            .map(f64::from)
+            .filter(|t| t.is_finite() && PLAUSIBLE_C.contains(t))
+        else {
             continue;
         };
-        let label = c.label().to_ascii_lowercase();
-        if any_numeric.is_none() {
-            any_numeric = Some(temp as f64);
+        if any_plausible.is_none() {
+            any_plausible = Some(temp);
         }
+        let label = raw_label.to_ascii_lowercase();
         if CPU_TEMP_LABEL_PRIORITY
             .iter()
             .any(|needle| label.contains(needle))
         {
-            labelled = Some(temp as f64);
+            labelled = Some(temp);
             break;
         }
     }
 
-    let chosen = labelled.or(any_numeric)?;
-    Some(round1(chosen))
+    labelled.or(any_plausible).map(round1)
+}
+
+#[cfg(unix)]
+fn read_via_components(components: &Sensors) -> Option<f64> {
+    let list = components.components.as_ref()?;
+    pick_component_temp(list.iter().map(|c| (c.label(), c.temperature())))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_thermal_zone_temp(raw: &str) -> Option<f64> {
+    let milli = raw.trim().parse::<i64>().ok()?;
+    let celsius = milli as f64 / 1000.0;
+    PLAUSIBLE_C.contains(&celsius).then(|| round1(celsius))
 }
 
 #[cfg(target_os = "linux")]
@@ -125,10 +147,9 @@ fn read_via_thermal_zones() -> Option<f64> {
         let Ok(raw) = fs::read_to_string(dir.join("temp")) else {
             continue;
         };
-        let Ok(milli) = raw.trim().parse::<i64>() else {
-            continue;
-        };
-        return Some(round1(milli as f64 / 1000.0));
+        if let Some(temp) = parse_thermal_zone_temp(&raw) {
+            return Some(temp);
+        }
     }
     None
 }
@@ -232,7 +253,43 @@ pub fn collect(sys: &System, sensors: &Sensors, cores: u32, name: &str) -> Cpu {
 
 #[cfg(test)]
 mod tests {
-    use super::tidy;
+    use super::{parse_thermal_zone_temp, pick_component_temp, tidy};
+
+    #[test]
+    fn unix_component_sensors_skip_implausible_readings() {
+        // Broken 0 °C and 254 °C CPU sensors are passed over for a real one.
+        let readings = [
+            ("NVMe Composite", Some(38.0)),
+            ("CPU Package", Some(0.0)),
+            ("k10temp Tctl", Some(254.0)),
+            ("coretemp Package id 0", Some(54.26)),
+        ];
+        assert_eq!(pick_component_temp(readings), Some(54.3));
+
+        // When no CPU-labelled sensor is plausible, falls back to another
+        // plausible component rather than an implausible one.
+        let fallback = [
+            ("ACPI", Some(-273.15)),
+            ("CPU", Some(f32::NAN)),
+            ("NVMe", Some(41.0)),
+        ];
+        assert_eq!(pick_component_temp(fallback), Some(41.0));
+
+        // All implausible -> None (letting Linux fall back to thermal zones).
+        assert_eq!(
+            pick_component_temp([("CPU", Some(0.0)), ("Board", Some(200.0))]),
+            None
+        );
+    }
+
+    #[test]
+    fn thermal_zone_parser_checks_plausibility() {
+        assert_eq!(parse_thermal_zone_temp("54250\n"), Some(54.3));
+        assert_eq!(parse_thermal_zone_temp("0\n"), None);
+        assert_eq!(parse_thermal_zone_temp("-273000"), None);
+        assert_eq!(parse_thermal_zone_temp("255000"), None);
+        assert_eq!(parse_thermal_zone_temp("not-a-number"), None);
+    }
 
     #[test]
     fn brand_strings_are_tidied_into_models() {

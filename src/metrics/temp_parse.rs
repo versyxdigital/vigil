@@ -35,6 +35,18 @@ fn f64_at(buf: &[u8], off: usize) -> Option<f64> {
     bytes(buf, off).map(f64::from_le_bytes)
 }
 
+/// Slices the ``count`` fixed-size records starting at ``start`` in
+/// ``buf``, stopping as soon as an offset overflows or leaves ``buf``.
+/// Shared memory is read without a lock, so a torn header can carry
+/// arbitrary offsets, sizes and counts.
+fn entries(buf: &[u8], start: usize, size: usize, count: usize) -> impl Iterator<Item = &[u8]> {
+    (0..count).map_while(move |i| {
+        let offset = i.checked_mul(size)?.checked_add(start)?;
+        let end = offset.checked_add(size)?;
+        buf.get(offset..end)
+    })
+}
+
 /// A NUL-terminated ANSI string in a fixed-size field.
 fn cstr_at(buf: &[u8], off: usize, len: usize) -> Option<&[u8]> {
     let field = buf.get(off..off.checked_add(len)?)?;
@@ -117,8 +129,7 @@ pub mod hwinfo {
             return None;
         }
 
-        let readings: Vec<Reading> = (0..count)
-            .map_while(|i| buf.get(start + i * size..start + (i + 1) * size))
+        let readings: Vec<Reading> = entries(buf, start, size, count)
             .filter(|r| u32_at(r, R_TYPE) == Some(SENSOR_TEMP))
             .filter_map(|r| {
                 let unit = cstr_at(r, R_UNIT, 16)?;
@@ -194,7 +205,7 @@ pub mod afterburner {
 
         let mut package = None;
         let mut hottest_core: Option<f64> = None;
-        for e in (0..count).map_while(|i| buf.get(start + i * size..start + (i + 1) * size)) {
+        for e in entries(buf, start, size, count) {
             let Some(name) = cstr_at(e, E_NAME, 260) else {
                 continue;
             };
@@ -432,6 +443,30 @@ mod tests {
         // Stays live when it settles back.
         let back = tz.update(&[("\\_TZ.THM0".into(), 318.15)]).unwrap();
         assert!((back - 45.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn entries_stops_safely_on_overflowing_offsets_and_sizes() {
+        let buf = [0u8; 64];
+        assert_eq!(entries(&buf, usize::MAX, 16, 4).count(), 0);
+        assert_eq!(entries(&buf, 0, usize::MAX, 4).count(), 0);
+        assert_eq!(entries(&buf, 32, usize::MAX - 10, 4).count(), 0);
+        assert_eq!(entries(&buf, 0, 16, usize::MAX).count(), 4);
+    }
+
+    #[test]
+    fn hwinfo_and_afterburner_ignore_corrupt_header_bounds() {
+        let mut hw = hwinfo::fixture(&[(1, "CPU Package", "\u{b0}C", 61.5)]);
+        hw[32..36].copy_from_slice(&u32::MAX.to_le_bytes()); // start
+        hw[36..40].copy_from_slice(&u32::MAX.to_le_bytes()); // size
+        hw[40..44].copy_from_slice(&u32::MAX.to_le_bytes()); // count
+        assert_eq!(hwinfo::cpu_temp(&hw), None);
+
+        let mut ab = afterburner::fixture(&[("CPU temperature", "\u{b0}C", 58.0, 0x80)]);
+        ab[8..12].copy_from_slice(&u32::MAX.to_le_bytes()); // header size (start)
+        ab[12..16].copy_from_slice(&u32::MAX.to_le_bytes()); // entry count
+        ab[16..20].copy_from_slice(&u32::MAX.to_le_bytes()); // entry size
+        assert_eq!(afterburner::cpu_temp(&ab), None);
     }
 
     #[test]

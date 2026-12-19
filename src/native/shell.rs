@@ -35,9 +35,10 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, HICON, HTCAPTION,
     HTCLIENT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, KillTimer, LoadCursorW, RegisterClassW,
-    SIZE_MINIMIZED, SetTimer, WM_CHAR, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP,
-    WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE,
-    WM_NCHITTEST, WM_PAINT, WM_SETFOCUS, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW, WNDPROC,
+    SIZE_MINIMIZED, SetTimer, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR, WM_ERASEBKGND,
+    WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_SETFOCUS, WM_SYSKEYDOWN,
+    WM_SYSKEYUP, WM_TIMER, WNDCLASSW, WNDPROC,
 };
 
 use super::bar::{self, Part};
@@ -91,6 +92,8 @@ pub struct Shell {
     minimized: Cell<bool>,
     /// Whether Windows has been asked to say when the pointer leaves.
     watching_pointer: Cell<bool>,
+    /// Whether this window holds mouse capture from an active left press.
+    captured: Cell<bool>,
     /// The first half of a typed character that arrives in two (see
     /// ``keys::typed``).
     half_typed: Cell<Option<u16>>,
@@ -160,6 +163,7 @@ impl Shell {
             icons: unsafe { frame::set_icons(hwnd) },
             minimized: Cell::new(false),
             watching_pointer: Cell::new(false),
+            captured: Cell::new(false),
             half_typed: Cell::new(None),
         }
     }
@@ -222,6 +226,15 @@ impl Shell {
     fn position(&self, x: i32, y: i32) -> LogicalPosition {
         let scale = self.scale();
         LogicalPosition::new(x as f32 / scale, y as f32 / scale)
+    }
+
+    /// Tells Slint that an active mouse press was cancelled because Windows
+    /// took mouse capture away (Alt+Tab, UAC, a popup or ``WM_CANCELMODE``).
+    fn lose_capture(&self) {
+        if self.captured.replace(false) {
+            self.watching_pointer.set(false);
+            self.send(WindowEvent::PointerExited);
+        }
     }
 
     /// Asks Windows to say when the pointer leaves, which it does once
@@ -442,6 +455,7 @@ impl Shell {
                     // Keeps the mouse while the button is down, so a
                     // press that slides off the window is still let go
                     // of.
+                    self.captured.set(true);
                     SetCapture(hwnd);
                     let at = point(lparam);
                     self.send(WindowEvent::PointerPressed {
@@ -450,12 +464,31 @@ impl Shell {
                     });
                 }
                 WM_LBUTTONUP => {
+                    // Clear before ``ReleaseCapture`` so the synchronous
+                    // ``WM_CAPTURECHANGED`` it sends doesn't emit a
+                    // spurious ``PointerExited`` while still hovering.
+                    let was_captured = self.captured.replace(false);
                     let at = point(lparam);
                     self.send(WindowEvent::PointerReleased {
                         position: self.position(at.x, at.y),
                         button: PointerEventButton::Left,
                     });
-                    ReleaseCapture();
+                    if was_captured {
+                        ReleaseCapture();
+                    }
+                }
+                WM_CAPTURECHANGED => {
+                    if lparam as HWND != hwnd {
+                        self.lose_capture();
+                    }
+                }
+                WM_CANCELMODE => {
+                    if self.captured.get() {
+                        ReleaseCapture();
+                        // In case Windows had already revoked capture
+                        // without delivering ``WM_CAPTURECHANGED``.
+                        self.lose_capture();
+                    }
                 }
                 WM_MOUSELEAVE => {
                     self.watching_pointer.set(false);
@@ -611,7 +644,39 @@ pub fn pump(done: impl Fn() -> bool) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::point;
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    use slint::ComponentHandle;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DefWindowProcW, SendMessageW, WM_CANCELMODE, WM_CAPTURECHANGED, WM_LBUTTONDOWN,
+        WM_LBUTTONUP, WM_MOUSEMOVE, WS_OVERLAPPEDWINDOW,
+    };
+
+    use super::{Make, Shell, lparam, point};
+    use crate::native::surface;
+    use crate::native::ui::{CompactWindow, Host};
+
+    thread_local! {
+        static TEST_SHELL: RefCell<Option<Rc<Shell>>> = const { RefCell::new(None) };
+    }
+
+    unsafe extern "system" fn test_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        let shell = TEST_SHELL.with_borrow(Clone::clone);
+        if let Some(shell) = shell
+            && shell.hwnd == hwnd
+            && let Some(answer) = unsafe { shell.handle(msg, wparam, lparam, (33.0, 200.0)) }
+        {
+            return answer;
+        }
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
 
     #[test]
     fn reads_positions_left_of_and_above_the_primary_display() {
@@ -619,5 +684,70 @@ mod tests {
         assert_eq!((at.x, at.y), (3, 2));
         let at = point(0xfffe_ffff_u32 as isize);
         assert_eq!((at.x, at.y), (-1, -2));
+    }
+
+    #[test]
+    fn losing_mouse_capture_cancels_an_active_press_without_clicking() {
+        let (ui, surface) = surface::open(CompactWindow::new).expect("compact layout builds");
+        let clicks = Rc::new(Cell::new(0usize));
+        let bumped = clicks.clone();
+        ui.global::<Host>().on_minimize(move || {
+            bumped.set(bumped.get() + 1);
+        });
+
+        let hwnd = unsafe {
+            Shell::create(&Make {
+                class: "VigilShellCaptureTest",
+                title: "Vigil",
+                style: WS_OVERLAPPEDWINDOW,
+                procedure: Some(test_proc),
+                place: None,
+                size: (420, 420),
+            })
+        }
+        .expect("test window opens");
+        let shell = Rc::new(Shell::new(hwnd, surface));
+        shell.fit();
+        TEST_SHELL.set(Some(shell.clone()));
+
+        let (_, width, _) = shell.picture();
+        let scale = shell.scale();
+        let layout_width = width as f32 / scale;
+        // Minimise button is third from the right in the 33 px title bar.
+        let button = lparam((layout_width - 100.0) * scale, 16.0 * scale);
+
+        // External WM_CAPTURECHANGED mid-press cancels the press.
+        unsafe {
+            SendMessageW(hwnd, WM_MOUSEMOVE, 0, button);
+            SendMessageW(hwnd, WM_LBUTTONDOWN, 1, button);
+            assert!(shell.captured.get());
+            SendMessageW(hwnd, WM_CAPTURECHANGED, 0, 0);
+            assert!(!shell.captured.get());
+            SendMessageW(hwnd, WM_LBUTTONUP, 0, button);
+        }
+        assert_eq!(clicks.get(), 0, "capture loss should cancel the click");
+
+        // WM_CANCELMODE mid-press cancels the press too.
+        unsafe {
+            SendMessageW(hwnd, WM_MOUSEMOVE, 0, button);
+            SendMessageW(hwnd, WM_LBUTTONDOWN, 1, button);
+            assert!(shell.captured.get());
+            SendMessageW(hwnd, WM_CANCELMODE, 0, 0);
+            assert!(!shell.captured.get());
+            SendMessageW(hwnd, WM_LBUTTONUP, 0, button);
+        }
+        assert_eq!(clicks.get(), 0, "WM_CANCELMODE should cancel the click");
+
+        // A normal press and release still clicks once.
+        unsafe {
+            SendMessageW(hwnd, WM_MOUSEMOVE, 0, button);
+            SendMessageW(hwnd, WM_LBUTTONDOWN, 1, button);
+            SendMessageW(hwnd, WM_LBUTTONUP, 0, button);
+        }
+        assert!(!shell.captured.get());
+        assert_eq!(clicks.get(), 1);
+
+        TEST_SHELL.set(None);
+        shell.destroy();
     }
 }

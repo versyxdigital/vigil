@@ -117,8 +117,33 @@ describe("CompactProcesses", () => {
 
     const cells = wrapper.findAll("tbody tr td").map((cell) => cell.text());
     expect(cells[0]).toBe("node");
-    expect(cells[2]).toBe("–%");
+    expect(cells[2]).toBe("–");
     expect(cells[3]).toBe("126MiB");
+  });
+
+  it("omits the percent sign when a row's CPU or GPU figure is missing or non-finite", () => {
+    const pinia = createPinia();
+    setActivePinia(pinia);
+    useSystemStore().staticUpdate({
+      cpu: { usage: 10, freq: 3000, temp: 40, cores: 8 },
+      processes: [
+        { pid: 1, username: "chris", name: "game.exe", cpu: Number.NaN, gpu: 40, mem: 512 },
+        { pid: 2, username: "chris", name: "idle.exe", cpu: 8, mem: 128 },
+      ],
+      processes_by_cpu: [
+        { pid: 1, username: "chris", name: "game.exe", cpu: Number.NaN, gpu: 40, mem: 512 },
+        { pid: 2, username: "chris", name: "idle.exe", cpu: 8, mem: 128 },
+      ],
+    } as unknown as SystemResponse);
+    const wrapper = mount(CompactProcesses, {
+      global: { plugins: [pinia], stubs: ["FontAwesomeIcon"] },
+    });
+
+    const rows = wrapper
+      .findAll("tbody tr")
+      .map((row) => row.findAll("td").map((cell) => cell.text()));
+    expect(rows[0].slice(2)).toEqual(["–", "40.0%", "512MiB"]);
+    expect(rows[1].slice(2)).toEqual(["1.0%", "–", "128MiB"]);
   });
 
   it("has a GPU column when the collector says who is using the card", () => {

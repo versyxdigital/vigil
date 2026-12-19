@@ -1,0 +1,146 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { mount } from "@vue/test-utils";
+import RealtimeLineChart from "../../charts/RealtimeLineChart.vue";
+import NetworkTrafficChart from "../../charts/NetworkTrafficChart.vue";
+import DiskIoChart from "../../charts/DiskIoChart.vue";
+import BarChart from "../../charts/BarChart.vue";
+import PieChart from "../../charts/PieChart.vue";
+
+describe("Chart lifecycle and animations", () => {
+  beforeEach(() => {
+    vi.useFakeTimers({
+      toFake: [
+        "setTimeout",
+        "clearTimeout",
+        "setInterval",
+        "clearInterval",
+        "requestAnimationFrame",
+        "cancelAnimationFrame",
+        "performance",
+      ],
+    });
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({
+      width: 400,
+      height: 220,
+      top: 0,
+      left: 0,
+      bottom: 220,
+      right: 400,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it("cancels the initial animation frame when live charts unmount before first draw", () => {
+    // ResizeObserver is absent in jsdom by default; charts must mount and
+    // unmount cleanly without throwing or leaking timers.
+    const rt = mount(RealtimeLineChart, {
+      props: { dataPoint: 25, yAxisRange: [0, 100] },
+    });
+    const net = mount(NetworkTrafficChart, {
+      props: { rx: 1024, tx: 512 },
+      global: { stubs: ["FontAwesomeIcon"] },
+    });
+    const dio = mount(DiskIoChart, {
+      props: { read: 2048, write: 1024, readIops: 10, writeIops: 5 },
+      global: { stubs: ["FontAwesomeIcon"] },
+    });
+
+    rt.unmount();
+    net.unmount();
+    dio.unmount();
+
+    vi.advanceTimersByTime(5_000);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("plays BarChart intro once and does not collapse bars to 0% on live reorders", async () => {
+    const wrapper = mount(BarChart, {
+      props: {
+        id: "procs",
+        series: [
+          { name: "chrome.exe", color: "#a78bfa", data: [800] },
+          { name: "code.exe", color: "#8470b6", data: [400] },
+        ],
+      },
+    });
+
+    // Finish the 800 ms intro tween.
+    vi.advanceTimersByTime(1_000);
+    await wrapper.vm.$nextTick();
+
+    const widths = () =>
+      wrapper.findAll(".bar-fill").map((el) => (el.element as HTMLElement).style.width);
+    expect(widths()).toEqual(["100%", "50%"]);
+
+    // Live update swaps order and changes slot #2 — bars must stay full width.
+    await wrapper.setProps({
+      series: [
+        { name: "code.exe", color: "#8470b6", data: [900] },
+        { name: "chrome.exe", color: "#a78bfa", data: [450] },
+        { name: "rust.exe", color: "#c6b8e8", data: [450] },
+      ],
+    });
+    expect(widths()).toEqual(["100%", "50%", "50%"]);
+    expect(vi.getTimerCount()).toBe(0);
+    wrapper.unmount();
+  });
+
+  it("plays BarChart intro when data first arrives after mounting empty", async () => {
+    const wrapper = mount(BarChart, {
+      props: { id: "procs", series: [] },
+    });
+    expect(vi.getTimerCount()).toBe(0);
+
+    await wrapper.setProps({
+      series: [{ name: "chrome.exe", color: "#a78bfa", data: [800] }],
+    });
+    // Intro starts from 0% and finishes at 100%.
+    expect((wrapper.find(".bar-fill").element as HTMLElement).style.width).toBe("0%");
+
+    vi.advanceTimersByTime(1_000);
+    await wrapper.vm.$nextTick();
+    expect((wrapper.find(".bar-fill").element as HTMLElement).style.width).toBe("100%");
+    wrapper.unmount();
+  });
+
+  it("plays PieChart intro once and does not reset arcs on live updates", async () => {
+    const wrapper = mount(PieChart, {
+      props: {
+        id: "procs-pie",
+        series: [
+          { name: "chrome.exe", color: "#a78bfa", y: 600 },
+          { name: "code.exe", color: "#8470b6", y: 400 },
+        ],
+      },
+    });
+
+    vi.advanceTimersByTime(1_100);
+    await wrapper.vm.$nextTick();
+
+    const dashLengths = () =>
+      wrapper
+        .findAll(".donut-arc")
+        .map((el) => parseFloat((el.attributes("stroke-dasharray") ?? "0").split(" ")[0]));
+    expect(dashLengths().every((len) => len > 0)).toBe(true);
+
+    // Live update reorders slices and adds another: arcs stay drawn rather than collapsing to 0.
+    await wrapper.setProps({
+      series: [
+        { name: "code.exe", color: "#8470b6", y: 700 },
+        { name: "chrome.exe", color: "#a78bfa", y: 200 },
+        { name: "node.exe", color: "#c6b8e8", y: 100 },
+      ],
+    });
+    expect(dashLengths().every((len) => len > 0)).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+    wrapper.unmount();
+  });
+});

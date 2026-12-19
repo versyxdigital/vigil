@@ -169,14 +169,14 @@ fn maker_of(text: String) -> Option<String> {
         "to be filled by o.e.m.",
     ];
     let lower = text.to_lowercase();
+    let digits = lower.strip_prefix("0x").unwrap_or(&lower);
     let known = !text.is_empty()
         && !BLANKS.contains(&lower.as_str())
         && !lower.starts_with("manufacturer")
-        && text.bytes().any(|b| b != b'0');
+        && digits.bytes().any(|b| b != b'0');
     if !known {
         return None;
     }
-    let digits = lower.strip_prefix("0x").unwrap_or(&lower);
     let is_number = digits.len() >= 4 && digits.bytes().all(|b| b.is_ascii_hexdigit());
     let named = is_number
         .then(|| match &digits[..4] {
@@ -306,6 +306,9 @@ mod tests {
             Some("Micron Technology")
         );
         assert_eq!(maker_of("0000".into()), None);
+        assert_eq!(maker_of("0x0000".into()), None);
+        assert_eq!(maker_of("0X0000".into()), None);
+        assert_eq!(maker_of("0x".into()), None);
         assert_eq!(maker_of("Undefined".into()), None);
         assert_eq!(maker_of("Manufacturer00".into()), None);
         assert_eq!(maker_of(String::new()), None);

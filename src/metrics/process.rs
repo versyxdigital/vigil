@@ -75,16 +75,19 @@ static PSS_SUPPORTED: OnceLock<bool> = OnceLock::new();
 #[cfg(target_os = "linux")]
 fn detect_pss(sys: &System) -> bool {
     let own_pid = std::process::id();
-    // Sort foreign PIDs ascending so the probe sees the same first
+    // Sort foreign userland PIDs ascending so the probe sees the same first
     // candidate the Python collector does (psutil iterates /proc in
-    // listdir order, which on Linux is pid-ascending). Without sorting,
-    // sysinfo's HashMap order is hash-based and might land on a same-uid
-    // process first, making us report "pss" where Python reports "rss".
+    // listdir order, which on Linux is pid-ascending). Skipping kernel
+    // threads prevents a kernel thread (whose smaps_rollup is empty even
+    // for root, for instance PID 2 when Vigil runs as PID 1 in a container)
+    // from making us cache RSS forever.
     let mut pids: Vec<u32> = sys
         .processes()
-        .keys()
-        .map(|p| p.as_u32())
-        .filter(|p| *p != own_pid)
+        .iter()
+        .filter_map(|(pid, proc_)| {
+            let id = pid.as_u32();
+            (id != own_pid && !skip_process(*pid, proc_)).then_some(id)
+        })
         .collect();
     pids.sort_unstable();
 
@@ -186,9 +189,10 @@ pub fn collect_top(sys: &System, users: &Users, gpu: &GpuByProcess) -> Vec<Proce
 
     let mut entries: Vec<(String, Aggregated)> = by_name.into_iter().collect();
     entries.sort_by(|a, b| {
-        b.1.mem_mb
-            .partial_cmp(&a.1.mem_mb)
-            .unwrap_or(std::cmp::Ordering::Equal)
+        by_mem(
+            (a.1.mem_mb, a.1.cpu_pct, &a.0),
+            (b.1.mem_mb, b.1.cpu_pct, &b.0),
+        )
     });
 
     const TOP_N: usize = 10;
@@ -210,9 +214,10 @@ pub fn collect_top(sys: &System, users: &Users, gpu: &GpuByProcess) -> Vec<Proce
             agg.mem_mb = group_pss_mb(sys, &agg);
             top.push((name, agg));
             top.sort_by(|a, b| {
-                b.1.mem_mb
-                    .partial_cmp(&a.1.mem_mb)
-                    .unwrap_or(std::cmp::Ordering::Equal)
+                by_mem(
+                    (a.1.mem_mb, a.1.cpu_pct, &a.0),
+                    (b.1.mem_mb, b.1.cpu_pct, &b.0),
+                )
             });
             if top.len() > TOP_N {
                 top.pop();
@@ -308,9 +313,10 @@ pub fn collect_top_cpu(sys: &System, users: &Users, gpu: &GpuByProcess) -> Vec<P
 
     let mut entries: Vec<(String, AggregatedCpu)> = by_name.into_iter().collect();
     entries.sort_by(|a, b| {
-        b.1.cpu_pct
-            .partial_cmp(&a.1.cpu_pct)
-            .unwrap_or(std::cmp::Ordering::Equal)
+        by_cpu(
+            (a.1.cpu_pct, a.1.members.mem_mb, &a.0),
+            (b.1.cpu_pct, b.1.members.mem_mb, &b.0),
+        )
     });
 
     const TOP_N: usize = 10;
@@ -395,21 +401,66 @@ pub fn collect_top_gpu(sys: &System, users: &Users, gpu: &GpuByProcess) -> Vec<P
         .collect()
 }
 
+fn finite(v: f64) -> f64 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
+/// The order of the list by memory: largest memory first, then busiest on
+/// the processor, then by name so ties keep their places from scan to scan.
+fn by_mem(a: (f64, f64, &str), b: (f64, f64, &str)) -> std::cmp::Ordering {
+    finite(b.0)
+        .total_cmp(&finite(a.0))
+        .then_with(|| finite(b.1).total_cmp(&finite(a.1)))
+        .then_with(|| a.2.cmp(b.2))
+}
+
+/// The order of the list by CPU: busiest on the processor first, then
+/// largest memory, then by name so idle groups don't shuffle across scans.
+fn by_cpu(a: (f64, f64, &str), b: (f64, f64, &str)) -> std::cmp::Ordering {
+    finite(b.0)
+        .total_cmp(&finite(a.0))
+        .then_with(|| finite(b.1).total_cmp(&finite(a.1)))
+        .then_with(|| a.2.cmp(b.2))
+}
+
 /// The order of the list by graphics card: most of the card first, as
 /// the figure is shown (two decimals, held to 100), then most of the
 /// processor, then by name so that equals keep their places from scan
 /// to scan. Each side is its card share, its CPU% and its name.
 fn by_gpu(a: (f64, f64, &str), b: (f64, f64, &str)) -> std::cmp::Ordering {
-    let shown = |pct: f64| round2(pct.min(100.0));
+    let shown = |pct: f64| round2(finite(pct).min(100.0));
     shown(b.0)
         .total_cmp(&shown(a.0))
-        .then_with(|| b.1.total_cmp(&a.1))
+        .then_with(|| finite(b.1).total_cmp(&finite(a.1)))
         .then_with(|| a.2.cmp(b.2))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::by_gpu;
+    use super::{by_cpu, by_gpu, by_mem};
+
+    #[test]
+    fn memory_and_cpu_lists_break_ties_deterministically() {
+        let mut by_m = [
+            (100.0, 2.0, "zeta"),
+            (100.0, 2.0, "alpha"),
+            (100.0, 8.0, "busy"),
+            (250.0, 0.0, "big"),
+        ];
+        by_m.sort_by(|a, b| by_mem(*a, *b));
+        let names: Vec<&str> = by_m.iter().map(|g| g.2).collect();
+        assert_eq!(names, ["big", "busy", "alpha", "zeta"]);
+
+        let mut by_c = [
+            (0.0, 50.0, "zeta"),
+            (0.0, 50.0, "alpha"),
+            (0.0, 400.0, "chrome"),
+            (12.5, 10.0, "rustc"),
+        ];
+        by_c.sort_by(|a, b| by_cpu(*a, *b));
+        let names: Vec<&str> = by_c.iter().map(|g| g.2).collect();
+        assert_eq!(names, ["rustc", "chrome", "alpha", "zeta"]);
+    }
 
     #[test]
     fn the_list_by_gpu_falls_back_to_cpu_and_then_the_name() {

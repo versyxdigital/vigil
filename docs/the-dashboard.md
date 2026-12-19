@@ -157,11 +157,11 @@ answer that isn't 2xx, isn't JSON or has no `id`) is logged to the
 console and counts as a failed try. The collector sends a frame as soon
 as the socket opens and then every `ws_push_interval` seconds (1 by
 default, 0.1–3600 in Settings), and the page updates once per frame. A
-frame that isn't JSON is logged and skipped. The first good frame on a
+frame that isn't a JSON object is logged and skipped. The first good frame on a
 socket sets `live`, clears `failed` and puts the back-off back to 1 s.
 Every good frame goes to `liveUpdate`, which `$patch`es `realtime`, then
 assigns `processes`, `processes_by_cpu`, `processes_by_gpu` and `disks`
-outright, with `[]` for any of the last three that is missing: an object
+outright, with `[]` for any that is missing: an object
 `$patch` keeps a key the patch leaves out, and the collector leaves
 `processes_by_gpu` out when it is empty. Then it appends to `history`.
 
@@ -312,12 +312,13 @@ Top Processes uses only `processes`, the list by memory; the lists by CPU
 and GPU are used only in the compact layout. The charts view merges
 entries with the same name and charts their memory in muted violet and
 grey shades. The table view
-(`DataTable`) has one column per key of the first entry (`pid`, `name`,
+(`DataTable`) has one column per key across the rows (`pid`, `name`,
 `username`, `mem`, `cpu` as a share of one core, and `gpu` where sent)
 and starts sorted by the `sortKey` and `sortOrder` it is given: `mem`,
-largest first. A click on a header sorts by that key and flips the
-direction, and the sort holds as new frames arrive. An empty list draws
-a table with no rows.
+largest first. A click on the active header flips the direction; a click
+on another column sorts by it (largest first for `mem`, `cpu` and `gpu`,
+ascending for the rest), and the sort holds as new frames arrive. An empty
+list draws a table with no rows.
 
 ## The compact layout
 
@@ -383,9 +384,12 @@ this layout, and its wording mirrors these components.
 [useProbes.ts](../web/src/composables/useProbes.ts) serves `ServiceStatus`
 (full) and `CompactServices` (compact); only one is mounted at a time. On
 mount it GETs `/probes` with `cache: "no-store"`, then every 30 s until
-unmount, plus a 1 s clock for "Ns ago". Nothing is cached on either side:
-each request makes the collector probe every address, so each open
-dashboard adds its own round of checks.
+unmount, plus a 1 s clock for "Ns ago". Both timers pause while
+`document.hidden` is true (aborting any in-flight request), resuming when
+the page becomes visible again and refreshing at once if the last check is
+stale or never finished; unmounting aborts any in-flight request. Nothing
+is cached on either side: each request makes the collector probe every
+address, so each open dashboard adds its own round of checks.
 
 A check is Offline if not `ok`, Slow if `latency_ms` ≥ 800, else Online.
 The summary reads Checking (no results), All Down or "N Down" if any are
@@ -414,15 +418,15 @@ minimised, which is what makes the page hidden there.
 |---|---|
 | `onFrame(draw)` | Registers a drawer; returns its stop function |
 | `frameLoop(element, draw)` | The same, but only while `element` is on screen (`IntersectionObserver`); `stop()` ends it for good |
-| `tween(ms, step)` | Runs `step` from 0 to exactly 1, then leaves the clock; returns a function that cuts it short |
+| `tween(ms, step)` | Runs `step` from 0 to exactly 1 (finishing on 1 at once if `ms` is not a positive finite number), then leaves the clock; returns a function that cuts it short |
 | `easeToward(from, to, elapsedMs)` | Moves 15% of the way per 60 Hz frame's worth of time, so easing keeps its pace at any draw rate |
 
 | Chart | Clock | Behaviour |
 |---|---|---|
 | `RealtimeLineChart`, `NetworkTrafficChart`, `DiskIoChart` | `frameLoop` | Sample their props every 500 ms with `setInterval` (which keeps going off screen) into a 30 s window plus 2 s; draw with a synthetic point at "now" so the line reaches the right edge; x ticks every 5 s (10 s under 320 px); network and disk I/O scale to 1.2 × the larger of the visible maximum and 64 KiB/s, eased; CPU and memory have a fixed range. A resize (or, for CPU and memory, a new range) rebuilds the chart and drops its buffer |
 | `GaugeChart` | `tween` | 700 ms ease-out cubic to each new value; 270° arc from 135°, 31 ticks; bands ≥ 90 Critical, ≥ 75 Elevated, ≥ 50 Active, else Normal |
-| `BarChart` | `tween` | Top 10 by value; 800 ms intro whenever the set of names changes |
-| `PieChart` | `tween` | Donut; more than 7 slices become the top 6 + Other; 900 ms intro whenever the set of names changes |
+| `BarChart` | `tween` | Top 10 by value; 800 ms intro on mount or when data first arrives |
+| `PieChart` | `tween` | Donut; more than 7 slices become the top 6 + Other; 900 ms intro on mount or when data first arrives |
 | `SparkLine` | none | Recomputed from the store |
 
 Rules for a new chart:
@@ -490,9 +494,12 @@ of the native Settings window, over the control API
 ([control.rs](../src/server/control.rs); routes in
 [ARCHITECTURE.md](./ARCHITECTURE.md#the-window-and-the-control-api)).
 
-**When it is reachable.** `control.detect()` GETs `/control/status` once
-per page load and remembers the answer: `available` is true only for a
-JSON body with a string `version`. Only the private listener has
+**When it is reachable.** `control.detect()` GETs `/control/status`,
+sharing any in-flight request across concurrent callers, and remembers
+definitive answers: `available` is true for a JSON body with a string
+`version`, and cached false for non-matching 200 or 4xx answers, while
+transient network or 5xx errors leave `available` unknown so a later call
+can try again. Only the private listener has
 `/control`; the public server answers 404 there rather than serving the
 page, so a page served by the public server never shows a gear and its
 `/settings` redirects to `/`. In the full dashboard's window the gear asks
@@ -519,12 +526,16 @@ settings file; the dashboard in the default browser) and `quit()`.
 
 **The page.** Five sections: Server, Connections, Logs, Service checks,
 About. It polls status and logs every 2 s (`POLL_MS`), skipped while the
-page is hidden, and shows a banner when Vigil stops answering. Each form
+page is hidden, and shows a banner when Vigil stops answering; if the
+initial load failed, the poll retries loading settings and filling the
+forms once Vigil answers again. Each form
 is compared with the running status (Server) or the saved settings (the
 rest), and only changed keys are sent. Validation mirrors the collector's
 `validate` (port 1–65535, limit 0–10000, interval 0.1–3600 s, timeout
 0.1–120 s, at most 50 checks, names required, addresses starting with
-`http://` or `https://` in any letter case). Success notes clear after
+`http://` or `https://` in any letter case). Saved `"WARN"` log levels are
+shown as `WARNING`. Scrolling up in the log pauses Follow; scrolling back
+to the bottom turns it on again. Success notes clear after
 4 s; errors stay. The Server form follows address and port changes made
 elsewhere unless it has an unsaved edit.
 
@@ -541,19 +552,23 @@ npm run build-only
 
 `npm run test:unit` is the same Vitest run in watch mode. The specs cover
 the stores (system: patching, history and its cap, GPU and per-disk
-series, older payloads, and the connection: the back-off, failed
-`/system` and `POST /worker` calls, the quiet-feed watchdog, switching
-modes, stopping, answers for an earlier try; control: detect, save,
-errors, logs; theme: default, toggle, IPC, no echo; loading),
-`useCompactLayout`, the utilities (`frame-loop` with fake timers,
-`hardware`, `format-size`, `format-rate`), the arrows in the
-`NetworkTrafficChart` and `DiskIoChart` readouts, and the components
-`CompactProcesses`, `CpuDetail`, `GpuDetail`, `UsageDetail`,
-`PlatformDetail`, `StatCard`, `DataTable` (first order, a sort kept
-through new data, an empty list), `PageHeader` and `PageLoading`.
-Nothing else tests the charts, and nothing tests `SparkLine`,
-`CompactDashboard`, `CompactCard`, `CompactServices`, `ServiceStatus`,
-`SiteNavbar`, `SettingsView`, `useProbes` or `useWindowFrame`.
+series, older payloads, process chart aggregation, and the connection:
+the back-off, failed `/system` and `POST /worker` calls, malformed
+non-object frames, the quiet-feed watchdog, switching modes, stopping,
+answers for an earlier try; control: detect deduplication and retry on
+transient errors, save, errors, logs; theme: default, toggle, IPC, no
+echo; loading), `useCompactLayout`, `useProbes` (visibility pause/resume
+and unmount abort), the utilities (`frame-loop` with fake timers,
+`hardware`, `format-size`, `format-rate`), the live charts' readout arrows
+and unmount/intro lifecycle (`NetworkTrafficChart`, `DiskIoChart`,
+`RealtimeLineChart`, `BarChart`, `PieChart`), `SettingsView` (initial-load
+recovery, `WARN` normalisation, log scroll follow, stable check row keys),
+and the components `CompactProcesses`, `CpuDetail`, `GpuDetail`,
+`UsageDetail`, `PlatformDetail`, `StatCard`, `DataTable` (first order,
+column sort direction, a sort kept through new data, optional-key column
+alignment, an empty list), `PageHeader` and `PageLoading`.
+Nothing tests `GaugeChart`, `SparkLine`, `CompactDashboard`, `CompactCard`,
+`CompactServices`, `ServiceStatus`, `SiteNavbar` or `useWindowFrame`.
 
 `npm run test:e2e` runs the Playwright smoke test
 [e2e/dashboard.spec.ts](../web/e2e/dashboard.spec.ts) in headless

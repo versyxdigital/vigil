@@ -43,27 +43,41 @@ const listed = computed<ProcessInformation[]>(() => {
 // of the whole machine, the scale the CPU card above uses.
 const cores = computed(() => Math.max(1, source.value.cpu?.cores || 1));
 const cpuOf = (p: ProcessInformation) =>
-  typeof p.cpu === "number" ? p.cpu / cores.value : null;
+  typeof p.cpu === "number" && Number.isFinite(p.cpu) ? p.cpu / cores.value : null;
+const gpuOf = (p: ProcessInformation) =>
+  typeof p.gpu === "number" && Number.isFinite(p.gpu) ? p.gpu : null;
 
 // How much of the graphics card each uses, from a collector that can
 // tell (Windows). The column is only there when it can.
-const showGpu = computed(() => listed.value.some((p) => typeof p.gpu === "number"));
+const showGpu = computed(() => listed.value.some((p) => gpuOf(p) !== null));
 
 const rows = computed(() => {
   const all = listed.value;
   const amount = (p: ProcessInformation) =>
-    sortBy.value === "cpu" ? (cpuOf(p) ?? 0) : sortBy.value === "gpu" ? (p.gpu ?? 0) : (p.mem ?? 0);
+    sortBy.value === "cpu"
+      ? (cpuOf(p) ?? 0)
+      : sortBy.value === "gpu"
+        ? (gpuOf(p) ?? 0)
+        : typeof p.mem === "number" && Number.isFinite(p.mem)
+          ? p.mem
+          : 0;
   // Against a whole percent at least, so an idle machine fills no bars.
   const most = Math.max(...all.map(amount), sortBy.value === "mem" ? 0.001 : 1);
-  return all.slice(0, showAll.value ? all.length : FEW).map((p) => ({
-    key: `${p.name}:${p.pid}`,
-    name: p.name,
-    title: p.username ? `${p.name} (${p.username})` : p.name,
-    share: Math.min(100, Math.max(2, (amount(p) / most) * 100)),
-    cpu: cpuText(cpuOf(p)),
-    gpu: cpuText(typeof p.gpu === "number" ? p.gpu : null),
-    mem: memText(p.mem),
-  }));
+  return all.slice(0, showAll.value ? all.length : FEW).map((p) => {
+    const cpu = cpuOf(p);
+    const gpu = gpuOf(p);
+    return {
+      key: `${p.name}:${p.pid}`,
+      name: p.name,
+      title: p.username ? `${p.name} (${p.username})` : p.name,
+      share: Math.min(100, Math.max(2, (amount(p) / most) * 100)),
+      cpu: cpuText(cpu),
+      hasCpu: cpu !== null,
+      gpu: cpuText(gpu),
+      hasGpu: gpu !== null,
+      mem: memText(p.mem),
+    };
+  });
 });
 
 function cpuText(cpu: number | null): string {
@@ -72,7 +86,7 @@ function cpuText(cpu: number | null): string {
 }
 
 function memText(mib: number | undefined): { value: string; unit: string } {
-  if (typeof mib !== "number") return { value: "–", unit: "" };
+  if (typeof mib !== "number" || !Number.isFinite(mib)) return { value: "–", unit: "" };
   const f = formatSize(mib, "MiB");
   if (f.unit === "MiB") return { value: mib.toFixed(0), unit: "MiB" };
   return { value: f.value, unit: f.unit };
@@ -150,9 +164,9 @@ const canShowMore = computed(() => listed.value.length > FEW);
           <td class="col-bar">
             <span class="share"><span class="share-fill" :style="{ width: row.share + '%' }"></span></span>
           </td>
-          <td class="col-num">{{ row.cpu }}<span class="num-unit">%</span></td>
-          <td v-if="showGpu" class="col-num col-gpu">{{ row.gpu }}<span class="num-unit">%</span></td>
-          <td class="col-num col-mem">{{ row.mem.value }}<span class="num-unit">{{ row.mem.unit }}</span></td>
+          <td class="col-num">{{ row.cpu }}<span v-if="row.hasCpu" class="num-unit">%</span></td>
+          <td v-if="showGpu" class="col-num col-gpu">{{ row.gpu }}<span v-if="row.hasGpu" class="num-unit">%</span></td>
+          <td class="col-num col-mem">{{ row.mem.value }}<span v-if="row.mem.unit" class="num-unit">{{ row.mem.unit }}</span></td>
         </tr>
         <tr v-if="rows.length === 0">
           <td class="empty" :colspan="showGpu ? 5 : 4">Waiting for the first scan…</td>

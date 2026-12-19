@@ -777,10 +777,11 @@ Linux adds two things: process memory as PSS (run as any other user,
 every process is measured by RSS and `processes_metric` is `"rss"`), and
 the memory's type and maker.
 
-On Linux and macOS, `cpu.temp` comes from the first sensor whose name
-mentions the package or the CPU (`package`, `tctl`, `tdie` or `cpu`, in
-any case). Where none does, it is the first sensor that reports any
-temperature, which may not be the CPU's. Only where no sensor reports anything at all does
+On Linux and macOS, `cpu.temp` comes from the first sensor with a
+plausible reading (5–125 °C) whose name mentions the package or the CPU
+(`package`, `tctl`, `tdie` or `cpu`, in any case). Where none does, it is
+the first sensor that reports a plausible temperature, which may not be
+the CPU's. Only where no sensor reports a plausible temperature does
 Linux fall back to the CPU's thermal zone.
 
 On Windows, network throughput and `/network` leave out NDIS filter

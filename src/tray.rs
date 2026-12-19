@@ -58,7 +58,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDIBSection, DIB_RGB_COLORS, DeleteObject, GetDC,
     GetDIBits, HBITMAP, ReleaseDC,
 };
-use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows_sys::Win32::System::Console::{
     GetConsoleMode, GetConsoleProcessList, GetConsoleWindow, GetStdHandle, STD_OUTPUT_HANDLE,
 };
@@ -118,8 +118,8 @@ const ID_FULL: usize = 10;
 const WM_TRAY: u32 = WM_APP + 1;
 /// Posted by a second copy to the running one: open the Vigil window.
 const WM_OPEN_DASHBOARD: u32 = WM_APP + 2;
-/// Posted by ``TrayHandle::set_url``: the server moved, stopped or
-/// started. ``lparam`` is a ``Box<Option<String>>`` to take over.
+/// Posted by ``TrayHandle::set_url`` once the server's latest address has
+/// been placed in ``PendingUrl``: the server moved, stopped or started.
 const WM_SERVER_CHANGED: u32 = WM_APP + 3;
 /// Held by the running copy, whatever its mode. ``Global\`` makes it one
 /// per computer rather than one per signed-in user, so a ``SYSTEM`` task
@@ -460,6 +460,8 @@ pub struct Windows {
 pub struct Tray {
     hwnd: usize,
     thread: Option<JoinHandle<()>>,
+    /// The latest server URL waiting for the tray thread to pick up.
+    pending_url: Arc<PendingUrl>,
     /// Told when ``main`` has shut down.
     shut_down: Arc<ShutDown>,
     /// ``close`` has been asked for.
@@ -482,16 +484,19 @@ impl Tray {
         windows: Windows,
     ) -> anyhow::Result<Self> {
         let (ready_tx, ready_rx) = std_mpsc::channel();
+        let pending_url = Arc::new(PendingUrl::default());
+        let queued = pending_url.clone();
         let shut_down = Arc::new(ShutDown::default());
         let told = shut_down.clone();
         let thread = std::thread::Builder::new()
             .name("tray".into())
-            .spawn(move || run(url, requests, connections, windows, told, ready_tx))
+            .spawn(move || run(url, requests, connections, windows, queued, told, ready_tx))
             .map_err(|e| anyhow::anyhow!("couldn't start the tray's thread: {e}"))?;
         match ready_rx.recv() {
             Ok(Ok(hwnd)) => Ok(Self {
                 hwnd,
                 thread: Some(thread),
+                pending_url,
                 shut_down,
                 closed: false,
             }),
@@ -505,7 +510,10 @@ impl Tray {
 
     /// A way to tell the tray about the server from another thread.
     pub fn handle(&self) -> TrayHandle {
-        TrayHandle { hwnd: self.hwnd }
+        TrayHandle {
+            hwnd: self.hwnd,
+            pending_url: self.pending_url.clone(),
+        }
     }
 
     /// Takes the icon away and closes Vigil's windows, without waiting:
@@ -546,26 +554,64 @@ impl ShutDown {
     }
 }
 
+/// The newest dashboard address waiting for the tray thread to apply.
+/// Keeping it here instead of passing a raw pointer in ``lparam`` means an
+/// outside process posting ``WM_SERVER_CHANGED`` can't corrupt memory,
+/// several updates coalesce to the latest one, and an unread address is
+/// freed cleanly if the tray closes first.
+#[derive(Default)]
+struct PendingUrl(Mutex<Option<Option<String>>>);
+
+impl PendingUrl {
+    fn store(&self, url: Option<String>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(url);
+    }
+
+    fn take(&self) -> Option<Option<String>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+}
+
+/// Releases single-threaded COM on the tray thread when it leaves ``run``,
+/// if ``CoInitializeEx`` succeeded (``S_OK`` or ``S_FALSE``).
+struct ComGuard;
+
+impl ComGuard {
+    fn init() -> Option<Self> {
+        // SAFETY: sets up STA COM on the current thread; ``CoUninitialize``
+        // runs on drop only when this call returned a success HRESULT.
+        let hr = unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) };
+        (hr >= 0).then_some(Self)
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        // SAFETY: paired with the successful ``CoInitializeEx`` on this
+        // same thread.
+        unsafe { CoUninitialize() };
+    }
+}
+
 /// Tells the tray thread when the server moves, stops or starts, so the
 /// tooltip, the menu and the hidden window's title (which a second copy
 /// reads) stay right.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct TrayHandle {
     hwnd: usize,
+    pending_url: Arc<PendingUrl>,
 }
 
 impl TrayHandle {
     /// ``url`` is the dashboard's address now, or ``None`` while the
     /// server is stopped.
     pub fn set_url(&self, url: Option<String>) {
-        let message = Box::into_raw(Box::new(url));
-        // SAFETY: the box is handed to the tray thread, which rebuilds and
-        // frees it in ``window_proc``. If the message can't be posted (the
-        // tray has gone), it is taken back and freed here.
+        self.pending_url.store(url);
+        // SAFETY: parameterless wake-up posted to the tray window; if the
+        // window has gone, posting simply fails and the slot drops cleanly
+        // with the tray and handle.
         unsafe {
-            if PostMessageW(self.hwnd as HWND, WM_SERVER_CHANGED, 0, message as LPARAM) == 0 {
-                drop(Box::from_raw(message));
-            }
+            PostMessageW(self.hwnd as HWND, WM_SERVER_CHANGED, 0, 0);
         }
     }
 }
@@ -589,6 +635,8 @@ struct State {
     connections: Arc<AtomicUsize>,
     /// The dashboard's address, or ``None`` while the server is stopped.
     url: Option<String>,
+    /// Pending address updates posted from the runtime thread.
+    pending_url: Arc<PendingUrl>,
     feed: Option<compact::Feed>,
     panel: Panel,
     window: Option<WindowEndpoint>,
@@ -733,21 +781,25 @@ fn run(
     requests: UnboundedSender<Request>,
     connections: Arc<AtomicUsize>,
     windows: Windows,
+    pending_url: Arc<PendingUrl>,
     shut_down: Arc<ShutDown>,
     ready: std_mpsc::Sender<Result<usize, String>>,
 ) {
+    // SAFETY: Per-monitor DPI awareness for this thread only, set before
+    // COM creates its hidden STA window so the icon is created at the size
+    // the taskbar really draws it and menus aren't bitmap-stretched.
+    unsafe {
+        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+    // ShellExecuteW (opening the browser) and the full dashboard's
+    // WebView2 control both want COM set up on the calling thread,
+    // single-threaded as for any UI thread. Declared before the message
+    // loop so it drops after every window and COM object has closed.
+    let _com = ComGuard::init();
+
     // SAFETY: all calls below are plain Win32 calls on this thread, with
     // NUL-terminated strings that outlive them.
     unsafe {
-        // Per-monitor DPI awareness for this thread only: the icon is
-        // created at the size the taskbar really draws it, and the menu
-        // isn't bitmap-stretched on scaled displays.
-        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        // ShellExecuteW (opening the browser) and the full dashboard's
-        // WebView2 control both want COM set up on the calling thread,
-        // single-threaded as for any UI thread.
-        CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
-
         let instance = GetModuleHandleW(std::ptr::null());
         let class = wide(CLASS_NAME);
         let wc = WNDCLASSW {
@@ -800,7 +852,12 @@ fn run(
         let taskbar_created = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
         // Explorer runs as the signed-in user, so a copy run as
         // administrator wouldn't hear its TaskbarCreated without this.
+        // Allow WM_OPEN_DASHBOARD too so double-clicking vigil.exe from
+        // an unelevated Explorer still opens an elevated copy's window
+        // (WM_COMMAND stays filtered so menu actions cannot be driven
+        // across privilege levels).
         ChangeWindowMessageFilterEx(hwnd, taskbar_created, MSGFLT_ALLOW, std::ptr::null_mut());
+        ChangeWindowMessageFilterEx(hwnd, WM_OPEN_DASHBOARD, MSGFLT_ALLOW, std::ptr::null_mut());
 
         STATE.set(Some(State {
             icon,
@@ -808,6 +865,7 @@ fn run(
             taskbar_created,
             connections,
             url: Some(url),
+            pending_url,
             feed: windows.feed,
             panel: windows.panel,
             window: windows.full,
@@ -1214,9 +1272,9 @@ unsafe extern "system" fn window_proc(
         match msg {
             // Once the session is ending, what was queued behind
             // WM_ENDSESSION (a double-click, a menu choice, a second copy
-            // asking for the window, the icon coming back) is let go:
-            // nothing reopens while Vigil stops.
-            WM_TRAY | WM_OPEN_DASHBOARD | WM_COMMAND | WM_TIMER if ending => 0,
+            // asking for the window, an address update, the icon coming
+            // back) is let go: nothing reopens while Vigil stops.
+            WM_TRAY | WM_OPEN_DASHBOARD | WM_SERVER_CHANGED | WM_COMMAND | WM_TIMER if ending => 0,
             m if ending && m != 0 && m == taskbar_created => 0,
             WM_TRAY => {
                 // With NOTIFYICON_VERSION_4 the event is in the low word.
@@ -1233,10 +1291,10 @@ unsafe extern "system" fn window_proc(
                 0
             }
             WM_SERVER_CHANGED => {
-                // SAFETY: only ``TrayHandle::set_url`` posts this, with a
-                // box it has given up.
-                let url = *Box::from_raw(lparam as *mut Option<String>);
-                server_changed(hwnd, url);
+                let url = STATE.with_borrow(|s| s.as_ref().and_then(|s| s.pending_url.take()));
+                if let Some(url) = url {
+                    server_changed(hwnd, url);
+                }
                 0
             }
             WM_COMMAND => {
@@ -1297,9 +1355,28 @@ unsafe extern "system" fn window_proc(
 
 #[cfg(test)]
 mod tests {
-    use super::{DOT_RGB, ShutDown, dot_pixels, premultiply, status_text, strip_ansi, tooltip};
+    use super::{
+        DOT_RGB, PendingUrl, ShutDown, dot_pixels, premultiply, status_text, strip_ansi, tooltip,
+    };
     use std::sync::Arc;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn pending_url_coalesces_to_the_newest_value_and_clears_on_take() {
+        let pending = PendingUrl::default();
+        // An unsolicited wake-up with nothing stored is a no-op.
+        assert_eq!(pending.take(), None);
+
+        pending.store(Some("http://127.0.0.1:4500".into()));
+        pending.store(Some("http://127.0.0.1:4501".into()));
+        assert_eq!(pending.take(), Some(Some("http://127.0.0.1:4501".into())));
+        assert_eq!(pending.take(), None);
+
+        // Stopping the server (``None``) is distinct from nothing pending.
+        pending.store(None);
+        assert_eq!(pending.take(), Some(None));
+        assert_eq!(pending.take(), None);
+    }
 
     #[test]
     fn a_sign_out_waits_for_the_shutdown_but_not_for_ever() {

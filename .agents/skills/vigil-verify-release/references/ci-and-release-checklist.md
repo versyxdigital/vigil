@@ -1,0 +1,47 @@
+# CI, Documentation Sync & Release Checklist
+
+Reference details for the `vigil-verify-release` skill.
+
+## 1. GitHub Actions CI Matrix (`.github/workflows/ci.yml`)
+
+1. **`dashboard` job (Ubuntu, Node 22, cwd `web/`)**:
+   - `npm ci --no-audit --no-fund`
+   - `npm run type-check` (`vue-tsc --noEmit -p tsconfig.vitest.json --composite false`)
+   - `npx vitest run --environment jsdom --root src/`
+   - `npm run build-only` (`vite build`)
+2. **`build` job (`ubuntu-latest`, `windows-latest`, `macos-latest`, stable Rust + Node 22)**:
+   - `cargo fmt --check`
+   - `cargo clippy --all-targets -- -D warnings`
+   - `cargo test`
+   - `cargo build --release`
+   - **Smoke test**: launches `target/release/vigil --foreground --port 4599` and asserts:
+     - `GET /system` contains `cpu`, `gpu`, `mem`, `disk`, `disks`, `disk_io`, `network`, `user`, `platform`, `processes`, `processes_metric`, `processes_by_cpu`, `mem.total > 0`, `cpu.name`, `mem.type`/`manufacturer`, `disk.total > 0`, non-empty `disks`, non-empty `processes`, non-empty `platform.distro`.
+     - `GET /network` returns non-empty `interfaces`.
+     - `POST /worker` returns `id` and `url` starting with `ws://`.
+     - `GET /` contains `<div id="app">` and its `/assets/index-*.js` asset returns HTTP 200.
+     - `GET /control/status` on the public listener returns **404**.
+
+## 2. Documentation Ownership Map
+
+Update the corresponding docs in the same commit as code changes:
+
+| Changed code area | Docs to review & update |
+|---|---|
+| `src/metrics/*`, `src/sampler.rs`, `src/snapshot.rs` | `docs/the-sampler.md`, `docs/ARCHITECTURE.md`, `README.md` (API & Platform notes) |
+| `src/main.rs`, `src/supervisor.rs`, `src/server/*`, `src/config.rs`, `src/log.rs` | `docs/ARCHITECTURE.md`, `docs/how-it-flows.md`, `docs/runtime-semantics.md`, `README.md` (Configuration, HTTP/WS API) |
+| `src/tray.rs`, `src/frame.rs`, `src/window.rs`, `src/native/*`, `src/compact/*`, `src/settings/*`, `ui/*` | `docs/ARCHITECTURE.md` (Window / Compact / Settings sections), `docs/how-it-flows.md`, `docs/runtime-semantics.md`, `README.md` (System tray / Vigil window), `web/BRANDING.md` |
+| `web/src/*`, `web/e2e/*`, `web/vite.config.ts` | `docs/the-dashboard.md`, `web/README.md`, `web/BRANDING.md` |
+| `build.rs`, `Cargo.toml`, `.github/workflows/ci.yml`, `systemd/*` | `README.md` (Building / Development / Running), `docs/ARCHITECTURE.md` |
+
+## 3. Release Version & Asset Alignment
+
+- `Cargo.toml` (`package.version`) — feeds `build.rs` (`VITE_APP_VERSION` and Windows `VS_VERSIONINFO`) and `/control/status`'s `version`.
+- `web/package.json` + `web/package-lock.json` + `web/src/version.ts` — fallback version under `npm run dev`.
+- `web/public/favicon.ico` — embedded by `build.rs` as the Windows `.exe` icon and parsed by `src/ico.rs` for the tray/window icons.
+- `ui/fonts/` — keep `ui/fonts/OFL.txt` and `ui/fonts/README.md` accurate if embedded TTF files change.
+- `README.md` — preserve the "Made with Slint" badge required by Slint's royalty-free licence.
+
+## 4. Cleanliness Checks
+
+- Run `git status` to ensure no stray `target/slint-previews`, `vigil-webview2-test-*`, `web/dist` (gitignored), or unintended `web/src/version.ts` diffs exist.
+- Check for accidental `Vigil Hub` / `Vigil Pro` terms, `dbg!`, `console.log` noise in Vue components, or `.only` in Vitest/Playwright specs.

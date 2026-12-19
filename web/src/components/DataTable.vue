@@ -28,11 +28,11 @@ const tableData = computed(() =>
 
 // Process memory (``mem``) arrives in MiB; show it in MiB / GiB / TiB.
 const formatCell = (key: string, value: unknown) =>
-  key === "mem" && isNumeric(value) ? sizeText(Number(value), "MiB") : value;
+  key === "mem" && isNumeric(value) ? sizeText(Number(value), "MiB") : (value ?? "");
 
 const formatHeader = (header: string) => {
   header = header.charAt(0).toUpperCase() + header.slice(1);
-  return header.replace("_", " ");
+  return header.replace(/_/g, " ");
 };
 
 const isNumeric = (value: unknown): boolean => {
@@ -49,15 +49,33 @@ const getFilteredHeaders = (headers: string[]) => {
   return headers;
 };
 
-// The columns: the nested object's keys, or the first row's. None when
-// there are no rows yet.
-const headers = computed(() =>
-  getFilteredHeaders(Object.keys((props.nested ? props.data : props.data?.[0]) ?? {})),
-);
+// The columns: the nested object's keys, or the ordered union of keys across
+// every row so an optional column (like ``gpu``) stays aligned under its
+// header. None when there are no rows yet.
+const headers = computed(() => {
+  if (props.nested) {
+    return getFilteredHeaders(Object.keys(props.data ?? {}));
+  }
+  const seen = new Set<string>();
+  for (const row of props.data ?? []) {
+    if (row && typeof row === "object") {
+      for (const key of Object.keys(row)) seen.add(key);
+    }
+  }
+  return getFilteredHeaders([...seen]);
+});
+
+// Resource columns sort largest first when switched to; identifiers and names
+// start ascending. Pressing the active column flips its direction.
+const DESC_FIRST_COLUMNS = new Set(["mem", "cpu", "gpu"]);
 
 const changeOrder = (key: string) => {
-  tableSortKey.value = key;
-  tableSortOrder.value = tableSortOrder.value === "asc" ? "desc" : "asc";
+  if (tableSortKey.value === key) {
+    tableSortOrder.value = tableSortOrder.value === "asc" ? "desc" : "asc";
+  } else {
+    tableSortKey.value = key;
+    tableSortOrder.value = DESC_FIRST_COLUMNS.has(key) ? "desc" : "asc";
+  }
 };
 
 const transpose = () => {
@@ -138,11 +156,11 @@ const verticalData = computed(() => {
     <tbody v-else>
       <tr v-for="(object, key) in tableData" :key="key">
         <td
-          v-for="(content, index) in getFilteredHeaders(Object.keys(object))"
-          :key="index"
-          :class="{ mono: isNumeric(object[content]) }"
+          v-for="column in headers"
+          :key="column"
+          :class="{ mono: isNumeric(object[column]) }"
         >
-          {{ formatCell(content, object[content]) }}
+          {{ formatCell(column, object[column]) }}
         </td>
       </tr>
     </tbody>

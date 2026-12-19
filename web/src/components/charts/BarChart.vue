@@ -42,21 +42,34 @@ const max = computed(() => {
 
 const progress = ref(0);
 let stopTween: (() => void) | null = null;
+let introduced = false;
 
 const runIntro = () => {
   stopTween?.();
   progress.value = 0;
+  introduced = true;
   stopTween = tween(800, (t) => {
     progress.value = 1 - Math.pow(1 - t, 3);
   });
 };
 
-onMounted(() => runIntro());
+onMounted(() => {
+  if ((props.series?.length ?? 0) > 0) runIntro();
+});
 onUnmounted(() => stopTween?.());
 
 watch(
-  () => props.series?.map((s) => s.name).join("|"),
-  () => runIntro(),
+  () => (props.series?.length ?? 0) > 0,
+  (hasData) => {
+    if (hasData && !introduced) {
+      runIntro();
+    } else if (!hasData) {
+      stopTween?.();
+      stopTween = null;
+      introduced = false;
+      progress.value = 0;
+    }
+  },
 );
 
 const fmt = (n: number) => {
@@ -145,7 +158,6 @@ const hovered = ref<string | null>(null);
 .bar-fill {
   height: 100%;
   border-radius: 3px;
-  transition: width 0.45s cubic-bezier(0.22, 1, 0.36, 1);
 }
 .bar-value {
   font-size: 1rem;
