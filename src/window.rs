@@ -32,16 +32,16 @@
 use std::cell::{Cell, RefCell};
 use std::num::NonZeroIsize;
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{BLACK_BRUSH, GetStockObject};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{CreateSolidBrush, DeleteObject, FillRect, HDC};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, HICON, HTCAPTION,
-    HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IsZoomed, LoadCursorW, PostMessageW, PostQuitMessage,
-    RegisterClassW, SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED, SW_MAXIMIZE, SW_MINIMIZE,
-    SW_RESTORE, ShowWindow, WM_APP, WM_CLOSE, WM_DPICHANGED, WM_GETMINMAXINFO, WM_NCCALCSIZE,
-    WM_NCLBUTTONDOWN, WM_SIZE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetCursorPos,
+    HICON, HTCAPTION, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IsZoomed, LoadCursorW, PostMessageW,
+    PostQuitMessage, RegisterClassW, SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED, SW_MAXIMIZE,
+    SW_MINIMIZE, SW_RESTORE, ShowWindow, WM_APP, WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_GETMINMAXINFO, WM_NCCALCSIZE, WM_NCLBUTTONDOWN, WM_SIZE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 use wry::raw_window_handle::{
     HandleError, HasWindowHandle, RawWindowHandle, Win32WindowHandle, WindowHandle,
@@ -62,6 +62,13 @@ const MIN_SIZE: (i32, i32) = (360, 300);
 /// The dashboard's canvas colours, shown until the page has drawn.
 const DARK_CANVAS: (u8, u8, u8, u8) = (0x10, 0x10, 0x14, 0xff);
 const LIGHT_CANVAS: (u8, u8, u8, u8) = (0xf2, 0xf2, 0xf4, 0xff);
+
+/// The theme's canvas colour packed as a Win32 ``COLORREF`` (``0x00BBGGRR``),
+/// for ``WM_ERASEBKGND`` before WebView2 paints.
+fn canvas_colorref(dark: bool) -> u32 {
+    let (r, g, b, _) = if dark { DARK_CANVAS } else { LIGHT_CANVAS };
+    u32::from(r) | (u32::from(g) << 8) | (u32::from(b) << 16)
+}
 
 /// Posted to the window by the page's title bar, with an ``Ask`` in
 /// ``wparam``. Posted rather than acted on at once because the request
@@ -175,6 +182,9 @@ thread_local! {
     /// message loop, so a second double-click on the tray icon can arrive
     /// before the first has finished.
     static CREATING: Cell<bool> = const { Cell::new(false) };
+    /// Whether the window's theme is dark, so ``WM_ERASEBKGND`` paints the
+    /// matching canvas colour without touching disk.
+    static DARK: Cell<bool> = const { Cell::new(true) };
 }
 
 /// The window's handle in the form ``wry`` takes.
@@ -212,6 +222,8 @@ pub fn show(origin: &str, token: &str) -> Result<(), String> {
 }
 
 fn create(origin: &str, token: &str) -> Result<(), String> {
+    let dark = config::window_look().dark;
+    DARK.set(dark);
     // SAFETY: plain Win32 calls on this thread, with NUL-terminated strings
     // that outlive them.
     let (hwnd, icons, maximized) = unsafe {
@@ -222,7 +234,7 @@ fn create(origin: &str, token: &str) -> Result<(), String> {
             hInstance: instance,
             lpszClassName: class.as_ptr(),
             hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
-            hbrBackground: GetStockObject(BLACK_BRUSH),
+            hbrBackground: std::ptr::null_mut(),
             ..Default::default()
         };
         // Fails harmlessly when the class exists from an earlier window.
@@ -252,7 +264,7 @@ fn create(origin: &str, token: &str) -> Result<(), String> {
         (hwnd, frame::set_icons(hwnd), maximized)
     };
 
-    match webview(hwnd, origin, token) {
+    match webview(hwnd, origin, token, dark) {
         Ok(webview) => {
             WINDOW.set(Some(Window {
                 hwnd,
@@ -393,6 +405,7 @@ fn tell_page(hwnd: HWND) {
 /// The theme was changed with the compact window's moon button: has the
 /// page follow, if the window is open.
 pub fn set_theme(dark: bool) {
+    DARK.set(dark);
     let script = format!(
         "window.dispatchEvent(new CustomEvent('vigil:theme', {{ detail: '{}' }}))",
         theme_word(dark)
@@ -424,7 +437,7 @@ fn show_page(shown: bool) {
 /// private listener. Its first address carries the token, which the
 /// listener swaps for a session cookie before sending it on to the
 /// dashboard.
-fn webview(hwnd: HWND, origin: &str, token: &str) -> wry::Result<WebView> {
+fn webview(hwnd: HWND, origin: &str, token: &str, dark: bool) -> wry::Result<WebView> {
     let url = format!("{origin}/control/session?token={token}");
 
     // Links that leave the dashboard (the footer's, say) open in the
@@ -436,7 +449,6 @@ fn webview(hwnd: HWND, origin: &str, token: &str) -> wry::Result<WebView> {
     // folder it must be able to write to. Its default is beside the
     // program, which fails under Program Files.
     let mut context = WebContext::new(Some(data_dir()));
-    let dark = config::window_look().dark;
     WebViewBuilder::new_with_web_context(&mut context)
         .with_url(url)
         .with_initialization_script(start_in_theme(dark))
@@ -540,7 +552,24 @@ unsafe extern "system" fn window_proc(
             }
             // The compact window keeps the same theme, now and next time.
             WM_PAGE_THEME => {
-                crate::compact::theme_changed(wparam != 0);
+                let dark = wparam != 0;
+                DARK.set(dark);
+                crate::compact::theme_changed(dark);
+                0
+            }
+            // Paint the saved theme's canvas colour before WebView2 draws so
+            // opening in light mode doesn't flash black.
+            WM_ERASEBKGND => {
+                let hdc = wparam as HDC;
+                let mut rect = RECT::default();
+                if !hdc.is_null() && GetClientRect(hwnd, &mut rect) != 0 {
+                    let brush = CreateSolidBrush(canvas_colorref(DARK.get()));
+                    if !brush.is_null() {
+                        FillRect(hdc, &rect, brush);
+                        DeleteObject(brush);
+                        return 1;
+                    }
+                }
                 0
             }
             WM_SIZE => {
@@ -572,8 +601,8 @@ mod tests {
 
     use super::{
         Ask, CreateWindowExW, DestroyWindow, POINT, Parent, PostQuitMessage, WINDOW, WebContext,
-        WebViewBuilder, close, is_web_address, not_made, point_lparam, start_in_theme,
-        theme_from_page, theme_word, told_to_quit, wide,
+        WebViewBuilder, canvas_colorref, close, is_web_address, not_made, point_lparam,
+        start_in_theme, theme_from_page, theme_word, told_to_quit, wide,
     };
 
     #[test]
@@ -694,5 +723,11 @@ mod tests {
         assert!(is_web_address("HTTPS://Example.com/"));
         assert!(!is_web_address("about:blank"));
         assert!(!is_web_address("file:///C:/Windows"));
+    }
+
+    #[test]
+    fn canvas_colorref_matches_both_themes() {
+        assert_eq!(canvas_colorref(true), 0x0014_1010);
+        assert_eq!(canvas_colorref(false), 0x00f4_f2f2);
     }
 }

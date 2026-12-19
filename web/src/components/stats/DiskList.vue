@@ -44,10 +44,6 @@ const size = (gib: number) => formatSize(gib, "GiB", 1);
       <div class="disk-bar">
         <div
           class="disk-bar-fill"
-          :class="{
-            'is-warn': disk.percent >= 75 && disk.percent < 90,
-            'is-crit': disk.percent >= 90,
-          }"
           :style="{ width: Math.min(100, Math.max(2, disk.percent)) + '%' }"
         ></div>
       </div>

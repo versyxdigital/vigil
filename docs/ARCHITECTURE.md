@@ -125,7 +125,7 @@ ui/                      the native windows' layouts, in Slint's language
 ├── vigil.slint          the one file build.rs compiles; re-exports the others
 ├── compact.slint        the compact window
 ├── settings.slint       the Settings window
-├── common.slint         font imports, the Theme/Type/Page globals, parts both use
+├── common.slint         font imports, the Theme and Type globals, parts both use
 ├── icons.slint          icon outlines: Font Awesome Free, and Vigil's own graphics card
 ├── logo.slint           the Vigil mark
 └── fonts/               the embedded TTFs, their licence (OFL.txt) and README.md
@@ -629,8 +629,10 @@ README's Development section). The page's side of all this is in
   unopened window costs nothing (the control's browser processes exist only
   while it is open). It opens at 1180×760 (pixels at 100% scaling) and can't
   be made smaller than 360×300; after that it opens where `window.json`'s
-  `full` says, maximised again if it was. The background is the dashboard's
-  dark page colour (`#0a0e17`) until the page draws. The profile lives in
+  `full` says, maximised again if it was. Before WebView2 paints,
+  `WM_ERASEBKGND` fills the window with the saved theme's canvas colour
+  (`#101014` in dark mode or `#f2f2f4` in light mode), matching the control's
+  own background colour so light mode opens without a black flash. The profile lives in
   `%LOCALAPPDATA%\Vigil\WebView2`, because WebView2's default, beside the
   program, can't be written under Program Files. Devtools are on only in
   debug builds. It has no title bar: `WM_NCCALCSIZE` gives that strip to the
@@ -823,8 +825,14 @@ renderer, with no WebView2, no GPU and no windowing library.
   the compact window's own.
 - **Painting the layout.** Shared Slint components use solid surfaces
   from `Theme`. The mark is a set of flat violet faces. `spark.rs`
-  paints the tint under each sparkline. The compact window’s title bar
-  uses the mark and controls, and the Settings title bar reads **Settings**.
+  paints the tint under each sparkline (scaling its vertical padding with
+  `Charts.scale` so strokes and fills stay aligned on dense displays). The
+  compact window’s title bar uses the mark and controls, and the Settings
+  title bar reads **Settings**. On `WM_SETCURSOR`, the compact window shows
+  the pointing hand over service links, the Services header, "View all",
+  and enabled process sort headings. While minimised, restoring catches up
+  with the latest reading only when live or when the 30 s static timer
+  marked readings stale.
 - **Fonts and icons** are built in: Montserrat, IBM Plex Mono and Lato
   ([ui/fonts](../ui/fonts/README.md), Open Font License), imported once in
   [ui/common.slint](../ui/common.slint), and outlines from Font Awesome
@@ -934,7 +942,9 @@ jobs; without one the tray opens the settings file instead.
   ([clipboard.rs](../src/native/clipboard.rs)). Slint has no way for a
   custom platform to set the pointer, so the layout counts the fields and
   links under it and the window shows the I-beam or the hand on
-  `WM_SETCURSOR`.
+  `WM_SETCURSOR`. Both counts reset (`forget-pointer`) when hovered elements
+  can disappear under the pointer (tab switches, check removal, scope
+  changes, quit confirmation or list resets).
 - **Tests.** `tests.rs` draws every tab headlessly, types into fields,
   presses buttons and checks what was asked for and what is shown
   afterwards. On Windows, `host.rs` opens the real window with a stand-in
@@ -1098,15 +1108,15 @@ collector.
 | Where | Runs on | Covers |
 |---|---|---|
 | `compact/tests.rs`, `settings/tests.rs` | every platform | draw the windows without a screen and check pixels; Settings' also type and press. `VIGIL_PREVIEW_DIR` saves the pictures |
-| `compact/view.rs`, `compact/spark.rs`, `settings/form.rs`, `settings/log.rs`, `native/{surface,bar,keys,clipboard}.rs`, `ico.rs` | every platform | the wording, disk and history rules, sparkline curves, form verdicts, log folding, pixel blending, hit-test parts, key mapping, bounded UTF-16 clipboard decoding, icon picking (including the real favicon.ico) |
+| `compact/view.rs`, `compact/spark.rs`, `settings/form.rs`, `settings/log.rs`, `native/{surface,bar,keys,clipboard}.rs`, `ico.rs` | every platform | the wording, non-finite process guards, disk and history rules, sparkline curves and HiDPI tint padding, form verdicts, log folding, pixel blending, hit-test parts, key mapping, bounded UTF-16 clipboard decoding, icon picking (including the real favicon.ico) |
 | `compact/host.rs`, `settings/host.rs` | Windows | the real windows: open, paint, mouse, keys (Settings, with a stand-in supervisor), close, and close again; which service links open (`link_to_open`) |
-| `tray.rs`, `window.rs`, `frame.rs`, `native/shell.rs` | Windows | the menu's status words, tooltip, colour-code stripping, the menu's dot, `PendingUrl` coalescing, the sign-out wait (`ShutDown`); the page's words and theme script, coordinate packing, which links leave, closing again or mid-borrow, a quit while the control is made (`not_made`); the place check; position decoding and lost mouse capture (`WM_CAPTURECHANGED`, `WM_CANCELMODE`) |
+| `tray.rs`, `window.rs`, `frame.rs`, `native/shell.rs` | Windows | the menu's status words, tooltip, colour-code stripping, the menu's dot, `PendingUrl` coalescing, the sign-out wait (`ShutDown`); the page's words and theme script, theme canvas colour (`canvas_colorref`), coordinate packing, which links leave, closing again or mid-borrow, a quit while the control is made (`not_made`); the place check; position decoding and lost mouse capture (`WM_CAPTURECHANGED`, `WM_CANCELMODE`) |
 | `sampler.rs` | every platform | the tick's range; the `Clock` taking on a new period (from the last tick, no burst, ending with its `Sampler`); `set_interval` passing on only real changes; the real sampler starting at an interval set while stopped, and retimed without starting again |
 | `supervisor.rs` | every platform | binds real `127.0.0.1` ports: stop and start, moving ports, a taken port leaving the server as it was, a live cap change, a CLI port holding until one is chosen, `run` answering commands; a server that stops by itself ending a run nothing else can end, and not one that stays up; in a searching copy, choosing the configured port or the one in use, and a new address keeping the port found; the same address by another name. It never starts the sampler |
 | `server/mod.rs` (`bind_tests`), `server/control.rs`, `server/probes.rs` | every platform | `resolve_addr`, `browsable`, the port search; the `Host` and `Origin` allow-lists, token matching, finding the session cookie; the service checks' timeout held to its range |
 | `config.rs`, `log.rs` | every platform | `window.json` from older versions, partial settings, `validate` (web addresses in any case), `is_web_address`, `merged`, the BOM, `peek_settings` never writing, each settings problem logged once; the log file written only while logging is on, the log buffer's numbering, the level directive |
 | `snapshot.rs` | every platform | the wire format: temperature 0, `gpu` null, `disks` and `io`, when `processes_by_gpu` and process `gpu` appear |
-| `metrics/` | every platform, except as noted | `temp_parse`, `gpu_counters`, `smbios`, `disk` (one volume-counter test on Windows only), CPU brand tidying, uptime wording, `without_marks`, GPU memory, the GPU ordering of processes, network throughput from each interface's own delta (an adapter that appears, goes or resets); `gpu_linux` over a made-up `/sys/class/drm` (the card chosen on a tie, `first_plausible`), on Linux only; on Windows, a `gpu_windows` smoke test and its memory counters tried again, and `temp_windows` naming the WMI app it reads |
+| `metrics/` | every platform, except as noted | `temp_parse` (including corrupt-header overflow bounds), `gpu_counters`, `smbios`, `disk` (one volume-counter test on Windows only), CPU brand tidying and Unix temperature plausibility, uptime wording, `without_marks`, GPU memory, process list tie-breaking and GPU ordering, network throughput from each interface's own delta (an adapter that appears, goes or resets); `gpu_linux` over a made-up `/sys/class/drm` (the card chosen on a tie, `first_plausible`), on Linux only; on Windows, `gpu_windows` smoke, TDR recovery and memory-counter retry tests, and `temp_windows` WMI naming and empty-namespace fallback |
 
 Nothing unit-tests `ws.rs`, `worker.rs`, `http.rs`, `mem.rs`, the process
 collectors (`collect_top`, `collect_top_cpu`, `collect_top_gpu`,

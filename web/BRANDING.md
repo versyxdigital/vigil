@@ -15,7 +15,7 @@ Versyx Digital product direction and can be reused across product surfaces.
 | Border | `#2C2C35` | Outlines and dividers |
 | Text | `#E4E4E7` | Headings, values and body text |
 | Secondary text | `#A1A1AA` | Labels and supporting copy |
-| Muted text | `#71717A` | Lower-emphasis details |
+| Muted text | `#92929D` | Lower-emphasis details |
 | Violet | `#8B5CF6` | Primary actions and enabled toggles |
 | Violet highlight | `#A78BFA` | Chart strokes and selection emphasis |
 | Violet selection | `#282037` | Selected controls |

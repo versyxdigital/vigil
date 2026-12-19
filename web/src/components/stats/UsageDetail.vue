@@ -17,7 +17,7 @@ defineProps<{
       <span class="metric-value">{{ detail.percent }}</span>
       <span class="metric-unit">%</span>
     </div>
-    <div class="metric-label">UTILIZATION</div>
+    <div class="metric-label">UTILISATION</div>
     <div class="usage-bar">
       <div
         class="usage-bar-fill"

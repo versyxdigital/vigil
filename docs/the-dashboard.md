@@ -42,8 +42,8 @@ web/src
 │   ├── charts/        GaugeChart, RealtimeLineChart, NetworkTrafficChart, DiskIoChart,
 │   │                  BarChart, PieChart
 │   └── compact/       CompactDashboard, CompactCard, SparkLine, CompactProcesses, CompactServices
-├── utilities/         frame-loop, hardware, format-size, format-rate, color-map, icons,
-│                      resize-observer
+├── utilities/         frame-loop, hardware, format-size, format-rate, usage, color-map,
+│                      icons, resize-observer
 ├── plugins/           http.ts (the axios wrapper the system store uses), websocket.ts (unused)
 ├── injection.ts       provide/inject keys for the two plugins (unused)
 ├── enums/             status codes the plugins switch on; SystemMetrics (unused)
@@ -83,7 +83,7 @@ talks to whichever listener served it and has no API URL settings.
 |---|---|---|---|
 | `app.name` | `VITE_APP_NAME` | `Vigil` | Navbar eyebrow, the footer's "Powered by" link, the tab title suffix (`Host Overview \| Vigil`) |
 | `app.title` | `VITE_APP_TITLE` | `System Monitor` | Navbar title |
-| `app.version` | `VITE_APP_VERSION` (set by `build.rs` to the crate version), else `APP_VERSION` in `version.ts` | `1.0.0` | Footer pill `v…` |
+| `app.version` | `VITE_APP_VERSION` (set by `build.rs` to the crate version), else `APP_VERSION` in `version.ts` | `1.1.0` | Footer pill `v…` |
 | `app.deployment` | `VITE_DEPLOY_REGION`, `VITE_DEPLOY_INSTANCE` | empty | One navbar chip `REGION · INSTANCE` (upper-cased, hidden in the compact layout), and a footer pill each |
 | `api.connectionType` | `VITE_CONNECTION_TYPE` | `websocket` | The mode of a browser's first visit to that origin only (see [Stores](#stores)) |
 | `api.urls` | origin | — | `http`, `worker` (`/worker`), `websocket` (`ws(s)://…/connect`) |
@@ -92,7 +92,7 @@ talks to whichever listener served it and has no API URL settings.
 
 In the full dashboard's window the navbar's brand is the logo alone
 (`PageHeader` is left out), so neither name nor title appears there.
-Under `npm run dev` the footer shows `1.0.0` unless `VITE_APP_VERSION` is
+Under `npm run dev` the footer shows `1.1.0` unless `VITE_APP_VERSION` is
 set.
 
 ## Routing
@@ -361,7 +361,7 @@ one Disk card for `disk`, with all-disk I/O and the `diskIo` series.
 
 **Sparklines** ([SparkLine.vue](../web/src/components/compact/SparkLine.vue))
 are a 100×28 viewBox stretched to the card, with a 1.5 px non-scaling
-stroke (`curveMonotoneX`) over a fill fading from 0.28 opacity, the
+stroke (`curveMonotoneX`) over a fill fading from 0.16 opacity, the
 newest reading at the right edge of 60 slots. The top of the scale is
 `max` when given, else the larger of 1.15 × the tallest reading and
 `floor`. They are recomputed when the store changes and use no frame loop.
@@ -424,7 +424,7 @@ minimised, which is what makes the page hidden there.
 | Chart | Clock | Behaviour |
 |---|---|---|
 | `RealtimeLineChart`, `NetworkTrafficChart`, `DiskIoChart` | `frameLoop` | Sample their props every 500 ms with `setInterval` (which keeps going off screen) into a 30 s window plus 2 s; draw with a synthetic point at "now" so the line reaches the right edge; x ticks every 5 s (10 s under 320 px); network and disk I/O scale to 1.2 × the larger of the visible maximum and 64 KiB/s, eased; CPU and memory have a fixed range. A resize (or, for CPU and memory, a new range) rebuilds the chart and drops its buffer |
-| `GaugeChart` | `tween` | 700 ms ease-out cubic to each new value; 270° arc from 135°, 31 ticks; bands ≥ 90 Critical, ≥ 75 Elevated, ≥ 50 Active, else Normal |
+| `GaugeChart` | `tween` | 700 ms ease-out cubic to each new value; 270° arc from 135°, 31 ticks; coloured by the current snapshot's `usage_thresholds` (normal violet, warning amber, critical red) |
 | `BarChart` | `tween` | Top 10 by value; 800 ms intro on mount or when data first arrives |
 | `PieChart` | `tween` | Donut; more than 7 slices become the top 6 + Other; 900 ms intro on mount or when data first arrives |
 | `SparkLine` | none | Recomputed from the store |
@@ -580,7 +580,7 @@ reaching a real collector. Outside CI it uses a dev server already on
 8888 instead, with that server's own proxy. The test answers `/system`,
 `/probes`, `/worker`, `/control` (404, as on the public server) and the
 `/connect` WebSocket itself, in the browser. Every test also checks that
-the page threw nothing. The four tests:
+the page threw nothing. The five tests:
 
 - **Live:** the LIVE chip, the four stat cards, every section header, the
   uptime from the feed, the service row, the readouts' arrows and three
@@ -588,6 +588,9 @@ the page threw nothing. The four tests:
 - **Static**, from the mode remembered in `localStorage`: the STATIC
   chip, the cards without the live charts, no `/worker` call and no
   socket.
+- **Threshold colouring in the compact window:** at 420×650 with
+  `window.ipc`, the title-bar status dot and assistive text, and live
+  `usage_thresholds` applying critical styling to the CPU compact card.
 - **Reconnect after a close:** LIVE, RECONNECTING with the cards kept on
   `/system`'s answer, then LIVE again after a second `/system` read and
   worker id.

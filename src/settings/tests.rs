@@ -708,6 +708,26 @@ fn the_pointer_is_known_to_be_over_a_field() {
     shown.surface.send(WindowEvent::PointerExited);
     shown.paint();
     assert!(!shown.view.ui().get_over_text());
+    // Switching tabs clears both text and link hover counts even when the
+    // hovered element disappears under the pointer.
+    shown.point(PORT_FIELD.0, PORT_FIELD.1);
+    assert!(shown.view.ui().get_over_text());
+    shown.form().set_tab(ABOUT);
+    shown.paint();
+    assert!(!shown.view.ui().get_over_text());
+
+    shown.point(200.0, 140.0);
+    assert!(shown.view.ui().get_over_link());
+    shown.form().set_tab(CHECKS);
+    shown.paint();
+    assert!(!shown.view.ui().get_over_link());
+
+    // Removing a check clears the text hover count too.
+    shown.point(70.0, 122.0);
+    assert!(shown.view.ui().get_over_text());
+    shown.form().invoke_remove_check(0);
+    shown.paint();
+    assert!(!shown.view.ui().get_over_text());
 }
 
 #[test]

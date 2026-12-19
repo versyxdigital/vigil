@@ -23,6 +23,6 @@ Windows build carries them; on Linux and macOS, where Vigil has no
 windows of its own, only the test builds do, as the tests draw the
 windows headless.
 
-The web dashboard does not use these files. It loads Montserrat and Lato
-from Google Fonts at runtime and names IBM Plex Mono without loading it
-(see [web/BRANDING.md](../../web/BRANDING.md), §4).
+The web dashboard does not use these files. It loads Montserrat, Lato and
+IBM Plex Mono from Google Fonts at runtime (see
+[web/BRANDING.md](../../web/BRANDING.md)).

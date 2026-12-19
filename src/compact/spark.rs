@@ -47,8 +47,9 @@ impl Scale {
 
 /// Where each reading goes in a box ``width`` by ``height``: one step
 /// apart from the right edge leftwards, and up from the bottom by its
-/// share of ``top``.
-fn points(values: &[f64], top: f64, width: f32, height: f32) -> Vec<(f32, f32)> {
+/// share of ``top``, keeping ``pad`` clear above and below.
+fn points(values: &[f64], top: f64, width: f32, height: f32, pad: f32) -> Vec<(f32, f32)> {
+    let pad = pad.clamp(0.0, height * 0.5);
     let step = width / (HISTORY - 1) as f32;
     let count = values.len();
     values
@@ -62,7 +63,7 @@ fn points(values: &[f64], top: f64, width: f32, height: f32) -> Vec<(f32, f32)> 
             };
             (
                 width - (count - 1 - index) as f32 * step,
-                height - PAD - share * (height - 2.0 * PAD),
+                height - pad - share * (height - 2.0 * pad),
             )
         })
         .collect()
@@ -167,7 +168,7 @@ fn monotone(points: &[(f32, f32)]) -> Vec<Segment> {
 /// The line through the readings as an SVG path in a box ``width`` by
 /// ``height``, or nothing while there are fewer than two of them.
 pub fn line(values: &[f64], top: f64, width: f32, height: f32) -> String {
-    let segments = monotone(&points(values, top, width, height));
+    let segments = monotone(&points(values, top, width, height, PAD));
     let mut path = String::new();
     if let Some(first) = segments.first() {
         let _ = write!(path, "M{:.2} {:.2}", first.from.0, first.from.1);
@@ -191,13 +192,26 @@ pub fn line(values: &[f64], top: f64, width: f32, height: f32) -> String {
 /// fades evenly from there to nothing at the bottom of the box.
 const TINT: f32 = 0.28;
 
-/// The tint under the line, as a picture ``width`` by ``height`` pixels:
-/// row after row from the top, four bytes a pixel (red, green, blue and
-/// opacity, the colour not yet multiplied by the opacity). Empty while
-/// there are fewer than two readings or no room to draw in.
-pub fn tint(values: &[f64], top: f64, width: u32, height: u32, rgb: [u8; 3]) -> Vec<u8> {
+/// The tint under the line, as a picture ``width`` by ``height`` real
+/// pixels at ``scale`` real pixels per logical pixel: row after row from
+/// the top, four bytes a pixel (red, green, blue and opacity, the colour
+/// not yet multiplied by the opacity). Empty while there are fewer than
+/// two readings or no room to draw in.
+pub fn tint(
+    values: &[f64],
+    top: f64,
+    width: u32,
+    height: u32,
+    scale: f32,
+    rgb: [u8; 3],
+) -> Vec<u8> {
     let (w, h) = (width as f32, height as f32);
-    let segments = monotone(&points(values, top, w, h));
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let segments = monotone(&points(values, top, w, h, PAD * scale));
     let (Some(first), Some(last)) = (segments.first(), segments.last()) else {
         return Vec::new();
     };
@@ -237,7 +251,7 @@ pub fn tint(values: &[f64], top: f64, width: u32, height: u32, rgb: [u8; 3]) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::{HISTORY, Scale, line, points, tint};
+    use super::{HISTORY, PAD, Scale, line, points, tint};
 
     #[test]
     fn a_fixed_scale_ignores_the_readings() {
@@ -254,7 +268,7 @@ mod tests {
 
     #[test]
     fn the_newest_reading_is_at_the_right_edge() {
-        let placed = points(&[0.0, 50.0, 100.0], 100.0, 118.0, 26.0);
+        let placed = points(&[0.0, 50.0, 100.0], 100.0, 118.0, 26.0, PAD);
         assert_eq!(placed.len(), 3);
         assert_eq!(placed[2].0, 118.0);
         // One step apart, as if the minute were full.
@@ -267,7 +281,7 @@ mod tests {
 
     #[test]
     fn readings_beyond_the_scale_stay_in_the_box() {
-        let placed = points(&[-5.0, 500.0, f64::NAN], 100.0, 100.0, 26.0);
+        let placed = points(&[-5.0, 500.0, f64::NAN], 100.0, 100.0, 26.0, PAD);
         assert!((placed[0].1 - 23.7).abs() < 0.01);
         assert!((placed[1].1 - 2.3).abs() < 0.01);
         assert!(placed[2].1.is_finite());
@@ -277,7 +291,7 @@ mod tests {
     fn nothing_is_drawn_for_fewer_than_two_readings() {
         assert_eq!(line(&[], 100.0, 100.0, 26.0), "");
         assert_eq!(line(&[5.0], 100.0, 100.0, 26.0), "");
-        assert!(tint(&[5.0], 100.0, 100, 26, [255, 0, 0]).is_empty());
+        assert!(tint(&[5.0], 100.0, 100, 26, 1.0, [255, 0, 0]).is_empty());
     }
 
     #[test]
@@ -306,7 +320,7 @@ mod tests {
     fn the_tint_lies_under_the_line_and_fades_downwards() {
         // A level line a quarter of the way down a 60 by 40 box.
         let (width, height) = (60, 40);
-        let picture = tint(&[75.0; 60], 100.0, width, height, [10, 20, 30]);
+        let picture = tint(&[75.0; 60], 100.0, width, height, 1.0, [10, 20, 30]);
         let opacity = |x: usize, y: usize| picture[(y * width as usize + x) * 4 + 3];
         // Nothing above the line.
         assert_eq!(opacity(30, 2), 0);
@@ -323,9 +337,20 @@ mod tests {
     #[test]
     fn the_tint_starts_where_the_readings_do() {
         // Half a minute of readings fill the right half of the box.
-        let picture = tint(&[50.0; 30], 100.0, 59, 20, [0, 0, 0]);
+        let picture = tint(&[50.0; 30], 100.0, 59, 20, 1.0, [0, 0, 0]);
         let opacity = |x: usize, y: usize| picture[(y * 59 + x) * 4 + 3];
         assert_eq!(opacity(10, 15), 0);
         assert!(opacity(45, 12) > 0);
+    }
+
+    #[test]
+    fn tint_scales_padding_to_match_line_on_dense_displays() {
+        // At 200% DPI a 26 logical px box is 52 real px high, and the 100% line
+        // sits at PAD * 2.0 = 4.6 real px from the top rather than 2.3.
+        let (width, height) = (120, 52);
+        let picture = tint(&[100.0; 60], 100.0, width, height, 2.0, [167, 139, 250]);
+        let opacity = |x: usize, y: usize| picture[(y * width as usize + x) * 4 + 3];
+        assert_eq!(opacity(60, 3), 0);
+        assert!(opacity(60, 5) > 0);
     }
 }

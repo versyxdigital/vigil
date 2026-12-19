@@ -606,6 +606,7 @@ fn listen(ui: &SettingsWindow, inner: &Rc<Inner>) {
                 && index < inner.checks.row_count()
             {
                 inner.checks.remove(index);
+                ui.invoke_forget_pointer();
                 let form = ui.global::<Form>();
                 form.set_checks_edits(form.get_checks_edits().wrapping_add(1));
             }

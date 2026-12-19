@@ -578,3 +578,22 @@ fn stretches_across_a_wide_window() {
     shown.save("compact-wide");
     assert_eq!(shown.frame.width, 860);
 }
+
+#[test]
+fn pointer_over_interactive_headings_sets_hand_cursor_state() {
+    let mut shown = Shown::of(without_a_list_by_gpu, 420, 752, 1.0, true);
+    assert!(!shown.ui.get_over_link());
+    // A disabled GPU heading does not ask for the pointing hand.
+    shown.point(GPU_HEADING.0, GPU_HEADING.1);
+    assert!(!shown.ui.get_over_link());
+    // An enabled sort heading does, and leaving clears it.
+    shown.point(MEMORY_HEADING.0, MEMORY_HEADING.1);
+    assert!(shown.ui.get_over_link());
+    shown.point(10.0, 10.0);
+    assert!(!shown.ui.get_over_link());
+    // Rebuilding the services list resets the hover count safely.
+    shown.point(MEMORY_HEADING.0, MEMORY_HEADING.1);
+    assert!(shown.ui.get_over_link());
+    shown.ui.invoke_forget_pointer();
+    assert!(!shown.ui.get_over_link());
+}

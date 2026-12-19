@@ -213,7 +213,7 @@ component Button inherits Rectangle {
     width: words.preferred-width;
     border-radius: 6px;
     border-width: 1px;
-    background: root.kind == 1 ? (root.lit ? Theme.primary-hover : Theme.accent).with-alpha(self.strength)
+    background: root.kind == 1 ? (root.lit ? Theme.primary-hover : Theme.primary).with-alpha(self.strength)
         : root.kind == 2 ? (root.lit ? Theme.crit.with-alpha(0.12) : transparent)
         : root.kind == 3 ? (root.lit ? Theme.hover : transparent)
         : root.lit ? Theme.hover : Theme.field;
@@ -601,6 +601,12 @@ component ServerPanel inherits Panel {
 
 component AccessPanel inherits Panel {
     property <ServerVerdict> verdict: Form.server-verdict(Form.scope, Form.custom, Form.port, Form.revision);
+    property <bool> custom-shown: Form.scope == 2;
+    changed custom-shown => {
+        if !self.custom-shown {
+            Pointer.over-text = 0;
+        }
+    }
     function save() {
         if self.verdict.savable && !Form.server-busy {
             Form.save-server();
@@ -1116,6 +1122,9 @@ component Fact inherits HorizontalLayout {
 
 component AboutPanel inherits Panel {
     property <bool> confirming;
+    changed confirming => {
+        Pointer.over-link = 0;
+    }
 
     title: "ABOUT";
     glyph: Icons.circle-info;
@@ -1303,6 +1312,10 @@ component SettingsBar inherits BarBack {
 
 component Tabs inherits Rectangle {
     in-out property <int> current;
+    changed current => {
+        Pointer.over-text = 0;
+        Pointer.over-link = 0;
+    }
 
     height: 30px;
     Rectangle {
@@ -1375,10 +1388,11 @@ export component SettingsWindow inherits Window {
     out property <length> caption-until: bar.caption-until;
     // The pointer is over somewhere to type.
     out property <bool> over-text: Pointer.over-text > 0;
-    // A field the pointer was over may have gone without the pointer
-    // leaving it; this starts the count again.
+    // A field or link the pointer was over may have gone without the
+    // pointer leaving it; this starts both counts again.
     public function forget-pointer() {
         Pointer.over-text = 0;
+        Pointer.over-link = 0;
     }
     // The pointer is over a link.
     out property <bool> over-link: Pointer.over-link > 0;

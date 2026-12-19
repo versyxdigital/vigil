@@ -1,10 +1,7 @@
 @import "variables";
 @import "~bootstrap/scss/bootstrap.scss";
 
-@import url("https://fonts.googleapis.com/css2?family=Lato:wght@200;300;400&family=Noto+Sans:wght@200;300;400&family=Nunito:wght@200;300;400&family=Open+Sans&family=Oxygen&display=swap");
-@import url("https://fonts.googleapis.com/css2?family=Exo+2:ital,wght@0,100..900;1,100..900&family=Orbitron:wght@400..900&display=swap");
-@import url('https://fonts.googleapis.com/css2?family=Ubuntu:ital,wght@0,300;0,400;0,500;0,700;1,300;1,400;1,500;1,700&display=swap');
-@import url('https://fonts.googleapis.com/css2?family=Montserrat:ital,wght@0,100..900;1,100..900&family=Ubuntu:ital,wght@0,300;0,400;0,500;0,700;1,300;1,400;1,500;1,700&display=swap');
+@import url("https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600;700&family=Lato:wght@300;400;700&family=Montserrat:wght@400;500;600;700&display=swap");
 
 @import "./dark.scss";
 
@@ -14,7 +11,7 @@ body {
 }
 
 body {
-  font-family: "Montserrat", "Open Sans", sans-serif;
+  font-family: "Montserrat", system-ui, sans-serif;
   background: var(--bg-page);
   color: var(--text-primary);
   position: relative;
@@ -160,10 +157,9 @@ h2.header {
   --fs-hero:    1.875rem;
 }
 
-/* SOC dashboard utility class: tabular Montserrat (or Exo 2) figures for
-   primary metrics that should feel "instrument cluster" technical. */
+/* Tabular Montserrat figures for primary metrics that update in place. */
 .metric-num {
-  font-family: "Montserrat", "Exo 2", monospace;
+  font-family: "Montserrat", system-ui, sans-serif;
   font-feature-settings: "tnum";
   font-variant-numeric: tabular-nums;
   letter-spacing: 0.01em;

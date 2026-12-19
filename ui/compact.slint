@@ -33,6 +33,12 @@ export global Charts {
     pure callback tint(/* series */ int, /* revision */ int, /* width */ length, /* height */ length, /* scale */ float, color) -> image;
 }
 
+// How many links or interactive text headings the pointer is over, so the
+// program can show the pointing hand on WM_SETCURSOR.
+global Pointer {
+    in-out property <int> over-link;
+}
+
 // ─── A card ───────────────────────────────────────────────────────────
 // One row of the dashboard: what it is on the left, how it has been
 // lately in the middle, what it reads now on the right.
@@ -338,6 +344,9 @@ component Services inherits Rectangle {
         Rectangle {
             height: 32px;
             head := TouchArea {
+                changed has-hover => {
+                    Pointer.over-link = max(0, Pointer.over-link + (self.has-hover ? 1 : -1));
+                }
                 clicked => {
                     root.open = !root.open;
                 }
@@ -441,6 +450,9 @@ component Services inherits Rectangle {
                 link := TouchArea {
                     horizontal-stretch: 1;
                     min-width: 0;
+                    changed has-hover => {
+                        Pointer.over-link = max(0, Pointer.over-link + (self.has-hover ? 1 : -1));
+                    }
                     clicked => {
                         Host.open-url(row.url);
                     }
@@ -532,6 +544,9 @@ component SortHeading inherits Rectangle {
     callback chosen();
     area := TouchArea {
         enabled: root.enabled;
+        changed has-hover => {
+            Pointer.over-link = max(0, Pointer.over-link + (self.has-hover ? 1 : -1));
+        }
         clicked => {
             root.chosen();
         }
@@ -569,6 +584,12 @@ component Processes inherits Rectangle {
     // How many lines to show until asked for them all.
     property <int> few: 5;
     property <[ProcessRow]> listed: self.sort == ProcessSort.gpu ? self.by-gpu : self.sort == ProcessSort.cpu && self.by-cpu.length > 0 ? self.by-cpu : self.by-memory;
+    property <bool> can-show-more: self.listed.length > self.few;
+    changed can-show-more => {
+        if !self.can-show-more {
+            Pointer.over-link = 0;
+        }
+    }
 
     border-radius: 9px;
     background: Theme.surface;
@@ -601,8 +622,11 @@ component Processes inherits Rectangle {
             Rectangle {
                 horizontal-stretch: 1;
             }
-            if root.listed.length > root.few: more := TouchArea {
+            if root.can-show-more: more := TouchArea {
                 width: more-words.preferred-width;
+                changed has-hover => {
+                    Pointer.over-link = max(0, Pointer.over-link + (self.has-hover ? 1 : -1));
+                }
                 clicked => {
                     root.show-all = !root.show-all;
                 }
@@ -709,13 +733,13 @@ component Processes inherits Rectangle {
                 alignment: end;
                 spacing: 3px;
                 Text {
-                    text: row.cpu;
+                    text: row.cpu == "" ? "–" : row.cpu;
                     font-family: Type.mono;
                     font-size: 11px;
                     color: Theme.text;
                     vertical-alignment: center;
                 }
-                VerticalLayout {
+                if row.cpu != "": VerticalLayout {
                     alignment: center;
                     padding-top: 1px;
                     Text {
@@ -738,7 +762,7 @@ component Processes inherits Rectangle {
                     color: Theme.text;
                     vertical-alignment: center;
                 }
-                VerticalLayout {
+                if row.gpu != "": VerticalLayout {
                     alignment: center;
                     padding-top: 1px;
                     Text {
@@ -953,6 +977,13 @@ export component CompactWindow inherits Window {
     // from the left it is bare (see TitleBar).
     out property <length> bar-height: bar.height;
     out property <length> caption-until: bar.caption-until;
+    // The pointer is over a link or interactive heading.
+    out property <bool> over-link: Pointer.over-link > 0;
+    // A row or heading the pointer was over may have gone without the
+    // pointer leaving it; this starts the count again.
+    public function forget-pointer() {
+        Pointer.over-link = 0;
+    }
 
     title: "Vigil";
     preferred-width: 420px;
@@ -1042,8 +1073,10 @@ export component CompactWindow inherits Window {
                 title: "NETWORK";
                 glyph: Icons.tower-broadcast;
                 sub: root.network-down;
+                sub-color: Theme.accent;
                 sub-2: " · ";
                 sub-3: root.network-up;
+                sub-3-color: Theme.comparison;
                 // Sent is drawn first and received over it, as on the web.
                 series: 4;
                 series-2: 3;

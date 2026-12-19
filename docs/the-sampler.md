@@ -14,11 +14,12 @@ primitives, see [runtime-semantics.md](./runtime-semantics.md).
 
 ```
 Sampler                       (start/stop wrapper, owned by Supervisor in supervisor.rs)
-├── period: watch::Sender<Duration>          (the tick, watched by the running loop)
-├── json: Arc<CachedJson>                    (three pre-serialized Bytes)
-├── readings: watch::Sender<Arc<Snapshot>>   (the newest Snapshot, for the compact window)
+├── period: watch::Sender<Duration>                  (the tick, watched by the running loop)
+├── usage_thresholds: watch::Sender<UsageThresholds> (current thresholds, stamped on each Snapshot)
+├── json: Arc<CachedJson>                            (three pre-serialized Bytes)
+├── readings: watch::Sender<Arc<Snapshot>>           (the newest Snapshot, for the compact window)
 ├── stop: Arc<Notify>
-└── handle: Option<JoinHandle<()>>           (the tick task)
+└── handle: Option<JoinHandle<()>>                   (the tick task)
 ```
 
 [sampler.rs](../src/sampler.rs).

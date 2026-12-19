@@ -191,6 +191,7 @@ pub fn draw_from(ui: &CompactWindow, history: &Rc<RefCell<History>>) {
                 history.top(series),
                 width,
                 height,
+                scale,
                 [color.red(), color.green(), color.blue()],
             );
             if picture.is_empty() {
@@ -265,11 +266,14 @@ pub fn show(ui: &CompactWindow, snapshot: &Snapshot) {
     ui.set_network_down(format!("↓ {}", rate(snapshot.network.rx_bytes_per_sec as f64)).into());
     ui.set_network_up(format!("↑ {}", rate(snapshot.network.tx_bytes_per_sec as f64)).into());
 
-    ui.set_processes_gpu(
-        snapshot.processes.iter().any(|p| p.gpu.is_some())
-            || snapshot.processes_by_cpu.iter().any(|p| p.gpu.is_some()),
-    );
+    let had_gpu_column = ui.get_processes_gpu();
+    let had_gpu_list = ui.get_processes_by_gpu().row_count() > 0;
+    let has_gpu_column = snapshot.processes.iter().any(|p| p.gpu.is_some())
+        || snapshot.processes_by_cpu.iter().any(|p| p.gpu.is_some())
+        || snapshot.processes_by_gpu.iter().any(|p| p.gpu.is_some());
+    ui.set_processes_gpu(has_gpu_column);
     let (by_cpu, by_gpu, by_memory) = process_rows(snapshot);
+    let has_gpu_list = !by_gpu.is_empty();
     if let Some(rows) = changed(&ui.get_processes_by_cpu(), by_cpu) {
         ui.set_processes_by_cpu(rows);
     }
@@ -278,6 +282,11 @@ pub fn show(ui: &CompactWindow, snapshot: &Snapshot) {
     }
     if let Some(rows) = changed(&ui.get_processes_by_memory(), by_memory) {
         ui.set_processes_by_memory(rows);
+    }
+    if had_gpu_column != has_gpu_column || had_gpu_list != has_gpu_list {
+        // The GPU sort heading may have disappeared or become disabled under
+        // the pointer without sending a hover exit.
+        ui.invoke_forget_pointer();
     }
 }
 
@@ -427,6 +436,9 @@ pub fn show_services(ui: &CompactWindow, probes: &[ProbeResult]) {
     ui.set_services_label(label.into());
     if let Some(rows) = changed(&ui.get_services(), rows) {
         ui.set_services(rows);
+        // Service links are rebuilt with the model, so any link that was under
+        // the pointer may have gone without sending a hover exit.
+        ui.invoke_forget_pointer();
     }
 }
 
@@ -491,24 +503,33 @@ fn overall(rows: &[ServiceRow]) -> (i32, String) {
 /// machine, the scale the CPU card uses.
 fn process_rows(snapshot: &Snapshot) -> (Vec<ProcessRow>, Vec<ProcessRow>, Vec<ProcessRow>) {
     let cores = f64::from(snapshot.cpu.cores.max(1));
+    let finite = |value: f64| value.is_finite().then_some(value);
     let row = |name: &str, cpu: f64, gpu: Option<f64>, mem: f64, amount: f64, most: f64| {
         let (mem, mem_unit) = process_memory(mem);
+        let share = if amount.is_finite() && most.is_finite() && most > 0.0 {
+            (amount / most * 100.0).clamp(2.0, 100.0) as f32
+        } else {
+            2.0
+        };
         ProcessRow {
             name: name.to_uppercase().into(),
-            share: (amount / most * 100.0).clamp(2.0, 100.0) as f32,
-            cpu: format!("{:.1}", cpu / cores).into(),
+            share,
+            cpu: finite(cpu / cores)
+                .map(|value| format!("{value:.1}"))
+                .unwrap_or_default()
+                .into(),
             gpu: gpu
-                .map(|gpu| format!("{gpu:.1}"))
+                .and_then(finite)
+                .map(|value| format!("{value:.1}"))
                 .unwrap_or_default()
                 .into(),
             mem: mem.into(),
             mem_unit: mem_unit.into(),
         }
     };
-    let most_cpu = snapshot
-        .processes_by_cpu
-        .iter()
-        .fold(1.0_f64, |most, p| most.max(p.cpu / cores));
+    let most_cpu = snapshot.processes_by_cpu.iter().fold(1.0_f64, |most, p| {
+        most.max(finite(p.cpu / cores).unwrap_or(0.0))
+    });
     let by_cpu = snapshot
         .processes_by_cpu
         .iter()
@@ -516,22 +537,21 @@ fn process_rows(snapshot: &Snapshot) -> (Vec<ProcessRow>, Vec<ProcessRow>, Vec<P
         .collect();
     // Against a whole percent at least, so a card nobody is using
     // doesn't fill every bar.
-    let most_gpu = snapshot
-        .processes_by_gpu
-        .iter()
-        .fold(1.0_f64, |most, p| most.max(p.gpu.unwrap_or(0.0)));
+    let most_gpu = snapshot.processes_by_gpu.iter().fold(1.0_f64, |most, p| {
+        most.max(p.gpu.and_then(finite).unwrap_or(0.0))
+    });
     let by_gpu = snapshot
         .processes_by_gpu
         .iter()
         .map(|p| {
-            let amount = p.gpu.unwrap_or(0.0);
+            let amount = p.gpu.and_then(finite).unwrap_or(0.0);
             row(&p.name, p.cpu, p.gpu, p.mem, amount, most_gpu)
         })
         .collect();
     let most_memory = snapshot
         .processes
         .iter()
-        .fold(0.001_f64, |most, p| most.max(p.mem));
+        .fold(0.001_f64, |most, p| most.max(finite(p.mem).unwrap_or(0.0)));
     let by_memory = snapshot
         .processes
         .iter()
@@ -1131,5 +1151,35 @@ mod tests {
         history.remember(&snapshot);
         assert_eq!(history.top(Series::Sent), history.top(Series::Received));
         assert_eq!(history.top(Series::Sent), 1_000_000.0 * 1.15);
+    }
+
+    #[test]
+    fn non_finite_process_figures_stay_clean() {
+        let mut snapshot = Snapshot::default();
+        snapshot.cpu.cores = 4;
+        snapshot.processes_by_cpu.push(ProcessCpu {
+            pid: 1,
+            name: "glitch".into(),
+            username: "chris".into(),
+            cpu: f64::NAN,
+            mem: f64::INFINITY,
+            gpu: Some(f64::NAN),
+        });
+        snapshot.processes_by_gpu.push(Process {
+            pid: 2,
+            name: "game".into(),
+            username: "chris".into(),
+            cpu: 40.0,
+            mem: 512.0,
+            gpu: Some(64.2),
+        });
+        let (by_cpu, by_gpu, _) = process_rows(&snapshot);
+        assert_eq!(by_cpu[0].cpu, "");
+        assert_eq!(by_cpu[0].gpu, "");
+        assert_eq!(by_cpu[0].mem, "–");
+        assert_eq!(by_cpu[0].mem_unit, "");
+        assert_eq!(by_cpu[0].share, 2.0);
+        assert_eq!(by_gpu[0].cpu, "10.0");
+        assert_eq!(by_gpu[0].gpu, "64.2");
     }
 }

@@ -24,6 +24,7 @@ describe("UsageDetail", () => {
     expect(testSubject.props()).toEqual(testProps);
     const text = testSubject.text();
     expect(text).toContain(`${testProps.detail.percent}%`);
+    expect(text).toContain("UTILISATION");
     expect(text).toContain("FREE50.00 GiB");
     expect(text).toContain("TOTAL100.00 GiB");
   });

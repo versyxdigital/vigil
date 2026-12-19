@@ -21,8 +21,9 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, PostMessageW, SW_MINIMIZE, SetTimer, ShowWindow, WM_APP, WM_CLOSE,
-    WM_DPICHANGED, WM_SIZE, WM_TIMER, WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW,
+    DefWindowProcW, HTCLIENT, IDC_HAND, LoadCursorW, PostMessageW, SW_MINIMIZE, SetCursor,
+    SetTimer, ShowWindow, WM_APP, WM_CLOSE, WM_DPICHANGED, WM_SETCURSOR, WM_SIZE, WM_TIMER,
+    WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW,
 };
 
 use super::view::{self, History};
@@ -137,6 +138,9 @@ struct Open {
     report: std_mpsc::Sender<Vec<ProbeResult>>,
     /// Whether a run of checks is out, so a slow one isn't doubled up.
     checking: Cell<bool>,
+    /// Whether readings arrived while the window was minimised and still need
+    /// to be painted on restore.
+    stale: Cell<bool>,
     /// The address a pressed link wants opened (see ``Ask::Link``).
     link: Rc<RefCell<Option<String>>>,
 }
@@ -220,6 +224,7 @@ fn raise(feed: &Feed, look: WindowLook, place: Option<WindowPlace>) -> Result<Rc
         checked,
         report,
         checking: Cell::new(false),
+        stale: Cell::new(false),
         link,
     });
     OPEN.set(Some(open.clone()));
@@ -362,12 +367,15 @@ impl Open {
     fn take_readings(&self) {
         let readings = self.feed.readings.borrow().clone();
         self.history.borrow_mut().remember(&readings);
-        if !self.shell.minimized() {
+        if self.shell.minimized() {
+            self.stale.set(true);
+        } else {
             self.show_readings(&readings);
         }
     }
 
     fn show_readings(&self, readings: &Snapshot) {
+        self.stale.set(false);
         view::show(&self.ui, readings);
         view::redraw_sparklines(&self.ui);
     }
@@ -453,8 +461,10 @@ unsafe extern "system" fn window_proc(
                 if open.shell.sized(wparam) {
                     open.fit();
                     if was {
-                        let readings = open.feed.readings.borrow().clone();
-                        open.show_readings(&readings);
+                        if open.ui.get_live() || open.stale.get() {
+                            let readings = open.feed.readings.borrow().clone();
+                            open.show_readings(&readings);
+                        }
                         open.check_services();
                     }
                 }
@@ -464,6 +474,11 @@ unsafe extern "system" fn window_proc(
                 frame::follow_scaling(hwnd, lparam);
                 open.fit();
                 0
+            }
+            // Over a link or interactive heading, the pointer is the hand.
+            WM_SETCURSOR if (lparam & 0xffff) as u32 == HTCLIENT && open.ui.get_over_link() => {
+                SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_HAND));
+                1
             }
             WM_TIMER => {
                 match wparam {
