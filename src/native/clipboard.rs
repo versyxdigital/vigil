@@ -11,8 +11,9 @@ mod kept {
         static TEXT: RefCell<Option<String>> = const { RefCell::new(None) };
     }
 
-    pub fn set(text: &str) {
+    pub fn set(text: &str) -> Result<(), String> {
         TEXT.set(Some(text.to_string()));
+        Ok(())
     }
 
     pub fn get() -> Option<String> {
@@ -66,13 +67,13 @@ mod system {
         }
     }
 
-    pub fn set(text: &str) {
+    pub fn set(text: &str) -> Result<(), String> {
         let units: Vec<u16> = text.encode_utf16().chain([0]).collect();
         let Some(bytes) = units.len().checked_mul(size_of::<u16>()) else {
-            return;
+            return Err("Text is too large for the clipboard.".into());
         };
         let Some(_opened) = Opened::new() else {
-            return;
+            return Err("Couldn't open the Windows clipboard.".into());
         };
         // SAFETY: the block is allocated with room for every unit, filled
         // while locked, and handed to the clipboard, which then owns it.
@@ -81,19 +82,21 @@ mod system {
             EmptyClipboard();
             let block = GlobalAlloc(GMEM_MOVEABLE, bytes);
             if block.is_null() {
-                return;
+                return Err("Couldn't allocate memory for the clipboard.".into());
             }
             let to = GlobalLock(block).cast::<u16>();
             if to.is_null() {
                 GlobalFree(block);
-                return;
+                return Err("Couldn't lock clipboard memory.".into());
             }
             std::ptr::copy_nonoverlapping(units.as_ptr(), to, units.len());
             GlobalUnlock(block);
             if SetClipboardData(UNICODE_TEXT, block as HANDLE).is_null() {
                 GlobalFree(block);
+                return Err("Couldn't write to the Windows clipboard.".into());
             }
         }
+        Ok(())
     }
 
     pub fn get() -> Option<String> {

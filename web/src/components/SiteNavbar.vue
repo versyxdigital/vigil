@@ -1,20 +1,191 @@
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { config } from "@/config";
 import { useThemeStore } from "@/stores/theme";
 import { useSystemStore } from "@/stores/system";
 import { useControlStore } from "@/stores/control";
+import { useAuthStore } from "@/stores/auth";
 import { useWindowFrame } from "@/composables/useWindowFrame";
 import { useCompactLayout } from "@/composables/useCompactLayout";
 import type { ConnectionStatus } from "@/interfaces/types/ConnectionTypes";
+import type { ServiceState } from "@/composables/useProbes";
+import type { Incident } from "@/composables/useEvents";
+import { buildDiagnosticsJson, buildDiagnosticsMarkdown } from "@/utilities/diagnostics";
 import PageHeader from "@/components/PageHeader.vue";
 import SiteLogo from "@/components/SiteLogo.vue";
 
 const theme = useThemeStore();
 const system = useSystemStore();
 const control = useControlStore();
+const auth = useAuthStore();
 const frame = useWindowFrame();
 const { compact } = useCompactLayout();
+
+const exportOpen = ref(false);
+const exportCopied = ref(false);
+const exportBusy = ref(false);
+let copiedTimer: ReturnType<typeof setTimeout> | null = null;
+
+const canExport = computed(() => Boolean(system.data?.cpu) && !auth.locked);
+
+function closeExportOnOutsideClick(event: MouseEvent) {
+  if (!exportOpen.value) return;
+  const target = event.target as Element | null;
+  if (!target?.closest(".export-wrap")) exportOpen.value = false;
+}
+
+function closeExportOnEscape(event: KeyboardEvent) {
+  if (event.key === "Escape") exportOpen.value = false;
+}
+
+onMounted(() => {
+  document.addEventListener("click", closeExportOnOutsideClick);
+  document.addEventListener("keydown", closeExportOnEscape);
+});
+
+onBeforeUnmount(() => {
+  document.removeEventListener("click", closeExportOnOutsideClick);
+  document.removeEventListener("keydown", closeExportOnEscape);
+  if (copiedTimer !== null) clearTimeout(copiedTimer);
+});
+
+async function fetchSnapshotExtras(): Promise<{
+  probes: ServiceState[];
+  incidents: Incident[];
+  unauthorized: boolean;
+}> {
+  const base = config.api.urls.http.replace(/\/$/, "");
+  const slowMs = config.services.thresholds.slow;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 1500);
+  try {
+    const [probesRes, eventsRes] = await Promise.allSettled([
+      fetch(`${base}/probes`, { cache: "no-store", credentials: "same-origin", signal: controller.signal }),
+      fetch(`${base}/events?limit=20`, { cache: "no-store", credentials: "same-origin", signal: controller.signal }),
+    ]);
+    if (
+      (probesRes.status === "fulfilled" && probesRes.value.status === 401) ||
+      (eventsRes.status === "fulfilled" && eventsRes.value.status === 401)
+    ) {
+      auth.requireAuth();
+      return { probes: [], incidents: [], unauthorized: true };
+    }
+    let probes: ServiceState[] = [];
+    if (probesRes.status === "fulfilled" && probesRes.value.ok) {
+      const body = (await probesRes.value.json()) as {
+        probes?: Array<{
+          name: string;
+          url: string;
+          ok: boolean;
+          status_code: number | null;
+          latency_ms: number;
+          error: string | null;
+          tls_expiry_days?: number | null;
+          uptime_percent?: number | null;
+          history_ms?: Array<number | null>;
+        }>;
+      };
+      if (Array.isArray(body.probes)) {
+        probes = body.probes.map((p) => ({
+          name: p.name,
+          url: p.url,
+          status: !p.ok ? "offline" : p.latency_ms >= slowMs ? "slow" : "online",
+          latency: p.latency_ms,
+          statusCode: p.status_code,
+          error: p.error,
+          checkedAt: Date.now(),
+          tlsExpiryDays: typeof p.tls_expiry_days === "number" ? p.tls_expiry_days : null,
+          uptimePercent: typeof p.uptime_percent === "number" ? p.uptime_percent : null,
+          historyMs: Array.isArray(p.history_ms) ? p.history_ms : [],
+        }));
+      }
+    }
+    let incidents: Incident[] = [];
+    if (eventsRes.status === "fulfilled" && eventsRes.value.ok) {
+      const body = (await eventsRes.value.json()) as { events?: Incident[] };
+      if (Array.isArray(body.events)) incidents = body.events;
+    }
+    return { probes, incidents, unauthorized: false };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function copyDiagnosticsMarkdown() {
+  if (exportBusy.value || !canExport.value) return;
+  exportBusy.value = true;
+  exportOpen.value = false;
+  try {
+    const { probes, incidents, unauthorized } = await fetchSnapshotExtras();
+    if (unauthorized) return;
+    const md = buildDiagnosticsMarkdown({
+      system: system.data,
+      realtime: system.realtime,
+      live: system.live,
+      probes,
+      incidents,
+      version: control.status?.version,
+      generatedAt: new Date().toISOString(),
+    });
+    let ok = false;
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(md);
+      ok = true;
+    } else {
+      const ta = document.createElement("textarea");
+      ta.value = md;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      ok = document.execCommand("copy");
+      document.body.removeChild(ta);
+    }
+    if (ok) {
+      exportCopied.value = true;
+      if (copiedTimer !== null) clearTimeout(copiedTimer);
+      copiedTimer = setTimeout(() => {
+        exportCopied.value = false;
+      }, 2000);
+    }
+  } catch {
+    // Clipboard denied or unavailable; fail silently without disrupting live UI.
+  } finally {
+    exportBusy.value = false;
+  }
+}
+
+async function downloadDiagnosticsJson() {
+  if (exportBusy.value || !canExport.value) return;
+  exportBusy.value = true;
+  exportOpen.value = false;
+  try {
+    const { probes, incidents, unauthorized } = await fetchSnapshotExtras();
+    if (unauthorized) return;
+    const now = new Date();
+    const payload = buildDiagnosticsJson({
+      system: system.data,
+      realtime: system.realtime,
+      live: system.live,
+      probes,
+      incidents,
+      version: control.status?.version,
+      generatedAt: now.toISOString(),
+    });
+    const stamp = now.toISOString().replace(/[-:]/g, "").replace(/\..+$/, "").replace("T", "-");
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `vigil-diagnostics-${stamp}.json`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  } finally {
+    exportBusy.value = false;
+  }
+}
 
 // What the status chip says for each state of the dashboard's data.
 const pollSeconds = config.services.pollInterval / 1000;
@@ -38,7 +209,7 @@ const STATUS: Record<ConnectionStatus, { text: string; title: string }> = {
 function barPressed(event: MouseEvent) {
   if (!frame.framed.value || event.button !== 0) return;
   const target = event.target as Element | null;
-  if (target?.closest("a, button, input, label, .window-buttons, .resize-edge")) return;
+  if (target?.closest("a, button, input, label, .export-wrap, .window-buttons, .resize-edge")) return;
   frame.ask(event.detail === 2 ? "maximize" : "drag");
 }
 const node = computed(() => {
@@ -102,6 +273,59 @@ const node = computed(() => {
           </span>
 
           <span class="control-divider" aria-hidden="true"></span>
+
+          <!-- Diagnostics export (hidden in compact narrow frame) -->
+          <div
+            v-if="!compact && $route.name !== 'settings' && canExport"
+            class="export-wrap"
+          >
+            <button
+              type="button"
+              class="nav-button"
+              :class="{ 'is-copied': exportCopied }"
+              :title="exportCopied ? 'Diagnostics copied' : 'Export diagnostics'"
+              aria-label="Export diagnostics"
+              :aria-expanded="exportOpen"
+              :disabled="exportBusy"
+              @click.stop="exportOpen = !exportOpen"
+            >
+              <font-awesome-icon
+                :icon="exportCopied ? 'fa-solid fa-check' : 'fa-solid fa-clipboard'"
+              />
+            </button>
+            <div v-if="exportOpen" class="export-menu" role="menu">
+              <button
+                type="button"
+                class="export-item"
+                role="menuitem"
+                @click="copyDiagnosticsMarkdown"
+              >
+                <font-awesome-icon icon="fa-solid fa-copy" />
+                <span>Copy Markdown</span>
+              </button>
+              <button
+                type="button"
+                class="export-item"
+                role="menuitem"
+                @click="downloadDiagnosticsJson"
+              >
+                <font-awesome-icon icon="fa-solid fa-download" />
+                <span>Download JSON</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- Sign out (shown only on remote sessions protected by api_token) -->
+          <button
+            v-if="auth.required && auth.authenticated && !frame.framed.value"
+            type="button"
+            class="nav-button"
+            title="Sign out"
+            aria-label="Sign out"
+            @click="auth.logout()"
+          >
+            <font-awesome-icon icon="fa-solid fa-right-from-bracket" />
+          </button>
 
           <!-- Settings: in the full dashboard's window, where it is a
                window of its own that the collector opens. -->
@@ -344,6 +568,50 @@ button.nav-button {
   color: #ffffff;
   background: var(--chrome-edge);
   border-color: var(--chrome-accent);
+}
+.nav-button.is-copied {
+  color: #34d399;
+  border-color: #34d399;
+}
+
+.export-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+.export-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 1080;
+  min-width: 162px;
+  padding: 4px;
+  border-radius: 8px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.35);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.export-item {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  width: 100%;
+  padding: 0.45rem 0.65rem;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: var(--fs-caption);
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+}
+.export-item:hover {
+  background: var(--bg-hover);
+  color: var(--accent-ink);
 }
 
 /* ---------- Title bar of the full dashboard's window ---------- */

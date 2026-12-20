@@ -3,11 +3,32 @@
 // opened for development with VIGIL_CONTROL_PORT and VIGIL_CONTROL_TOKEN
 // (see src/server/control.rs in the collector).
 
-import type { UsageThresholds } from "@/utilities/usage";
+import type { UsageThresholds, WarningThresholds } from "@/utilities/usage";
 
 export interface Probe {
   name: string;
   url: string;
+}
+
+export interface TempThresholds {
+  cpu: WarningThresholds;
+  gpu: WarningThresholds;
+  disk: WarningThresholds;
+}
+
+export interface AlertSettings {
+  enabled: boolean;
+  desktop_notifications: boolean;
+  sustain_seconds: number;
+  cooldown_seconds: number;
+  webhook_url: string;
+  webhook_format: string;
+}
+
+export interface TestAlertRequest {
+  desktop_notifications?: boolean;
+  webhook_url?: string;
+  webhook_format?: string;
 }
 
 /** The settings file, key for key. */
@@ -21,6 +42,16 @@ export interface Settings {
   probes: Probe[];
   probe_timeout: number;
   usage_thresholds?: UsageThresholds;
+  temp_thresholds?: TempThresholds;
+  alerts?: AlertSettings;
+  api_token?: string;
+}
+
+export interface Footprint {
+  last_tick_ms: number;
+  avg_tick_ms: number;
+  rss_mib: number;
+  cpu_percent: number;
 }
 
 export interface ControlStatus {
@@ -44,6 +75,8 @@ export interface ControlStatus {
   paths: { settings: string; log: string };
   /** RUST_LOG is set, so the log level setting has no effect. */
   log_level_locked: boolean;
+  /** Vigil's own sampler tick duration and process memory/CPU footprint. */
+  footprint?: Footprint;
 }
 
 export interface LogLine {

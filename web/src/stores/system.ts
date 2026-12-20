@@ -1,4 +1,8 @@
-import type { SystemResponse, RealtimeSystemResponse } from "@/interfaces/SystemResponse";
+import type {
+  HistoryResponse,
+  RealtimeSystemResponse,
+  SystemResponse,
+} from "@/interfaces/SystemResponse";
 import type {
   ConnectionStatus,
   ConnectionTypes,
@@ -8,12 +12,16 @@ import type { ProcessMetric } from "@/interfaces/types/SystemTypes";
 import { markRaw } from "vue";
 import { defineStore } from "pinia";
 import { useLoadingStore } from "./loading";
+import { useAuthStore } from "./auth";
 import { config } from "@/config";
 import { diskThroughput, shownDisks } from "@/utilities/hardware";
 
 /** How many readings the compact layout's sparklines keep: a minute's
  *  worth at the collector's usual one a second. */
 export const HISTORY_LENGTH = 60;
+/** How many readings the full dashboard's line charts keep: 15 minutes
+ *  at the default 1 s push interval, matching the collector's ring buffer. */
+export const LONG_HISTORY_LENGTH = 900;
 
 /** How long the live feed waits before it is tried again, after it failed
  *  or was lost. Each failed try doubles the wait, up to the longest, and
@@ -33,9 +41,15 @@ export const QUIET_SHORTEST_MS = 10_000;
 /** How many of the latest gaps between frames are weighed. */
 const GAPS_WEIGHED = 3;
 
-function remember(series: number[], value: number) {
+function remember(series: number[], value: number, cap = HISTORY_LENGTH) {
   series.push(Number.isFinite(value) ? value : 0);
-  if (series.length > HISTORY_LENGTH) series.splice(0, series.length - HISTORY_LENGTH);
+  if (series.length > cap) series.splice(0, series.length - cap);
+}
+
+function tailFinite(source: Array<number | null | undefined> | undefined, cap: number): number[] {
+  if (!Array.isArray(source) || source.length === 0) return [];
+  const slice = source.length > cap ? source.slice(source.length - cap) : source;
+  return slice.map((value) => (typeof value === "number" && Number.isFinite(value) ? value : 0));
 }
 
 /** While the dashboard has had no data yet, says on the loading overlay
@@ -54,13 +68,26 @@ function unreachable() {
   if (!loader.loaded) loader.setError("Unable to reach the system monitor. Trying again...");
 }
 
+function isUnauthorized(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    (error as { response?: { status?: number } }).response?.status === 401
+  );
+}
+
 /** Asks the collector for the one-time id that opens the live feed
  *  (POST /worker). Throws if there is no such answer. */
 async function newWorker(): Promise<string> {
   const response = await fetch(config.api.urls.worker, {
     method: "POST",
+    credentials: "same-origin",
     body: JSON.stringify({ connection: "monitor" }),
   });
+  if (response.status === 401) {
+    useAuthStore().requireAuth();
+    throw new Error("auth required");
+  }
   if (!response.ok) throw new Error(`POST /worker answered ${response.status}`);
   const worker = await response.json();
   if (typeof worker?.id !== "string" || worker.id === "") {
@@ -86,6 +113,7 @@ export const useSystemStore = defineStore("system", {
         cores: 0,
       },
       gpu: null,
+      gpus: [],
       mem: {
         total: 0,
         used: 0,
@@ -103,6 +131,9 @@ export const useSystemStore = defineStore("system", {
         rx_bytes_per_sec: 0,
         tx_bytes_per_sec: 0,
       },
+      network_interfaces: [],
+      pressure: null,
+      battery: null,
       disk_io: {
         read_bytes_per_sec: 0,
         write_bytes_per_sec: 0,
@@ -126,6 +157,24 @@ export const useSystemStore = defineStore("system", {
       rx: [] as number[],
       tx: [] as number[],
     },
+    // Up to 15 minutes of timestamped readings for hydrating and zooming
+    // the full dashboard's live charts. Kept non-reactive via markRaw so
+    // per-tick appends allocate zero reactive proxy/computed work.
+    longHistory: markRaw({
+      tsMs: [] as number[],
+      cpu: [] as number[],
+      memUsed: [] as number[],
+      diskRead: [] as number[],
+      diskWrite: [] as number[],
+      rx: [] as number[],
+      tx: [] as number[],
+    }),
+    // Bumped each time ``seedHistory`` hydrates from ``GET /history`` so
+    // live charts re-seed once without rebuilding on every live tick.
+    historySeeded: 0,
+    // Whether history has been hydrated for the current live session so
+    // repeated reconnect retries do not re-fetch /history while offline.
+    historyHydrated: false,
     // The live feed's socket, while there is one.
     connection: <WebSocket | null>null,
     // The mode chosen with the navbar's switch: "websocket" (live) or
@@ -175,6 +224,7 @@ export const useSystemStore = defineStore("system", {
      * ``config.services.pollInterval``.
      */
     connect({ websocket }: { websocket: boolean }) {
+      if (useAuthStore().locked) return;
       const type: ConnectionTypes = websocket ? "websocket" : "http";
       if (this.running && this.connectionType === type) return;
       this.stop();
@@ -206,6 +256,7 @@ export const useSystemStore = defineStore("system", {
       this.feedEnded();
       this.frameGaps = [];
       this.failed = false;
+      this.historyHydrated = false;
     },
     /** Static mode: reads /system now, and again every ``interval``. */
     startPollingApi(interval: number = config.services.pollInterval) {
@@ -224,16 +275,115 @@ export const useSystemStore = defineStore("system", {
       try {
         const { data } = await this.http.get<SystemResponse>("system");
         return data;
-      } catch {
+      } catch (error) {
+        if (isUnauthorized(error)) useAuthStore().requireAuth();
         return null;
       }
     },
+    /** Reads /history to hydrate sparklines and live charts. Null on older
+     *  collectors or transient failures. */
+    async readHistory(points: number = LONG_HISTORY_LENGTH): Promise<HistoryResponse | null> {
+      try {
+        const { data } = await this.http.get<HistoryResponse>("history", { params: { points } });
+        if (!data || !data.points || !Array.isArray(data.points.ts_ms)) return null;
+        return data;
+      } catch (error) {
+        if (isUnauthorized(error)) useAuthStore().requireAuth();
+        return null;
+      }
+    },
+    async hydrateHistory(attempt: number) {
+      const payload = await this.readHistory();
+      if (attempt !== this.attempt || !payload || payload.points.ts_ms.length === 0) return;
+      this.seedHistory(payload);
+    },
+    /** Hydrates the sparkline and long-range chart buffers from /history,
+     *  shifting collector timestamps into browser wall-clock time and keeping
+     *  any fresher live frames that arrived while the request was in flight. */
+    seedHistory(payload: HistoryResponse) {
+      const p = payload.points;
+      if (!p || !Array.isArray(p.ts_ms) || p.ts_ms.length === 0) return;
+
+      const rawTs = tailFinite(p.ts_ms, LONG_HISTORY_LENGTH);
+      const len = rawTs.length;
+      const now = Date.now();
+      const serverNow =
+        typeof payload.now_ms === "number" && Number.isFinite(payload.now_ms) && payload.now_ms > 0
+          ? payload.now_ms
+          : rawTs[len - 1];
+      const offset = now - serverNow;
+      const tsMs = rawTs.map((t) => Math.round(t + offset));
+      const align = (src: Array<number | null | undefined> | undefined): number[] => {
+        const values = tailFinite(src, len);
+        while (values.length < len) values.unshift(0);
+        return values;
+      };
+
+      const cpu = align(p.cpu);
+      const gpu = align(p.gpu);
+      const memPercent = align(p.mem_percent);
+      const memUsed = align(p.mem_used);
+      const diskRead = align(p.disk_read);
+      const diskWrite = align(p.disk_write);
+      const rx = align(p.rx);
+      const tx = align(p.tx);
+
+      // Preserve any fresher live frames that arrived while /history was in flight.
+      const prev = this.longHistory;
+      const lastSeededTs = tsMs[tsMs.length - 1] ?? 0;
+      for (let i = 0; i < prev.tsMs.length; i++) {
+        if (prev.tsMs[i] > lastSeededTs) {
+          remember(tsMs, prev.tsMs[i], LONG_HISTORY_LENGTH);
+          remember(cpu, prev.cpu[i] ?? 0, LONG_HISTORY_LENGTH);
+          remember(memUsed, prev.memUsed[i] ?? 0, LONG_HISTORY_LENGTH);
+          remember(diskRead, prev.diskRead[i] ?? 0, LONG_HISTORY_LENGTH);
+          remember(diskWrite, prev.diskWrite[i] ?? 0, LONG_HISTORY_LENGTH);
+          remember(rx, prev.rx[i] ?? 0, LONG_HISTORY_LENGTH);
+          remember(tx, prev.tx[i] ?? 0, LONG_HISTORY_LENGTH);
+        }
+      }
+
+      this.longHistory = markRaw({
+        tsMs,
+        cpu,
+        memUsed,
+        diskRead,
+        diskWrite,
+        rx,
+        tx,
+      });
+
+      const short = (arr: number[]) =>
+        arr.length > HISTORY_LENGTH ? arr.slice(arr.length - HISTORY_LENGTH) : [...arr];
+      const diskIoAll = diskRead.map((r, idx) => r + (diskWrite[idx] ?? 0));
+      const disks: Record<string, number[]> = {};
+      if (p.disks && typeof p.disks === "object") {
+        for (const [mount, series] of Object.entries(p.disks)) {
+          disks[mount] = tailFinite(series, HISTORY_LENGTH);
+        }
+      }
+
+      this.history = {
+        cpu: short(cpu),
+        gpu: short(gpu),
+        mem: short(memPercent),
+        diskIo: short(diskIoAll),
+        disks,
+        rx: short(rx),
+        tx: short(tx),
+      };
+      this.historyHydrated = true;
+      this.historySeeded++;
+    },
     /** One read of /system in static mode. */
     async readStatic(attempt: number) {
+      const auth = useAuthStore();
+      if (auth.locked) return;
       const loader = useLoadingStore();
       if (!loader.loaded && !loader.error) loader.setMessage("Connecting to system monitor...");
       const data = await this.readSystem();
       if (attempt !== this.attempt) return;
+      if (auth.locked) return;
       this.failed = data === null;
       if (data === null) return unreachable();
       this.staticUpdate(data);
@@ -241,10 +391,13 @@ export const useSystemStore = defineStore("system", {
     },
     /** One try at the live feed: /system, then a worker id, then the socket. */
     async tryLive(attempt: number) {
+      const auth = useAuthStore();
+      if (auth.locked) return;
       const loader = useLoadingStore();
       if (!loader.loaded && !loader.error) loader.setMessage("Connecting to system monitor...");
       const data = await this.readSystem();
       if (attempt !== this.attempt) return;
+      if (auth.locked) return;
       if (data === null) {
         unreachable();
         return this.retryLive();
@@ -257,16 +410,18 @@ export const useSystemStore = defineStore("system", {
         id = await newWorker();
       } catch (error) {
         if (attempt !== this.attempt) return;
+        if (auth.locked) return;
         console.log({ error });
         // The snapshot just read is shown while the feed is tried again.
         loader.toggle(true);
         return this.retryLive();
       }
       if (attempt !== this.attempt) return;
-      this.openSocket(id);
+      this.openSocket(id, attempt);
     },
     /** Opens the live feed with the worker id given and follows it. */
-    openSocket(id: string) {
+    openSocket(id: string, attempt?: number) {
+      const activeAttempt = attempt ?? this.attempt;
       const loader = useLoadingStore();
       let socket: WebSocket;
       try {
@@ -282,6 +437,11 @@ export const useSystemStore = defineStore("system", {
 
       socket.onopen = () => {
         progress("Websocket connected, loading dashboard...");
+        // Hydrate history once per live connection (or after an outage),
+        // never on repeated failed retry attempts.
+        if (!this.historyHydrated) {
+          void this.hydrateHistory(activeAttempt);
+        }
         // The collector sends its first frame as soon as the feed opens.
         this.watchFeed(socket, QUIET_SHORTEST_MS, false);
       };
@@ -371,6 +531,10 @@ export const useSystemStore = defineStore("system", {
      * /system first, so the cards show its newer answers meanwhile.
      */
     retryLive() {
+      if (this.live) {
+        // After a real outage, re-hydrate once the next socket opens to fill the gap.
+        this.historyHydrated = false;
+      }
       this.feedEnded();
       this.failed = true;
       if (this.retry !== null) clearTimeout(this.retry);
@@ -402,16 +566,24 @@ export const useSystemStore = defineStore("system", {
       socket.close();
     },
     staticUpdate(data: SystemResponse) {
-      this.$patch({ data });
-      this.data.usage_thresholds = data.usage_thresholds;
+      // Replace wholesale rather than deep-patching so fields omitted by
+      // ``skip_serializing_if`` (battery, pressure, gpus, per_core, etc.)
+      // never linger from an earlier static snapshot.
+      this.data = data;
     },
     liveUpdate(realtime: RealtimeSystemResponse) {
       this.$patch({ realtime });
       this.realtime.usage_thresholds = realtime.usage_thresholds;
+      this.realtime.gpu = realtime.gpu ?? null;
       this.realtime.processes = realtime.processes ?? [];
       this.realtime.processes_by_cpu = realtime.processes_by_cpu ?? [];
       this.realtime.processes_by_gpu = realtime.processes_by_gpu ?? [];
       this.realtime.disks = realtime.disks ?? [];
+      this.realtime.gpus = realtime.gpus ?? [];
+      this.realtime.network_interfaces = realtime.network_interfaces ?? [];
+      this.realtime.pressure = realtime.pressure ?? null;
+      this.realtime.battery = realtime.battery ?? null;
+      if (this.realtime.cpu) this.realtime.cpu.per_core = realtime.cpu?.per_core ?? [];
       remember(this.history.cpu, realtime.cpu?.usage);
       remember(this.history.gpu, realtime.gpu?.usage ?? 0);
       remember(this.history.mem, realtime.mem?.percent);
@@ -431,16 +603,50 @@ export const useSystemStore = defineStore("system", {
       this.history.disks = disks;
       remember(this.history.rx, realtime.network?.rx_bytes_per_sec ?? 0);
       remember(this.history.tx, realtime.network?.tx_bytes_per_sec ?? 0);
+
+      const lastTs =
+        this.longHistory.tsMs.length > 0
+          ? this.longHistory.tsMs[this.longHistory.tsMs.length - 1]
+          : 0;
+      const now = Math.max(Date.now(), lastTs);
+      remember(this.longHistory.tsMs, now, LONG_HISTORY_LENGTH);
+      remember(this.longHistory.cpu, realtime.cpu?.usage ?? 0, LONG_HISTORY_LENGTH);
+      remember(this.longHistory.memUsed, realtime.mem?.used ?? 0, LONG_HISTORY_LENGTH);
+      remember(
+        this.longHistory.diskRead,
+        realtime.disk_io?.read_bytes_per_sec ?? 0,
+        LONG_HISTORY_LENGTH,
+      );
+      remember(
+        this.longHistory.diskWrite,
+        realtime.disk_io?.write_bytes_per_sec ?? 0,
+        LONG_HISTORY_LENGTH,
+      );
+      remember(
+        this.longHistory.rx,
+        realtime.network?.rx_bytes_per_sec ?? 0,
+        LONG_HISTORY_LENGTH,
+      );
+      remember(
+        this.longHistory.tx,
+        realtime.network?.tx_bytes_per_sec ?? 0,
+        LONG_HISTORY_LENGTH,
+      );
     },
     setConnectionType(type: ConnectionTypes) {
       this.connectionType = type;
     },
-    formatBarChartDataForSystem(series: Array<ProcessInformation>, key: ProcessMetric) {
+    formatBarChartDataForSystem(
+      series: Array<ProcessInformation>,
+      key: ProcessMetric,
+      divisor = 1,
+    ) {
+      const safeDivisor = divisor > 0 && Number.isFinite(divisor) ? divisor : 1;
       const response: Array<{ name: string; color: string; data: Array<number> }> = [];
 
       series.forEach((point) => {
         const raw = Number(point[key]);
-        const value = Number.isFinite(raw) ? raw : 0;
+        const value = Number.isFinite(raw) ? raw / safeDivisor : 0;
         const dp = response.find((dp) => {
           return dp.name === point.name;
         });
@@ -458,11 +664,16 @@ export const useSystemStore = defineStore("system", {
 
       return response;
     },
-    formatPieChartDataForProcesses(series: Array<ProcessInformation>) {
+    formatPieChartDataForProcesses(
+      series: Array<ProcessInformation>,
+      key: ProcessMetric = "mem",
+      divisor = 1,
+    ) {
+      const safeDivisor = divisor > 0 && Number.isFinite(divisor) ? divisor : 1;
       const response: Array<{ name: string; color: string; y: number }> = [];
       series.forEach((point) => {
-        const raw = Number(point.mem);
-        const value = Number.isFinite(raw) ? raw : 0;
+        const raw = Number(point[key]);
+        const value = Number.isFinite(raw) ? raw / safeDivisor : 0;
         const dp = response.find((dp) => {
           return dp.name === point.name;
         });

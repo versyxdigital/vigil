@@ -30,18 +30,20 @@
 //!
 //! | | |
 //! |---|---|
-//! | ``GET /control/status`` | version, whether the server is up and where, connections, file locations |
+//! | ``GET /control/status`` | version, whether the server is up and where, connections, file locations, footprint |
 //! | ``GET /control/settings`` | the settings file (the defaults if it is missing or doesn't parse) |
 //! | ``PUT /control/settings`` | change some settings (a JSON object of the keys to change) and apply them |
 //! | ``POST /control/server/{start,stop,restart}`` | the public server |
 //! | ``GET /control/logs?after=N`` | log lines newer than line ``N`` |
 //! | ``POST /control/open/{logs,settings,browser}`` | show the log folder, the settings file, or the dashboard in the browser |
+//! | ``POST /control/alerts/test`` | send a test notification through desktop and/or webhook sinks |
 //! | ``POST /control/quit`` | exit Vigil |
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
+use axum::body::Bytes;
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
@@ -52,8 +54,14 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::{oneshot, watch};
 
+use super::auth;
 use super::http::json_response;
+use super::probes::ProbeRunner;
+use crate::alerts::{AlertEngine, AlertTestError, TestAlertRequest};
 use crate::config;
+#[cfg(any(windows, test))]
+use crate::diagnostics;
+use crate::sampler::{CachedJson, Footprint, SamplerStats};
 use crate::supervisor::{Command, Reply, Status};
 
 const COOKIE: &str = "vigil_session";
@@ -67,6 +75,10 @@ pub struct Panel {
     /// The public server's open WebSocket sessions and their cap.
     pub active_ws: Arc<AtomicUsize>,
     pub max_ws: Arc<AtomicUsize>,
+    pub sampler_json: Arc<CachedJson>,
+    pub stats: Arc<SamplerStats>,
+    pub alerts: Arc<AlertEngine>,
+    pub probes: Arc<ProbeRunner>,
     pub started: Instant,
 }
 
@@ -123,6 +135,7 @@ impl Panel {
                 log: crate::log::log_file_path().display().to_string(),
             },
             log_level_locked: crate::log::env_override(),
+            footprint: self.stats.snapshot(),
         }
     }
 
@@ -211,6 +224,34 @@ impl Panel {
         })
     }
 
+    /// Sends a test alert through the desktop tray and/or webhook channels.
+    pub async fn test_alert(&self, request: Option<TestAlertRequest>) -> Result<String, Refusal> {
+        self.alerts
+            .send_test(request)
+            .await
+            .map_err(|err| match err {
+                AlertTestError::Invalid(message) => Refusal::new(StatusCode::BAD_REQUEST, message),
+                AlertTestError::Delivery(message) => Refusal::new(StatusCode::BAD_GATEWAY, message),
+            })
+    }
+
+    /// Builds a privacy-safe Markdown diagnostics summary from the sampler's
+    /// latest snapshot, Vigil's footprint, cached probes, and recent incidents.
+    #[cfg(any(windows, test))]
+    pub fn diagnostics_markdown(&self) -> String {
+        let snapshot = self.sampler_json.latest_snapshot();
+        let footprint = self.stats.snapshot();
+        let probes = self.probes.cached();
+        let incidents = self.alerts.response(10).events;
+        diagnostics::build_markdown(
+            &snapshot,
+            &footprint,
+            &probes,
+            &incidents,
+            env!("CARGO_PKG_VERSION"),
+        )
+    }
+
     /// Stops everything and exits.
     pub fn quit(&self) {
         let _ = self.commands.send(Command::Quit);
@@ -251,8 +292,7 @@ impl Control {
     /// Compares in constant time, so how long a wrong guess takes says
     /// nothing about how much of it was right.
     fn token_matches(&self, candidate: &str) -> bool {
-        let (a, b) = (self.token.as_bytes(), candidate.as_bytes());
-        a.len() == b.len() && a.iter().zip(b).fold(0, |acc, (x, y)| acc | (x ^ y)) == 0
+        auth::constant_time_eq(&self.token, candidate)
     }
 }
 
@@ -319,6 +359,7 @@ pub fn routes(control: Control) -> Router {
         .route("/control/server/{action}", post(server_action))
         .route("/control/logs", get(logs))
         .route("/control/open/{target}", post(open))
+        .route("/control/alerts/test", post(test_alert))
         .route("/control/quit", post(quit))
         .with_state(control)
 }
@@ -388,6 +429,8 @@ pub struct StatusBody {
     pub paths: Paths,
     /// ``RUST_LOG`` is set, so the log level in the settings has no effect.
     pub log_level_locked: bool,
+    /// Vigil's own sampler tick duration and process memory/CPU footprint.
+    pub footprint: Footprint,
 }
 
 fn refused(refusal: &Refusal) -> Response {
@@ -488,6 +531,31 @@ fn open_with_system(what: &str) -> std::io::Result<()> {
         .map(|_| ())
 }
 
+#[derive(Serialize)]
+struct TestAlertResponse {
+    message: String,
+}
+
+async fn test_alert(State(control): State<Control>, body: Bytes) -> Response {
+    let request = if body.is_empty() {
+        None
+    } else {
+        match serde_json::from_slice::<TestAlertRequest>(&body) {
+            Ok(parsed) => Some(parsed),
+            Err(e) => {
+                return refuse(
+                    StatusCode::BAD_REQUEST,
+                    &format!("That test request isn't valid: {e}"),
+                );
+            }
+        }
+    };
+    match control.panel.test_alert(request).await {
+        Ok(message) => json_response(&TestAlertResponse { message }),
+        Err(refusal) => refused(&refusal),
+    }
+}
+
 async fn quit(State(control): State<Control>) -> Response {
     control.panel.quit();
     StatusCode::ACCEPTED.into_response()
@@ -509,6 +577,16 @@ mod tests {
                 status,
                 active_ws: Arc::new(AtomicUsize::new(0)),
                 max_ws: Arc::new(AtomicUsize::new(20)),
+                sampler_json: Arc::new(CachedJson::default()),
+                stats: Arc::new(SamplerStats::default()),
+                alerts: Arc::new(AlertEngine::new(
+                    Default::default(),
+                    Default::default(),
+                    Default::default(),
+                )),
+                probes: Arc::new(ProbeRunner::new(
+                    crate::server::probes_client().expect("probes client"),
+                )),
                 started: Instant::now(),
             },
         }

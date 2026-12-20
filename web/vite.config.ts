@@ -9,7 +9,16 @@ export default defineConfig(({ mode }) => {
   // collector, by default one running locally on its default port.
   const env = loadEnv(mode, process.cwd(), "");
   const collector = env.VIGIL_COLLECTOR_URL || "http://127.0.0.1:4500";
-  const api = ["/system", "/network", "/probes", "/worker"];
+  const api = [
+    "/system",
+    "/network",
+    "/history",
+    "/events",
+    "/probes",
+    "/metrics",
+    "/auth",
+    "/worker",
+  ];
 
   // The Settings page talks to the collector's private listener, which only
   // the full dashboard's window normally reaches. To work on it, start a

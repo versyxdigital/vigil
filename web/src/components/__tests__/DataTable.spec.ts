@@ -161,4 +161,56 @@ describe("DataTable", () => {
     expect(wrapper.findAll("th")).toHaveLength(0);
     expect(wrapper.findAll("td")).toHaveLength(0);
   });
+
+  it("follows changes to the sortKey prop", async () => {
+    const wrapper = mount(DataTable, {
+      props: {
+        type: "horizontal",
+        nested: false,
+        sortKey: "mem",
+        sortOrder: "desc",
+        data: [
+          { pid: 100, name: "zeta", mem: 500, cpu: 5 },
+          { pid: 200, name: "alpha", mem: 100, cpu: 80 },
+        ],
+      },
+      global: { stubs: ["FontAwesomeIcon"] },
+    });
+    const rowNames = () =>
+      wrapper.findAll("tbody tr").map((row) => row.findAll("td")[1].text());
+
+    expect(rowNames()).toEqual(["zeta", "alpha"]);
+    await wrapper.setProps({ sortKey: "cpu" });
+    expect(rowNames()).toEqual(["alpha", "zeta"]);
+  });
+
+  it("falls back cleanly when a manually sorted optional column disappears", async () => {
+    const wrapper = mount(DataTable, {
+      props: {
+        type: "horizontal",
+        nested: false,
+        sortKey: "mem",
+        sortOrder: "desc",
+        data: [
+          { pid: 100, name: "zeta", mem: 500, gpu: 5 },
+          { pid: 200, name: "alpha", mem: 100, gpu: 80 },
+        ],
+      },
+      global: { stubs: ["FontAwesomeIcon"] },
+    });
+    const rowNames = () =>
+      wrapper.findAll("tbody tr").map((row) => row.findAll("td")[1].text());
+
+    await wrapper.findAll("th")[3].trigger("click");
+    expect(rowNames()).toEqual(["alpha", "zeta"]);
+
+    // GPU column disappears while sortKey stays "mem": table falls back to "mem".
+    await wrapper.setProps({
+      data: [
+        { pid: 100, name: "zeta", mem: 500 },
+        { pid: 200, name: "alpha", mem: 100 },
+      ],
+    });
+    expect(rowNames()).toEqual(["zeta", "alpha"]);
+  });
 });

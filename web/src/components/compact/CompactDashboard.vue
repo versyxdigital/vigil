@@ -8,9 +8,16 @@ import { computed } from "vue";
 import { useSystemStore } from "@/stores/system";
 import { formatSize } from "@/utilities/format-size";
 import { formatRate } from "@/utilities/format-rate";
-import { usageBand, type UsageMetric } from "@/utilities/usage";
-import { mapTemperatureColor } from "@/utilities/color-map";
-import { diskName, diskThroughput, gpuModel, memoryName, shownDisks } from "@/utilities/hardware";
+import { usageBand, type UsageBand, type UsageMetric } from "@/utilities/usage";
+import { mapDriveTemperatureColor, mapTemperatureColor } from "@/utilities/color-map";
+import {
+  diskName,
+  diskThroughput,
+  formatMinutes,
+  gpuModel,
+  memoryName,
+  shownDisks,
+} from "@/utilities/hardware";
 import CompactCard from "./CompactCard.vue";
 import CompactProcesses from "./CompactProcesses.vue";
 import CompactServices from "./CompactServices.vue";
@@ -60,9 +67,44 @@ function usage(detail: { used?: number; total?: number; free?: number } | undefi
   };
 }
 const memory = computed(() => usage(now.value.mem));
+const swapUsedLabel = computed(() => {
+  const total = now.value.mem?.swap_total ?? 0;
+  const used = now.value.mem?.swap_used ?? 0;
+  if (!Number.isFinite(total) || total <= 0 || !Number.isFinite(used) || used < 0.05) return null;
+  const s = formatSize(used, "GiB", 1);
+  return `${s.value} ${s.unit}`;
+});
 // The graphics card, on a machine that has one the collector can read.
 const gpu = computed(() => now.value.gpu ?? null);
 const gpuMemory = computed(() => usage(gpu.value?.mem));
+
+const battery = computed(() => {
+  const b = now.value.battery;
+  if (!b) return null;
+  const pct = Math.min(100, Math.max(0, Number.isFinite(b.percent) ? b.percent : 0));
+  const label =
+    b.state === "charging"
+      ? "Charging"
+      : b.state === "discharging"
+        ? "On battery"
+        : b.state === "full"
+          ? "Full · AC"
+          : b.state === "plugged"
+            ? "Plugged in"
+            : b.ac_plugged
+              ? "AC power"
+              : "Battery";
+  let detail = label;
+  if (b.time_remaining_mins && b.time_remaining_mins > 0) {
+    detail = `${label} · ${formatMinutes(b.time_remaining_mins)}`;
+  }
+  const band: UsageBand = !b.ac_plugged && pct <= 10
+    ? "critical"
+    : !b.ac_plugged && pct <= 20
+      ? "warning"
+      : "normal";
+  return { pct, value: Math.round(pct).toString(), detail, band };
+});
 
 const rate = (bytes: number | undefined) => formatRate(bytes ?? 0);
 
@@ -83,6 +125,7 @@ const disks = computed(() => {
         usage: usage(now.value.disk),
         io: rate((io?.read_bytes_per_sec ?? 0) + (io?.write_bytes_per_sec ?? 0)),
         ioTitle: "Reads and writes, all disks",
+        temp: null as number | null,
         history: system.history.diskIo,
       },
     ];
@@ -91,6 +134,9 @@ const disks = computed(() => {
     // Nothing to say or draw for a disk whose reads and writes aren't
     // known.
     const throughput = diskThroughput(disk, listed, now.value.disk_io);
+    const temp = typeof disk.temp === "number" && Number.isFinite(disk.temp) && disk.temp > 0
+      ? disk.temp
+      : null;
     return {
       key: disk.mountpoint,
       name: diskName(disk),
@@ -98,6 +144,7 @@ const disks = computed(() => {
       usage: usage(disk),
       io: throughput === null ? null : rate(throughput),
       ioTitle: "Reads and writes",
+      temp,
       history: throughput === null ? null : (system.history.disks[disk.mountpoint] ?? []),
     };
   });
@@ -183,7 +230,12 @@ const COMPARE = "var(--accent-compare)";
       :bar="now.mem?.percent ?? 0"
     >
       <template #sub>
-        {{ memory.used }} / {{ memory.total }} {{ memory.unit }} · {{ memory.free }} free
+        <template v-if="swapUsedLabel">
+          {{ memory.used }} / {{ memory.total }} {{ memory.unit }} · swap {{ swapUsedLabel }}
+        </template>
+        <template v-else>
+          {{ memory.used }} / {{ memory.total }} {{ memory.unit }} · {{ memory.free }} free
+        </template>
       </template>
       <template #spark>
         <SparkLine
@@ -199,6 +251,8 @@ const COMPARE = "var(--accent-compare)";
       :key="disk.key"
       title="Disk"
       :name="disk.name"
+      :tag="disk.temp !== null ? `${disk.temp.toFixed(0)} °C` : undefined"
+      :tag-color="disk.temp !== null ? mapDriveTemperatureColor(disk.temp) : undefined"
       icon="fa-solid fa-hard-drive"
       :band="band('disk', disk.percent)"
       :value="percent(disk.percent, 1)"
@@ -236,6 +290,20 @@ const COMPARE = "var(--accent-compare)";
           label="Network traffic in and out over the last minute"
         />
       </template>
+    </CompactCard>
+
+    <CompactCard
+      v-if="battery"
+      title="Battery"
+      icon="fa-solid fa-battery-three-quarters"
+      :band="battery.band"
+      :value="battery.value"
+      unit="%"
+      :value-title="`Battery charge: ${battery.value}% (${battery.detail})`"
+      :bar="battery.pct"
+      bar-label="Battery charge"
+    >
+      <template #sub>{{ battery.detail }}</template>
     </CompactCard>
 
     <CompactServices />

@@ -12,6 +12,14 @@ const open = ref(false);
 const shown = computed(() =>
   open.value ? state.value : state.value.filter((s) => s.status === "offline" || s.status === "slow"),
 );
+
+function isWebUrl(url: string): boolean {
+  return /^https?:\/\//i.test(url);
+}
+
+function isTcpUrl(url: string): boolean {
+  return /^tcp:\/\//i.test(url);
+}
 </script>
 
 <template>
@@ -29,12 +37,25 @@ const shown = computed(() =>
       />
     </button>
     <ul v-if="shown.length > 0" class="service-rows">
-      <li v-for="svc in shown" :key="svc.url" class="service-row" :class="`is-${svc.status}`">
+      <li
+        v-for="(svc, idx) in shown"
+        :key="`${svc.name}\0${svc.url}\0${idx}`"
+        class="service-row"
+        :class="`is-${svc.status}`"
+      >
         <span class="dot" :title="serviceLabel(svc.status)"></span>
-        <a class="name" :href="svc.url" target="_blank" rel="noopener noreferrer" :title="svc.url">{{
-          svc.name
-        }}</a>
+        <a
+          v-if="isWebUrl(svc.url)"
+          class="name"
+          :href="svc.url"
+          target="_blank"
+          rel="noopener noreferrer"
+          :title="svc.url"
+          >{{ svc.name }}</a
+        >
+        <span v-else class="name is-plain" :title="svc.url">{{ svc.name }}</span>
         <span v-if="svc.statusCode != null" class="code">{{ svc.statusCode }}</span>
+        <span v-else-if="isTcpUrl(svc.url)" class="code">TCP</span>
         <span v-if="svc.status === 'offline'" class="latency error" :title="svc.error ?? 'no response'">
           {{ svc.error ?? "no response" }}
         </span>
@@ -132,6 +153,7 @@ const shown = computed(() =>
   text-decoration: none;
 }
 .name:hover { text-decoration: underline; }
+.name.is-plain:hover { text-decoration: none; }
 .code,
 .latency {
   flex: 0 0 auto;

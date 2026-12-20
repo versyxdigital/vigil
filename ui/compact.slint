@@ -7,6 +7,7 @@
 // gives it a window to draw in.
 
 import { Glyph, Icons } from "icons.slint";
+import { Logo } from "logo.slint";
 import { Theme, Type, Icon, Meter, Tile, PanelTitle, WindowButton, BarBack } from "common.slint";
 
 // ─── What the window asks of the program ──────────────────────────────
@@ -20,6 +21,8 @@ export global Host {
     // Open a service's address in the browser.
     callback open-url(string);
     callback set-dark(bool);
+    callback set-pinned(bool);
+    callback set-hud(bool);
 }
 
 // What is worked out in Rust rather than here. The sparklines
@@ -50,6 +53,10 @@ component Card inherits Rectangle {
     // What the part is called (the processor's model, say), written small
     // after the title in whatever room the line has left.
     in property <string> name;
+    // Optional coloured suffix on the heading line (e.g. drive temperature),
+    // leaving the subline unclipped for capacity and I/O rate.
+    in property <string> name-tag;
+    in property <color> name-tag-color: Theme.ok;
     in property <Glyph> glyph;
     // The Windows mark instead of a glyph, for the platform card.
     in property <bool> windows-mark;
@@ -158,14 +165,29 @@ component Card inherits Rectangle {
         }
         // It takes no part in how wide the text asks to be, so a long
         // name is cut short rather than squeezing the sparkline.
-        if root.name != "" && parent.width - heading.width > 40px: Text {
+        name-label := Text {
+            visible: root.name != "" && parent.width - heading.width > 40px;
             x: heading.width + 7px;
             y: 3px;
-            width: parent.width - self.x;
+            property <length> tag-reserve: root.name-tag != "" ? tag-label.preferred-width + 6px : 0px;
+            width: min(self.preferred-width, max(0px, parent.width - self.x - self.tag-reserve));
             text: root.name;
             font-size: 10px;
             font-weight: 500;
             color: Theme.muted;
+            overflow: elide;
+        }
+        tag-label := Text {
+            visible: root.name-tag != "" && parent.width - heading.width > 40px;
+            x: name-label.visible && name-label.width > 0px
+                ? name-label.x + name-label.width + 6px
+                : heading.width + 7px;
+            y: 3px;
+            width: min(self.preferred-width, max(0px, parent.width - self.x));
+            text: root.name-tag;
+            font-family: Type.mono;
+            font-size: 10px;
+            color: root.name-tag-color;
             overflow: elide;
         }
         subline := HorizontalLayout {
@@ -306,6 +328,9 @@ export struct DiskRow {
     // Used of total, and what it is reading and writing where that is
     // known: "400.1 / 475.1 GiB · 1.27 MB/s".
     detail: string,
+    // Drive temperature when reported, e.g. "39 °C", or empty.
+    temp: string,
+    temp-band: ReadingBand,
     // The sparkline of its reads and writes (see Charts), or none below
     // zero.
     series: int,
@@ -318,9 +343,11 @@ export struct DiskRow {
 export struct ServiceRow {
     name: string,
     url: string,
+    // Whether pressing the row opens the address in the browser (HTTP/HTTPS only).
+    clickable: bool,
     // 0 checking, 1 online, 2 slow, 3 offline.
     status: int,
-    // The HTTP status, or empty.
+    // The HTTP status, "TCP" for TCP probes, or empty.
     code: string,
     // The latency in milliseconds, or what went wrong when offline.
     detail: string,
@@ -447,7 +474,7 @@ component Services inherits Rectangle {
                         background: dot;
                     }
                 }
-                link := TouchArea {
+                if row.clickable: link := TouchArea {
                     horizontal-stretch: 1;
                     min-width: 0;
                     changed has-hover => {
@@ -466,6 +493,16 @@ component Services inherits Rectangle {
                         vertical-alignment: center;
                         overflow: elide;
                     }
+                }
+                if !row.clickable: Text {
+                    horizontal-stretch: 1;
+                    min-width: 0;
+                    text: row.name;
+                    font-size: 11px;
+                    font-weight: 600;
+                    color: Theme.text;
+                    vertical-alignment: center;
+                    overflow: elide;
                 }
                 if row.code != "": VerticalLayout {
                     alignment: center;
@@ -823,14 +860,58 @@ component Processes inherits Rectangle {
 // src/native/bar.rs).
 
 component TitleBar inherits BarBack {
-    // Everything left of this is bare bar, which moves the window.
-    out property <length> caption-until: controls.x;
+    in property <bool> pinned;
     controls := HorizontalLayout {
+        // Right cluster is 120 px window buttons + 6 px gap + 122 px pill controls = 248 px.
         x: root.width - 126px - self.width;
         y: 0;
         width: self.preferred-width;
         height: 32px;
         spacing: 6px;
+        // Pin the window above all other windows.
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 26px;
+                height: 20px;
+                border-radius: 10px;
+                background: root.pinned ? #8b5cf62e : pin.has-hover ? #ffffff1a : #ffffff0f;
+                border-width: 1px;
+                border-color: root.pinned ? #a78bfa80 : pin.has-hover ? #ffffff2e : #ffffff1a;
+                pin := TouchArea {
+                    clicked => {
+                        Host.set-pinned(!root.pinned);
+                    }
+                }
+                Icon {
+                    glyph: Icons.thumbtack;
+                    size: 9.5px;
+                    fill: root.pinned ? #a78bfa : pin.has-hover ? Theme.bar-text : Theme.bar-ink;
+                }
+            }
+        }
+        // Collapse into the slim horizontal HUD strip.
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 26px;
+                height: 20px;
+                border-radius: 10px;
+                background: hud-btn.has-hover ? #ffffff1a : #ffffff0f;
+                border-width: 1px;
+                border-color: hud-btn.has-hover ? #ffffff2e : #ffffff1a;
+                hud-btn := TouchArea {
+                    clicked => {
+                        Host.set-hud(true);
+                    }
+                }
+                Icon {
+                    glyph: Icons.compress;
+                    size: 9.5px;
+                    fill: hud-btn.has-hover ? Theme.bar-text : Theme.bar-ink;
+                }
+            }
+        }
         VerticalLayout {
             alignment: center;
             Rectangle {
@@ -925,10 +1006,250 @@ component TitleBar inherits BarBack {
     }
 }
 
+// ─── Slim horizontal HUD strip ────────────────────────────────────────
+// One 36 px draggable bar of live metrics, ideal when pinned above a
+// terminal, IDE or game.
+
+component HudDivider inherits Text {
+    text: "·";
+    font-family: Type.mono;
+    font-size: 10px;
+    color: Theme.muted.with-alpha(0.45);
+    vertical-alignment: center;
+}
+
+component HudBar inherits Rectangle {
+    in property <bool> pinned;
+    in property <string> cpu-value: "–";
+    in property <ReadingBand> cpu-band;
+    in property <string> cpu-temp;
+    in property <ReadingBand> cpu-temp-band;
+    in property <bool> gpu-shown;
+    in property <string> gpu-value: "–";
+    in property <ReadingBand> gpu-band;
+    in property <string> gpu-temp;
+    in property <ReadingBand> gpu-temp-band;
+    in property <string> mem-value: "–";
+    in property <ReadingBand> mem-band;
+    in property <string> net-down;
+    in property <string> net-up;
+
+    property <bool> show-net: root.width >= (root.gpu-shown ? 510px : 410px) && (root.net-down != "" || root.net-up != "");
+
+    background: Theme.surface;
+    border-width: 1px;
+    border-color: Theme.border;
+    clip: true;
+
+    Logo {
+        x: 9px;
+        y: (parent.height - self.height) / 2;
+        width: 17px;
+        height: 17px;
+    }
+
+    // Clipping container guarantees narrow strips never paint metric text behind right controls.
+    Rectangle {
+        x: 33px;
+        y: 0;
+        width: max(0px, hud-controls.x - 39px);
+        height: parent.height;
+        clip: true;
+
+        HorizontalLayout {
+            x: 0;
+            y: 0;
+            height: parent.height;
+            alignment: start;
+            spacing: 6px;
+
+            // CPU
+            HorizontalLayout {
+                spacing: 4px;
+                Text {
+                    text: "CPU";
+                    font-family: Type.mono-semibold;
+                    font-size: 9px;
+                    letter-spacing: 0.7px;
+                    color: Theme.dim;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: root.cpu-value == "–" ? "–" : root.cpu-value + "%";
+                    font-family: Type.mono-semibold;
+                    font-size: 11px;
+                    color: root.cpu-band == ReadingBand.critical ? Theme.crit
+                        : root.cpu-band == ReadingBand.warning ? Theme.warn : Theme.text;
+                    vertical-alignment: center;
+                }
+                if root.cpu-temp != "": Text {
+                    text: root.cpu-temp;
+                    font-family: Type.mono;
+                    font-size: 10px;
+                    color: root.cpu-temp-band == ReadingBand.critical ? Theme.crit
+                        : root.cpu-temp-band == ReadingBand.warning ? Theme.warn : Theme.ok;
+                    vertical-alignment: center;
+                }
+            }
+
+            // GPU (when available)
+            if root.gpu-shown: HudDivider { }
+            if root.gpu-shown: HorizontalLayout {
+                spacing: 4px;
+                Text {
+                    text: "GPU";
+                    font-family: Type.mono-semibold;
+                    font-size: 9px;
+                    letter-spacing: 0.7px;
+                    color: Theme.dim;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: root.gpu-value == "–" ? "–" : root.gpu-value + "%";
+                    font-family: Type.mono-semibold;
+                    font-size: 11px;
+                    color: root.gpu-band == ReadingBand.critical ? Theme.crit
+                        : root.gpu-band == ReadingBand.warning ? Theme.warn : Theme.text;
+                    vertical-alignment: center;
+                }
+                if root.gpu-temp != "": Text {
+                    text: root.gpu-temp;
+                    font-family: Type.mono;
+                    font-size: 10px;
+                    color: root.gpu-temp-band == ReadingBand.critical ? Theme.crit
+                        : root.gpu-temp-band == ReadingBand.warning ? Theme.warn : Theme.ok;
+                    vertical-alignment: center;
+                }
+            }
+
+            // RAM
+            HudDivider { }
+            HorizontalLayout {
+                spacing: 4px;
+                Text {
+                    text: "RAM";
+                    font-family: Type.mono-semibold;
+                    font-size: 9px;
+                    letter-spacing: 0.7px;
+                    color: Theme.dim;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: root.mem-value == "–" ? "–" : root.mem-value + "%";
+                    font-family: Type.mono-semibold;
+                    font-size: 11px;
+                    color: root.mem-band == ReadingBand.critical ? Theme.crit
+                        : root.mem-band == ReadingBand.warning ? Theme.warn : Theme.text;
+                    vertical-alignment: center;
+                }
+            }
+
+            // Compact network rates when there is width to spare.
+            if root.show-net: HudDivider { }
+            if root.show-net: HorizontalLayout {
+                spacing: 5px;
+                Text {
+                    text: root.net-down;
+                    font-family: Type.mono;
+                    font-size: 10px;
+                    color: Theme.accent;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: root.net-up;
+                    font-family: Type.mono;
+                    font-size: 10px;
+                    color: Theme.comparison;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+
+    hud-controls := HorizontalLayout {
+        x: root.width - self.width - 4px;
+        y: 0;
+        width: self.preferred-width;
+        height: parent.height;
+        spacing: 4px;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 24px;
+                height: 20px;
+                border-radius: 10px;
+                background: root.pinned ? Theme.accent-muted
+                    : pin.has-hover ? Theme.hover : Theme.elevated;
+                border-width: 1px;
+                border-color: root.pinned ? Theme.accent : Theme.border;
+                pin := TouchArea {
+                    clicked => {
+                        Host.set-pinned(!root.pinned);
+                    }
+                }
+                Icon {
+                    glyph: Icons.thumbtack;
+                    size: 9px;
+                    fill: root.pinned ? Theme.accent : pin.has-hover ? Theme.text : Theme.muted;
+                }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 24px;
+                height: 20px;
+                border-radius: 10px;
+                background: expand-btn.has-hover ? Theme.hover : Theme.elevated;
+                border-width: 1px;
+                border-color: Theme.border;
+                expand-btn := TouchArea {
+                    clicked => {
+                        Host.set-hud(false);
+                    }
+                }
+                Icon {
+                    glyph: Icons.expand;
+                    size: 9px;
+                    fill: expand-btn.has-hover ? Theme.text : Theme.muted;
+                }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 24px;
+                height: 20px;
+                border-radius: 10px;
+                background: close-btn.pressed ? #b3271a
+                    : close-btn.has-hover ? #c42b1c : Theme.elevated;
+                border-width: 1px;
+                border-color: close-btn.has-hover ? #c42b1c : Theme.border;
+                close-btn := TouchArea {
+                    clicked => {
+                        Host.close();
+                    }
+                }
+                Path {
+                    width: 8px;
+                    height: 8px;
+                    viewbox-width: 10;
+                    viewbox-height: 10;
+                    commands: "M0.5 0.5L9.5 9.5M9.5 0.5L0.5 9.5";
+                    stroke: close-btn.has-hover ? #ffffff : Theme.muted;
+                    stroke-width: 1.2px;
+                }
+            }
+        }
+    }
+}
+
 // ─── The window ───────────────────────────────────────────────────────
 
 export component CompactWindow inherits Window {
     in property <bool> live: true;
+    in-out property <bool> pinned;
+    in-out property <bool> hud;
 
     in property <bool> platform-is-windows;
     in property <string> platform-name: "PLATFORM";
@@ -942,6 +1263,7 @@ export component CompactWindow inherits Window {
     // The temperature, with its separator, when there is a sensor.
     in property <string> cpu-temperature;
     in property <ReadingBand> cpu-temperature-band;
+    in property <string> hud-cpu-temp;
 
     // The graphics card, on a machine that has one Vigil can read.
     in property <bool> gpu-shown;
@@ -951,6 +1273,7 @@ export component CompactWindow inherits Window {
     in property <string> gpu-detail;
     in property <string> gpu-temperature;
     in property <ReadingBand> gpu-temperature-band;
+    in property <string> hud-gpu-temp;
 
     in property <string> memory-value: "–";
     in property <ReadingBand> memory-band;
@@ -963,6 +1286,15 @@ export component CompactWindow inherits Window {
 
     in property <string> network-down;
     in property <string> network-up;
+    in property <string> hud-net-down;
+    in property <string> hud-net-up;
+
+    // Battery card on portable or UPS-backed machines; hidden on desktops.
+    in property <bool> battery-shown;
+    in property <string> battery-value: "–";
+    in property <ReadingBand> battery-band;
+    in property <string> battery-detail;
+    in property <float> battery-share;
 
     in property <[ServiceRow]> services;
     in property <int> services-overall;
@@ -974,9 +1306,11 @@ export component CompactWindow inherits Window {
     in property <bool> processes-gpu;
 
     // For the program's own hit testing: the bar's height, and how far
-    // from the left it is bare (see TitleBar).
-    out property <length> bar-height: bar.height;
-    out property <length> caption-until: bar.caption-until;
+    // from the left it is bare (see TitleBar / HudBar).
+    out property <length> bar-height: root.hud ? root.height : 33px;
+    // Matches the exact right-side button clusters in TitleBar (126 + 122 = 248 px)
+    // and HudBar (4 + 24 + 4 + 24 + 4 + 24 = 84 px).
+    out property <length> caption-until: root.hud ? root.width - 84px : root.width - 248px;
     // The pointer is over a link or interactive heading.
     out property <bool> over-link: Pointer.over-link > 0;
     // A row or heading the pointer was over may have gone without the
@@ -988,121 +1322,160 @@ export component CompactWindow inherits Window {
     title: "Vigil";
     preferred-width: 420px;
     preferred-height: 580px;
-    min-width: 360px;
-    min-height: 300px;
+    min-width: root.hud ? 320px : 360px;
+    min-height: root.hud ? 36px : 300px;
     background: Theme.page;
     default-font-family: "Montserrat";
     default-font-size: 11px;
 
-    bar := TitleBar {
-        y: 0;
+    if root.hud: HudBar {
+        width: root.width;
+        height: root.height;
+        pinned: root.pinned;
+        cpu-value: root.cpu-value;
+        cpu-band: root.cpu-band;
+        cpu-temp: root.hud-cpu-temp;
+        cpu-temp-band: root.cpu-temperature-band;
+        gpu-shown: root.gpu-shown;
+        gpu-value: root.gpu-value;
+        gpu-band: root.gpu-band;
+        gpu-temp: root.hud-gpu-temp;
+        gpu-temp-band: root.gpu-temperature-band;
+        mem-value: root.memory-value;
+        mem-band: root.memory-band;
+        net-down: root.hud-net-down;
+        net-up: root.hud-net-up;
     }
 
-    scroller := Flickable {
-        y: bar.height;
-        height: root.height - bar.height;
-        interactive: false;
-        content-width: self.width;
-        content-height: max(self.height, column.preferred-height);
-        column := VerticalLayout {
-            width: scroller.width;
-            padding: 8px;
-            spacing: 6px;
-            alignment: start;
-            Card {
-                title: root.platform-name;
-                windows-mark: root.platform-is-windows;
-                glyph: Icons.server;
-                sub: "Kernel ";
-                sub-color: Theme.dim;
-                sub-2: root.kernel;
-                aside-label: "UPTIME";
-                aside-value: root.uptime;
-            }
-            Card {
-                title: "CPU";
-                name: root.cpu-name;
-                glyph: Icons.microchip;
-                band: root.cpu-band;
-                value: root.cpu-value;
-                unit: "%";
-                sub: root.cpu-detail;
-                sub-2: root.cpu-temperature != "" ? " · " : "";
-                sub-3: root.cpu-temperature;
-                sub-3-color: root.cpu-temperature-band == ReadingBand.critical ? Theme.crit
-                    : root.cpu-temperature-band == ReadingBand.warning ? Theme.warn : Theme.ok;
-                series: 0;
-            }
-            if root.gpu-shown: Card {
-                title: "GPU";
-                name: root.gpu-name;
-                glyph: Icons.gpu-card;
-                band: root.gpu-band;
-                value: root.gpu-value;
-                unit: "%";
-                sub: root.gpu-detail;
-                sub-2: root.gpu-temperature != "" ? " · " : "";
-                sub-3: root.gpu-temperature;
-                sub-3-color: root.gpu-temperature-band == ReadingBand.critical ? Theme.crit
-                    : root.gpu-temperature-band == ReadingBand.warning ? Theme.warn : Theme.ok;
-                series: 5;
-            }
-            Card {
-                title: "MEMORY";
-                name: root.memory-name;
-                glyph: Icons.memory;
-                band: root.memory-band;
-                value: root.memory-value;
-                unit: "%";
-                sub: root.memory-detail;
-                bar: root.memory-share;
-                series: 1;
-            }
-            for disk in root.disks: Card {
-                title: "DISK";
-                name: disk.name;
-                glyph: Icons.hard-drive;
-                band: disk.band;
-                value: disk.value;
-                unit: "%";
-                sub: disk.detail;
-                bar: disk.share;
-                series: disk.series;
-            }
-            Card {
-                title: "NETWORK";
-                glyph: Icons.tower-broadcast;
-                sub: root.network-down;
-                sub-color: Theme.accent;
-                sub-2: " · ";
-                sub-3: root.network-up;
-                sub-3-color: Theme.comparison;
-                // Sent is drawn first and received over it, as on the web.
-                series: 4;
-                series-2: 3;
-            }
-            if root.services.length > 0: Services {
-                rows: root.services;
-                overall: root.services-overall;
-                overall-label: root.services-label;
-            }
-            Processes {
-                by-cpu: root.processes-by-cpu;
-                by-gpu: root.processes-by-gpu;
-                by-memory: root.processes-by-memory;
-                gpu: root.processes-gpu;
+    if !root.hud: TitleBar {
+        y: 0;
+        width: root.width;
+        pinned: root.pinned;
+    }
+
+    if !root.hud: Rectangle {
+        y: 33px;
+        width: root.width;
+        height: root.height - 33px;
+
+        scroller := Flickable {
+            width: parent.width;
+            height: parent.height;
+            interactive: false;
+            content-width: self.width;
+            content-height: max(self.height, column.preferred-height);
+            column := VerticalLayout {
+                width: scroller.width;
+                padding: 8px;
+                spacing: 6px;
+                alignment: start;
+                Card {
+                    title: root.platform-name;
+                    windows-mark: root.platform-is-windows;
+                    glyph: Icons.server;
+                    sub: "Kernel ";
+                    sub-color: Theme.dim;
+                    sub-2: root.kernel;
+                    aside-label: "UPTIME";
+                    aside-value: root.uptime;
+                }
+                Card {
+                    title: "CPU";
+                    name: root.cpu-name;
+                    glyph: Icons.microchip;
+                    band: root.cpu-band;
+                    value: root.cpu-value;
+                    unit: "%";
+                    sub: root.cpu-detail;
+                    sub-2: root.cpu-temperature != "" ? " · " : "";
+                    sub-3: root.cpu-temperature;
+                    sub-3-color: root.cpu-temperature-band == ReadingBand.critical ? Theme.crit
+                        : root.cpu-temperature-band == ReadingBand.warning ? Theme.warn : Theme.ok;
+                    series: 0;
+                }
+                if root.gpu-shown: Card {
+                    title: "GPU";
+                    name: root.gpu-name;
+                    glyph: Icons.gpu-card;
+                    band: root.gpu-band;
+                    value: root.gpu-value;
+                    unit: "%";
+                    sub: root.gpu-detail;
+                    sub-2: root.gpu-temperature != "" ? " · " : "";
+                    sub-3: root.gpu-temperature;
+                    sub-3-color: root.gpu-temperature-band == ReadingBand.critical ? Theme.crit
+                        : root.gpu-temperature-band == ReadingBand.warning ? Theme.warn : Theme.ok;
+                    series: 5;
+                }
+                Card {
+                    title: "MEMORY";
+                    name: root.memory-name;
+                    glyph: Icons.memory;
+                    band: root.memory-band;
+                    value: root.memory-value;
+                    unit: "%";
+                    sub: root.memory-detail;
+                    bar: root.memory-share;
+                    series: 1;
+                }
+                for disk in root.disks: Card {
+                    title: "DISK";
+                    name: disk.name;
+                    name-tag: disk.temp;
+                    name-tag-color: disk.temp-band == ReadingBand.critical ? Theme.crit
+                        : disk.temp-band == ReadingBand.warning ? Theme.warn : Theme.ok;
+                    glyph: Icons.hard-drive;
+                    band: disk.band;
+                    value: disk.value;
+                    unit: "%";
+                    sub: disk.detail;
+                    bar: disk.share;
+                    series: disk.series;
+                }
+                Card {
+                    title: "NETWORK";
+                    glyph: Icons.tower-broadcast;
+                    sub: root.network-down;
+                    sub-color: Theme.accent;
+                    sub-2: " · ";
+                    sub-3: root.network-up;
+                    sub-3-color: Theme.comparison;
+                    // Sent is drawn first and received over it, as on the web.
+                    series: 4;
+                    series-2: 3;
+                }
+                if root.battery-shown: Card {
+                    title: "BATTERY";
+                    glyph: Icons.battery;
+                    band: root.battery-band;
+                    value: root.battery-value;
+                    unit: "%";
+                    sub: root.battery-detail;
+                    bar: root.battery-share;
+                }
+                if root.services.length > 0: Services {
+                    rows: root.services;
+                    overall: root.services-overall;
+                    overall-label: root.services-label;
+                }
+                Processes {
+                    by-cpu: root.processes-by-cpu;
+                    by-gpu: root.processes-by-gpu;
+                    by-memory: root.processes-by-memory;
+                    gpu: root.processes-gpu;
+                }
             }
         }
-    }
 
-    // A slim scrollbar, shown only when there is something to scroll.
-    if scroller.content-height > scroller.height: Rectangle {
-        property <length> travel: scroller.height - self.height - 4px;
-        x: root.width - 6px;
-        y: bar.height + 2px + self.travel * (-scroller.content-y / (scroller.content-height - scroller.height));
-        width: 4px;
-        height: max(40px, scroller.height * scroller.height / scroller.content-height);
-        border-radius: 2px;
-        background: Theme.scroll-thumb;
+        // A slim scrollbar, shown only when there is something to scroll.
+        if scroller.content-height > scroller.height: Rectangle {
+            property <length> travel: scroller.height - self.height - 4px;
+            x: parent.width - 6px;
+            y: 2px + self.travel * (-scroller.content-y / (scroller.content-height - scroller.height));
+            width: 4px;
+            height: max(40px, scroller.height * scroller.height / scroller.content-height);
+            border-radius: 2px;
+            background: Theme.scroll-thumb;
+        }
     }
 }

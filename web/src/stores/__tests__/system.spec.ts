@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { setActivePinia, createPinia } from "pinia";
 import {
   HISTORY_LENGTH,
+  LONG_HISTORY_LENGTH,
   QUIET_GAPS,
   QUIET_SHORTEST_MS,
   RETRY_FIRST_MS,
@@ -16,6 +17,10 @@ import { staticMockData } from "./mock/system-response";
 describe("System Store", () => {
   beforeEach(() => {
     setActivePinia(createPinia());
+  });
+
+  afterEach(() => {
+    setActivePinia(undefined);
   });
 
   it("patches", () => {
@@ -144,6 +149,97 @@ describe("System Store", () => {
       ["chrome.exe", 800],
       ["code.exe", 200],
     ]);
+
+    const byWholeMachineCpu = system.formatBarChartDataForSystem(series, "cpu", 4);
+    expect(byWholeMachineCpu.map((d) => [d.name, d.data[0]])).toEqual([
+      ["chrome.exe", 5],
+      ["code.exe", 0],
+    ]);
+
+    const pieByCpu = system.formatPieChartDataForProcesses(series, "cpu", 4);
+    expect(pieByCpu.map((d) => [d.name, d.y])).toEqual([
+      ["chrome.exe", 5],
+      ["code.exe", 0],
+    ]);
+  });
+
+  it("hydrates sparklines and longHistory from /history", () => {
+    const system = useSystemStore();
+    const count = 75;
+    const ts_ms = Array.from({ length: count }, (_, i) => 1_700_000_000_000 + i * 1_000);
+    const cpu = Array.from({ length: count }, (_, i) => i + 1);
+    const gpu = Array.from({ length: count }, (_, i) => (i % 2 === 0 ? i : null));
+    const mem_percent = Array.from({ length: count }, () => 50);
+    const mem_used = Array.from({ length: count }, () => 16);
+    const disk_read = Array.from({ length: count }, () => 1000);
+    const disk_write = Array.from({ length: count }, () => 500);
+    const disk_read_iops = Array.from({ length: count }, () => 5);
+    const disk_write_iops = Array.from({ length: count }, () => 2);
+    const rx = Array.from({ length: count }, () => 2048);
+    const tx = Array.from({ length: count }, () => 1024);
+
+    system.seedHistory({
+      interval_ms: 1000,
+      points: {
+        ts_ms,
+        cpu,
+        gpu,
+        mem_percent,
+        mem_used,
+        disk_read,
+        disk_write,
+        disk_read_iops,
+        disk_write_iops,
+        rx,
+        tx,
+        disks: { "C:\\": Array.from({ length: count }, (_, i) => i * 10) },
+      },
+    });
+
+    expect(system.historySeeded).toBe(1);
+    expect(system.longHistory.tsMs).toHaveLength(count);
+    expect(system.history.cpu).toHaveLength(HISTORY_LENGTH);
+    expect(system.history.cpu[0]).toBe(16);
+    expect(system.history.cpu[HISTORY_LENGTH - 1]).toBe(75);
+    expect(system.history.diskIo[0]).toBe(1500);
+    expect(system.history.disks["C:\\"]).toHaveLength(HISTORY_LENGTH);
+    expect(system.history.disks["C:\\"][0]).toBe(150);
+    expect(LONG_HISTORY_LENGTH).toBe(900);
+  });
+
+  it("shifts skewed collector timestamps to browser time and preserves fresher live points", () => {
+    const system = useSystemStore();
+    const browserNow = Date.now();
+    // Simulate a live frame arriving right now while /history is in flight.
+    system.liveUpdate(reading(99));
+
+    // Collector clock is 2 minutes ahead of the browser.
+    const skew = 120_000;
+    const serverNow = browserNow - 2_000 + skew;
+    system.seedHistory({
+      now_ms: serverNow,
+      interval_ms: 1000,
+      points: {
+        ts_ms: [serverNow - 2_000, serverNow - 1_000],
+        cpu: [10, 20],
+        gpu: [null, null],
+        mem_percent: [40, 41],
+        mem_used: [12, 12.5],
+        disk_read: [100, 200],
+        disk_write: [50, 50],
+        disk_read_iops: [1, 2],
+        disk_write_iops: [1, 1],
+        rx: [1000, 2000],
+        tx: [500, 600],
+        disks: {},
+      },
+    });
+
+    // Shifted timestamps are <= browserNow and monotonic, with the fresher live frame kept at the tail.
+    expect(system.longHistory.cpu).toEqual([10, 20, 99]);
+    expect(system.longHistory.tsMs[0]).toBeLessThan(system.longHistory.tsMs[1]);
+    expect(system.longHistory.tsMs[1]).toBeLessThan(system.longHistory.tsMs[2]);
+    expect(system.longHistory.tsMs[2]).toBeLessThanOrEqual(Date.now() + 50);
   });
 });
 
@@ -208,6 +304,8 @@ describe("System Store's connection", () => {
     system.http = { get } as unknown as HttpMaker;
     return system;
   }
+
+  const systemCalls = () => get.mock.calls.filter(([path]) => path === "system");
 
   /** Live, with the first frame in. */
   async function live() {
@@ -292,7 +390,7 @@ describe("System Store's connection", () => {
       expect(wait).toBe(expected);
       await triesAgainAfter(wait);
       // Each try reads /system and asks for a new worker id first.
-      expect(get).toHaveBeenCalledTimes(FakeSocket.made.length);
+      expect(systemCalls()).toHaveLength(FakeSocket.made.length);
       expect(fetchMock).toHaveBeenCalledTimes(FakeSocket.made.length);
       latest().fail();
       expect(system.status).toBe("reconnecting");
@@ -483,7 +581,7 @@ describe("System Store's connection", () => {
     expect(FakeSocket.made).toHaveLength(1);
     expect(fetchMock).toHaveBeenCalledTimes(1);
     // The live try's read, static mode's own, and one every 30 s since.
-    expect(get).toHaveBeenCalledTimes(4);
+    expect(systemCalls()).toHaveLength(4);
   });
 
   it("closes the feed when switched to static, and its uptime no longer hides /system's", async () => {
@@ -518,7 +616,7 @@ describe("System Store's connection", () => {
     expect(system.connectionType).toBe("websocket");
     expect(system.status).toBe("reconnecting");
     // Static mode's one read, then the live tries at 0, 1, 3, 7 and 15 s.
-    expect(get).toHaveBeenCalledTimes(6);
+    expect(systemCalls()).toHaveLength(6);
   });
 
   it("shows static mode as offline while /system can't be read, and clears the overlay when it can", async () => {
@@ -559,7 +657,7 @@ describe("System Store's connection", () => {
     system.connect({ websocket: true });
     await settle();
 
-    expect(get).toHaveBeenCalledTimes(1);
+    expect(systemCalls()).toHaveLength(1);
     expect(FakeSocket.made).toHaveLength(1);
     expect(latest().closed).toBe(false);
   });
@@ -573,7 +671,7 @@ describe("System Store's connection", () => {
 
     expect(system.running).toBe(false);
     expect(FakeSocket.made).toHaveLength(1);
-    expect(get).toHaveBeenCalledTimes(1);
+    expect(systemCalls()).toHaveLength(1);
   });
 
   it("ignores non-object JSON frames without crashing or corrupting state", async () => {
@@ -593,5 +691,47 @@ describe("System Store's connection", () => {
     latest().send(frame());
     expect(system.live).toBe(true);
     expect(system.status).toBe("live");
+  });
+
+  it("clears omitted optional Wave 2 fields on both liveUpdate and staticUpdate", () => {
+    const system = store();
+    const withOptionals = {
+      ...staticMockData,
+      cpu: { ...staticMockData.cpu, per_core: [10, 20] },
+      gpu: { name: "RTX 3070", usage: 25, temp: 55, mem: { total: 8, used: 2, free: 6, percent: 25 } },
+      gpus: [{ name: "RTX 3070", usage: 25, temp: 55, mem: { total: 8, used: 2, free: 6, percent: 25 } }],
+      network_interfaces: [
+        { name: "Ethernet", rx_bytes_per_sec: 100, tx_bytes_per_sec: 50, speed_mbps: 1000, error_in: 0, error_out: 0, dropin: 0, dropout: 0 },
+      ],
+      pressure: { cpu_some_avg10: 1.5, mem_some_avg10: 0.2, mem_full_avg10: 0, io_some_avg10: 0.4, io_full_avg10: 0 },
+      battery: { percent: 80, state: "charging", ac_plugged: true },
+    };
+
+    system.staticUpdate(withOptionals);
+    expect(system.data.gpus).toHaveLength(1);
+    expect(system.data.battery?.percent).toBe(80);
+    expect(system.data.pressure?.cpu_some_avg10).toBe(1.5);
+    expect(system.data.network_interfaces).toHaveLength(1);
+    expect(system.data.cpu.per_core).toEqual([10, 20]);
+
+    system.staticUpdate(staticMockData);
+    expect(system.data.gpu).toBeUndefined();
+    expect(system.data.gpus).toBeUndefined();
+    expect(system.data.network_interfaces).toBeUndefined();
+    expect(system.data.pressure).toBeUndefined();
+    expect(system.data.battery).toBeUndefined();
+    expect(system.data.cpu.per_core).toBeUndefined();
+
+    system.liveUpdate(withOptionals);
+    expect(system.realtime.gpus).toHaveLength(1);
+    expect(system.realtime.battery?.percent).toBe(80);
+
+    system.liveUpdate(staticMockData);
+    expect(system.realtime.gpu).toBeNull();
+    expect(system.realtime.gpus).toEqual([]);
+    expect(system.realtime.network_interfaces).toEqual([]);
+    expect(system.realtime.pressure).toBeNull();
+    expect(system.realtime.battery).toBeNull();
+    expect(system.realtime.cpu.per_core).toEqual([]);
   });
 });

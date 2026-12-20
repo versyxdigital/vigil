@@ -15,6 +15,7 @@ describe("CpuDetail", () => {
   const getWrapper = () =>
     mount(CpuDetail, {
       props: testProps,
+      global: { stubs: { "font-awesome-icon": true } },
     });
 
   it("renders properly", () => {
@@ -33,6 +34,7 @@ describe("CpuDetail", () => {
     expect(getWrapper().text()).not.toContain("MODEL");
     const testSubject = mount(CpuDetail, {
       props: { detail: { ...testProps.detail, name: "Intel Core i7-11700" } },
+      global: { stubs: { "font-awesome-icon": true } },
     });
     expect(testSubject.text()).toContain("MODELIntel Core i7-11700");
   });
@@ -40,7 +42,22 @@ describe("CpuDetail", () => {
   it("shows n/a without a temperature sensor", () => {
     const testSubject = mount(CpuDetail, {
       props: { detail: { ...testProps.detail, temp: 0 } },
+      global: { stubs: { "font-awesome-icon": true } },
     });
     expect(testSubject.text()).toContain("TEMPn/a");
+  });
+
+  it("expands per-core bars when toggled", async () => {
+    const testSubject = mount(CpuDetail, {
+      props: { detail: { ...testProps.detail, per_core: [12.5, 88.0, 4.0, 95.0] } },
+      global: { stubs: { "font-awesome-icon": true } },
+    });
+    expect(testSubject.find(".core-grid").exists()).toBe(false);
+    await testSubject.find(".cores-toggle").trigger("click");
+    const cells = testSubject.findAll(".core-cell");
+    expect(cells).toHaveLength(4);
+    expect(cells[0].text()).toContain("C0");
+    expect(cells[0].text()).toContain("13%");
+    expect(cells[3].classes()).toContain("usage-critical");
   });
 });

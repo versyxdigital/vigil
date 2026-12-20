@@ -11,21 +11,32 @@ withDefaults(
     /** What the part is called (the processor's model, say), written
      *  small after the title in whatever room the line has left. */
     name?: string;
+    /** Optional coloured tag on the heading line (e.g. drive temperature). */
+    tag?: string;
+    tagColor?: string;
     icon?: string;
     band?: UsageBand;
     /** The reading, already formatted, and its unit. */
     value?: string;
     unit?: string;
+    /** Override the default ``${title} utilisation: ${band}`` tooltip. */
+    valueTitle?: string;
     /** A share from 0 to 100, drawn as a thin bar along the bottom. */
     bar?: number;
+    /** Override the default ``${title} used`` progressbar accessible label. */
+    barLabel?: string;
   }>(),
   {
     name: undefined,
+    tag: undefined,
+    tagColor: undefined,
     icon: undefined,
     band: undefined,
     value: undefined,
     unit: undefined,
+    valueTitle: undefined,
     bar: undefined,
+    barLabel: undefined,
   },
 );
 </script>
@@ -42,13 +53,18 @@ withDefaults(
         <div class="card-heading">
           <div class="card-title" :title="title">{{ title }}</div>
           <div v-if="name" class="card-name" :title="name">{{ name }}</div>
+          <div v-if="tag" class="card-tag" :style="tagColor ? { color: tagColor } : undefined">{{ tag }}</div>
         </div>
         <div v-if="$slots.sub" class="card-sub"><slot name="sub" /></div>
       </div>
       <div v-if="$slots.spark" class="card-spark" :class="{ wide: value === undefined }">
         <slot name="spark" />
       </div>
-      <div v-if="value !== undefined" class="card-value" :title="band ? `${title} utilisation: ${band}` : undefined">
+      <div
+        v-if="value !== undefined"
+        class="card-value"
+        :title="valueTitle ?? (band ? `${title} utilisation: ${band}` : undefined)"
+      >
         <span class="value-number">{{ value }}</span>
         <span v-if="unit" class="value-unit">{{ unit }}</span>
       </div>
@@ -58,7 +74,7 @@ withDefaults(
       v-if="bar !== undefined"
       class="card-bar"
       role="progressbar"
-      :aria-label="`${title} used`"
+      :aria-label="barLabel ?? `${title} used`"
       aria-valuemin="0"
       aria-valuemax="100"
       :aria-valuenow="Math.round(bar)"
@@ -120,7 +136,7 @@ withDefaults(
    short where that isn't enough. */
 .card-heading .card-title { flex: 0 1 auto; }
 .card-name {
-  flex: 1 1 0;
+  flex: 0 1 auto;
   min-width: 0;
   font-size: 10px;
   font-weight: 500;
@@ -129,6 +145,14 @@ withDefaults(
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+.card-tag {
+  flex: 0 0 auto;
+  font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10px;
+  line-height: 1.15;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 .card-title {
   font-size: 11px;

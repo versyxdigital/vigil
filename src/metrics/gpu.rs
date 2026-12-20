@@ -1,14 +1,16 @@
-//! The graphics card: how busy it is, its memory and its temperature.
+//! The graphics cards: how busy each is, its memory and its temperature.
 //!
 //! - Windows reads the counters behind Task Manager's GPU figures, which
 //!   cover every make of card (``gpu_windows.rs``).
 //! - Linux reads what the kernel's own graphics drivers publish under
-//!   ``/sys/class/drm`` (``gpu_linux.rs``), which today means AMD cards.
+//!   ``/sys/class/drm`` (``gpu_linux.rs``) and dynamically loads
+//!   ``libnvidia-ml.so.1`` on a background thread for NVIDIA cards
+//!   (``gpu_nvidia_linux.rs``).
 //! - Anywhere else, and on a machine with no card these can read, there
 //!   is no reading and the payload's ``gpu`` is ``null``.
 //!
-//! Nothing here needs admin rights, a vendor's library or a driver of
-//! our own.
+//! Nothing here needs admin rights, a compile-time vendor SDK, or a driver
+//! of our own.
 
 #[cfg(windows)]
 use std::collections::HashMap;
@@ -34,14 +36,14 @@ impl Reader {
         }
     }
 
-    /// The newest reading, or ``None`` where there is no card to read.
-    pub fn read(&mut self) -> Option<Gpu> {
+    /// Every readable graphics card, primary (most memory) first.
+    pub fn read_all(&mut self) -> Vec<Gpu> {
         #[cfg(windows)]
-        return self.windows.read();
+        return self.windows.read_all();
         #[cfg(target_os = "linux")]
-        return self.linux.read();
+        return self.linux.read_all();
         #[cfg(not(any(windows, target_os = "linux")))]
-        None
+        Vec::new()
     }
 
     /// How busy each process keeps the graphics cards, in percent, by

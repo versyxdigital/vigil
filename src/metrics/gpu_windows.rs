@@ -38,7 +38,8 @@ const SHARED: &str = "\\GPU Adapter Memory(*)\\Shared Usage";
 /// What the thread last read.
 #[derive(Default)]
 struct Latest {
-    gpu: Option<Gpu>,
+    /// Every readable adapter, primary first (most dedicated memory first).
+    gpus: Vec<Gpu>,
     /// Percent of a card by pid; ``None`` until the counters have been
     /// read, and on a PC that hasn't got them.
     by_process: Option<HashMap<u32, f64>>,
@@ -63,8 +64,11 @@ impl Reader {
         Self { latest }
     }
 
-    pub fn read(&self) -> Option<Gpu> {
-        self.latest.lock().ok()?.gpu.clone()
+    pub fn read_all(&self) -> Vec<Gpu> {
+        self.latest
+            .lock()
+            .map(|guard| guard.gpus.clone())
+            .unwrap_or_default()
     }
 
     pub fn by_process(&self) -> Option<HashMap<u32, f64>> {
@@ -202,7 +206,7 @@ fn poll(latest: Weak<Mutex<Latest>>) {
                 adapters = kmt::adapters();
                 counters = Counters::open();
                 if counters.is_none() {
-                    reading = Read::Fresh(None, None);
+                    reading = Read::Fresh(Vec::new(), None);
                 }
             }
             _ => {}
@@ -210,17 +214,22 @@ fn poll(latest: Weak<Mutex<Latest>>) {
 
         // The first sample of a rate has no value: keep what is shown
         // rather than flash an empty card.
-        if let Read::Fresh(gpu, by_process) = reading {
-            let name = gpu.as_ref().map(|g| g.name.clone());
-            if said.as_ref() != Some(&name) {
-                match &name {
-                    Some(name) => tracing::info!("GPU: reading {}", name),
+        if let Read::Fresh(gpus, by_process) = reading {
+            let names = (!gpus.is_empty()).then(|| {
+                gpus.iter()
+                    .map(|g| g.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            });
+            if said.as_ref() != Some(&names) {
+                match &names {
+                    Some(names) => tracing::info!("GPU: reading {}", names),
                     None => tracing::info!("GPU: no graphics card to read"),
                 }
-                said = Some(name);
+                said = Some(names);
             }
             if let Ok(mut latest) = out.lock() {
-                *latest = Latest { gpu, by_process };
+                *latest = Latest { gpus, by_process };
             }
         }
         drop(out);
@@ -230,40 +239,47 @@ fn poll(latest: Weak<Mutex<Latest>>) {
 }
 
 enum Read {
-    /// A reading, or that there is no card to read.
-    Fresh(Option<Gpu>, Option<HashMap<u32, f64>>),
+    /// Readings for every adapter (primary first), or empty when none exist.
+    Fresh(Vec<Gpu>, Option<HashMap<u32, f64>>),
     /// Nothing new this time.
     NotYet,
 }
 
 fn read(counters: Option<&mut Counters>, adapters: &[Adapter]) -> Read {
     let Some(counters) = counters else {
-        return Read::Fresh(None, None);
+        return Read::Fresh(Vec::new(), None);
     };
     let Some(engines) = counters.engines.sample() else {
         return Read::NotYet;
     };
     let by_process = Some(gpu_counters::usage_by_process(&engines));
-    let Some(adapter) = gpu_counters::primary(adapters) else {
-        return Read::Fresh(None, by_process);
-    };
+    let ordered = gpu_counters::ordered(adapters);
+    if ordered.is_empty() {
+        return Read::Fresh(Vec::new(), by_process);
+    }
     let dedicated =
         Counters::sample_memory(&mut counters.dedicated, &mut counters.dedicated_misses);
     let shared = Counters::sample_memory(&mut counters.shared, &mut counters.shared_misses);
-    // A laptop's sleeping card is left asleep: asking its driver for the
-    // temperature could wake it, so that waits until something uses it.
-    let awake = !adapter.sleeps || gpu_counters::usage(&engines, adapter.luid) > 0.0;
-    let celsius = awake.then(|| kmt::temperature(adapter.luid)).flatten();
-    Read::Fresh(
-        Some(gpu_counters::reading(
-            adapter,
-            &engines,
-            dedicated.as_deref(),
-            shared.as_deref(),
-            celsius,
-        )),
-        by_process,
-    )
+
+    let gpus = ordered
+        .into_iter()
+        .map(|adapter| {
+            // Compute engine usage once per adapter and leave a laptop's
+            // sleeping discrete card asleep: asking its driver for the
+            // temperature could wake it, so that waits until something uses it.
+            let adapter_usage = gpu_counters::usage(&engines, adapter.luid);
+            let awake = !adapter.sleeps || adapter_usage > 0.0;
+            let celsius = awake.then(|| kmt::temperature(adapter.luid)).flatten();
+            gpu_counters::reading_with_usage(
+                adapter,
+                adapter_usage,
+                dedicated.as_deref(),
+                shared.as_deref(),
+                celsius,
+            )
+        })
+        .collect();
+    Read::Fresh(gpus, by_process)
 }
 
 /// What the cards say about themselves, asked through the kernel's

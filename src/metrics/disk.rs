@@ -170,10 +170,15 @@ pub struct VolumeIoPrev {
 }
 
 /// Every disk worth listing, the primary one first, each with its own
-/// reads and writes since the last call.
+/// reads and writes since the last call and optional drive temperature from
+/// the slow-tier cache.
 // Only Linux filters entries out; elsewhere every listed disk is kept.
 #[cfg_attr(not(target_os = "linux"), allow(clippy::unnecessary_filter_map))]
-pub fn collect_all(disks: &Disks, prev: &mut VolumeIoPrev) -> Vec<DiskInfo> {
+pub fn collect_all(
+    disks: &Disks,
+    prev: &mut VolumeIoPrev,
+    temps: &HashMap<String, f64>,
+) -> Vec<DiskInfo> {
     #[cfg(target_os = "linux")]
     let nodev = nodev_filesystems();
     #[cfg(target_os = "linux")]
@@ -235,6 +240,7 @@ pub fn collect_all(disks: &Disks, prev: &mut VolumeIoPrev) -> Vec<DiskInfo> {
                 counters.insert(mountpoint.clone(), now_c);
             }
 
+            let temp = temps.get(&mountpoint).copied();
             let u = usage_for(d);
             Some(DiskInfo {
                 device,
@@ -246,6 +252,7 @@ pub fn collect_all(disks: &Disks, prev: &mut VolumeIoPrev) -> Vec<DiskInfo> {
                 free: bytes_to_gib(u.free),
                 percent: u.percent,
                 io,
+                temp,
             })
         })
         .collect();
@@ -533,9 +540,321 @@ pub fn collect_io(prev: &mut Option<DiskIoPrev>) -> DiskIo {
     )
 }
 
+/// Plausible storage drive temperature range in °C. Filters out unset (0 °C)
+/// and sentinel values from drives without thermal sensors.
+#[cfg(any(windows, target_os = "linux", test))]
+const DRIVE_PLAUSIBLE_C: std::ops::RangeInclusive<f64> = 5.0..=110.0;
+
+/// Read drive temperatures keyed by mount point, called on the very slow
+/// cadence (every 30 ticks) so fast ticks do zero extra storage IOCTLs or
+/// sysfs walks.
+pub fn collect_temps(disks: &Disks) -> HashMap<String, f64> {
+    #[cfg(windows)]
+    {
+        collect_temps_windows(disks)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        collect_temps_linux(disks)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = disks;
+        HashMap::new()
+    }
+}
+
+/// Strips a Linux partition suffix from a kernel block device name:
+/// ``nvme0n1p2`` -> ``nvme0n1``, ``mmcblk0p1`` -> ``mmcblk0``, ``sda1`` -> ``sda``.
+#[cfg(any(target_os = "linux", test))]
+fn base_block_device(name: &str) -> &str {
+    // NVMe / MMC / loop partitions end with ``p<digits>`` after a digit.
+    if let Some(pos) = name.rfind('p')
+        && pos > 0
+        && pos + 1 < name.len()
+        && name.as_bytes()[pos - 1].is_ascii_digit()
+        && name[pos + 1..].bytes().all(|b| b.is_ascii_digit())
+    {
+        return &name[..pos];
+    }
+    // SCSI / virtio / IDE partitions end with trailing digits (``sda1`` -> ``sda``).
+    if !name.starts_with("dm-")
+        && !name.starts_with("md")
+        && !name.starts_with("loop")
+        && !name.starts_with("nvme")
+        && !name.starts_with("mmcblk")
+    {
+        let trimmed = name.trim_end_matches(|c: char| c.is_ascii_digit());
+        if !trimmed.is_empty() && trimmed.len() < name.len() {
+            return trimmed;
+        }
+    }
+    name
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_hwmon_drive_temp(raw: &str) -> Option<f64> {
+    let milli = raw.trim().parse::<i64>().ok()?;
+    let celsius = super::round1(milli as f64 / 1000.0);
+    DRIVE_PLAUSIBLE_C.contains(&celsius).then_some(celsius)
+}
+
+#[cfg(target_os = "linux")]
+fn read_block_temp_linux(base: &str) -> Option<f64> {
+    let candidates = [
+        std::path::PathBuf::from(format!("/sys/block/{base}/device/hwmon")),
+        std::path::PathBuf::from(format!("/sys/block/{base}/device/device/hwmon")),
+    ];
+    for hwmon_root in candidates {
+        let Ok(entries) = std::fs::read_dir(hwmon_root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if let Ok(raw) = std::fs::read_to_string(entry.path().join("temp1_input"))
+                && let Some(temp) = parse_hwmon_drive_temp(&raw)
+            {
+                return Some(temp);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn collect_temps_linux(disks: &Disks) -> HashMap<String, f64> {
+    let mut by_base: HashMap<String, Option<f64>> = HashMap::new();
+    let mut out = HashMap::new();
+    for d in disks.iter() {
+        let device = d.name().to_string_lossy();
+        if !device.starts_with('/') {
+            continue;
+        }
+        let Some(kname) = stat_name(&device) else {
+            continue;
+        };
+        let mut base = base_block_device(&kname).to_string();
+        // Follow stacked unambiguous dm-slaves (e.g. LVM-on-LUKS on NVMe),
+        // bounded to 4 hops to guard against cycles or deep virtual stacks.
+        for _ in 0..4 {
+            if !base.starts_with("dm-") {
+                break;
+            }
+            let Ok(mut slaves) = std::fs::read_dir(format!("/sys/class/block/{base}/slaves"))
+            else {
+                break;
+            };
+            let (Some(Ok(first)), None) = (slaves.next(), slaves.next()) else {
+                break;
+            };
+            let slave = first.file_name().to_string_lossy().into_owned();
+            let next = base_block_device(&slave).to_string();
+            if next == base {
+                break;
+            }
+            base = next;
+        }
+        let temp = *by_base
+            .entry(base.clone())
+            .or_insert_with(|| read_block_temp_linux(&base));
+        if let Some(t) = temp {
+            out.insert(d.mount_point().to_string_lossy().into_owned(), t);
+        }
+    }
+    out
+}
+
+/// Safely extracts the first plausible drive temperature (in °C) from a raw
+/// ``STORAGE_TEMPERATURE_DATA_DESCRIPTOR`` buffer returned by
+/// ``IOCTL_STORAGE_QUERY_PROPERTY``. Reading at byte offsets avoids casting
+/// unvalidated driver bytes into Rust ``bool`` fields.
+#[cfg(windows)]
+fn parse_windows_temp_descriptor(buf: &[u8]) -> Option<f64> {
+    use windows_sys::Win32::System::Ioctl::{
+        STORAGE_TEMPERATURE_DATA_DESCRIPTOR, STORAGE_TEMPERATURE_INFO,
+        STORAGE_TEMPERATURE_VALUE_NOT_REPORTED,
+    };
+
+    let info_count_off = std::mem::offset_of!(STORAGE_TEMPERATURE_DATA_DESCRIPTOR, InfoCount);
+    let info_base = std::mem::offset_of!(STORAGE_TEMPERATURE_DATA_DESCRIPTOR, TemperatureInfo);
+    let temp_off = std::mem::offset_of!(STORAGE_TEMPERATURE_INFO, Temperature);
+    let info_size = std::mem::size_of::<STORAGE_TEMPERATURE_INFO>();
+
+    if buf.len() < info_base + info_size {
+        return None;
+    }
+    let count = u16::from_ne_bytes([buf[info_count_off], buf[info_count_off + 1]]) as usize;
+    let max_entries = (buf.len() - info_base) / info_size;
+    let entries = count.min(max_entries);
+
+    for i in 0..entries {
+        let off = info_base + i * info_size + temp_off;
+        let raw = i16::from_ne_bytes([buf[off], buf[off + 1]]);
+        if raw == STORAGE_TEMPERATURE_VALUE_NOT_REPORTED as i16 {
+            continue;
+        }
+        let celsius = f64::from(raw);
+        if DRIVE_PLAUSIBLE_C.contains(&celsius) {
+            return Some(celsius);
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn volume_disk_number(volume_dev: &str) -> Option<u32> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
+        OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::VOLUME_DISK_EXTENTS;
+
+    let path: Vec<u16> = volume_dev.encode_utf16().chain([0]).collect();
+    // SAFETY: ``path`` is NUL-terminated; handle is closed below on every path.
+    let handle = unsafe {
+        CreateFileW(
+            path.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let mut extents = VOLUME_DISK_EXTENTS::default();
+    let mut returned = 0u32;
+    // SAFETY: ``extents`` is a valid, aligned writable ``VOLUME_DISK_EXTENTS``.
+    let ok = unsafe {
+        DeviceIoControl(
+            handle,
+            IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
+            std::ptr::null(),
+            0,
+            (&mut extents as *mut VOLUME_DISK_EXTENTS).cast(),
+            std::mem::size_of::<VOLUME_DISK_EXTENTS>() as u32,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    // SAFETY: ``handle`` came from ``CreateFileW`` above.
+    unsafe { CloseHandle(handle) };
+    if ok == 0
+        || (returned as usize) < std::mem::size_of::<VOLUME_DISK_EXTENTS>()
+        || extents.NumberOfDiskExtents == 0
+    {
+        return None;
+    }
+    Some(extents.Extents[0].DiskNumber)
+}
+
+#[cfg(windows)]
+fn query_storage_temp(device: &str) -> Option<f64> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::{
+        IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_PROPERTY_QUERY,
+        StorageAdapterTemperatureProperty, StorageDeviceTemperatureProperty,
+    };
+
+    #[repr(C, align(8))]
+    struct AlignedBuf([u8; 512]);
+
+    let path: Vec<u16> = device.encode_utf16().chain([0]).collect();
+    // SAFETY: ``path`` is NUL-terminated; handle is closed below on every path.
+    let handle = unsafe {
+        CreateFileW(
+            path.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+
+    let mut result = None;
+    for prop in [
+        StorageDeviceTemperatureProperty,
+        StorageAdapterTemperatureProperty,
+    ] {
+        let query = STORAGE_PROPERTY_QUERY {
+            PropertyId: prop,
+            QueryType: PropertyStandardQuery,
+            AdditionalParameters: [0],
+        };
+        let mut buf = AlignedBuf([0u8; 512]);
+        let mut returned = 0u32;
+        // SAFETY: ``query`` and ``buf`` are valid, aligned stack buffers matching
+        // the byte lengths passed to ``DeviceIoControl``.
+        let ok = unsafe {
+            DeviceIoControl(
+                handle,
+                IOCTL_STORAGE_QUERY_PROPERTY,
+                (&query as *const STORAGE_PROPERTY_QUERY).cast(),
+                std::mem::size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+                buf.0.as_mut_ptr().cast(),
+                buf.0.len() as u32,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok != 0
+            && let Some(temp) =
+                parse_windows_temp_descriptor(&buf.0[..buf.0.len().min(returned as usize)])
+        {
+            result = Some(temp);
+            break;
+        }
+    }
+
+    // SAFETY: ``handle`` came from ``CreateFileW`` above.
+    unsafe { CloseHandle(handle) };
+    result
+}
+
+#[cfg(windows)]
+fn collect_temps_windows(disks: &Disks) -> HashMap<String, f64> {
+    let mut by_drive: HashMap<u32, Option<f64>> = HashMap::new();
+    let mut out = HashMap::new();
+
+    for d in disks.iter() {
+        let mountpoint = d.mount_point().to_string_lossy().into_owned();
+        let Some(vol_dev) = volume_device(&mountpoint) else {
+            continue;
+        };
+        let temp = if let Some(disk_num) = volume_disk_number(&vol_dev) {
+            *by_drive.entry(disk_num).or_insert_with(|| {
+                query_storage_temp(&format!(r"\\.\PhysicalDrive{disk_num}"))
+                    .or_else(|| query_storage_temp(&vol_dev))
+            })
+        } else {
+            query_storage_temp(&vol_dev)
+        };
+        if let Some(t) = temp {
+            out.insert(mountpoint, t);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{IoCounters, Usage, parse_diskstats, rates, volume_device};
+    use super::{
+        IoCounters, Usage, base_block_device, parse_diskstats, parse_hwmon_drive_temp, rates,
+        volume_device,
+    };
 
     #[test]
     fn percent_uses_df_denominator() {
@@ -650,5 +969,46 @@ mod tests {
             "wrote {WRITTEN} bytes to {drive} and its counters grew by {grew}"
         );
         assert!(after.write_ops > before.write_ops);
+    }
+
+    #[test]
+    fn linux_block_device_and_hwmon_temp_parsers_work() {
+        assert_eq!(base_block_device("nvme0n1p2"), "nvme0n1");
+        assert_eq!(base_block_device("nvme0n1"), "nvme0n1");
+        assert_eq!(base_block_device("mmcblk0p1"), "mmcblk0");
+        assert_eq!(base_block_device("sda1"), "sda");
+        assert_eq!(base_block_device("vda12"), "vda");
+        assert_eq!(base_block_device("dm-0"), "dm-0");
+        assert_eq!(base_block_device("loop0"), "loop0");
+        assert_eq!(base_block_device("loop0p1"), "loop0");
+        assert_eq!(parse_hwmon_drive_temp("38500\n"), Some(38.5));
+        assert_eq!(parse_hwmon_drive_temp("0\n"), None);
+        assert_eq!(parse_hwmon_drive_temp("255000\n"), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_temp_descriptor_parser_handles_composite_and_sentinel() {
+        use windows_sys::Win32::System::Ioctl::{
+            STORAGE_TEMPERATURE_DATA_DESCRIPTOR, STORAGE_TEMPERATURE_INFO,
+            STORAGE_TEMPERATURE_VALUE_NOT_REPORTED,
+        };
+
+        let mut buf = [0u8; 256];
+        let count_off = std::mem::offset_of!(STORAGE_TEMPERATURE_DATA_DESCRIPTOR, InfoCount);
+        let base = std::mem::offset_of!(STORAGE_TEMPERATURE_DATA_DESCRIPTOR, TemperatureInfo);
+        let temp_off = std::mem::offset_of!(STORAGE_TEMPERATURE_INFO, Temperature);
+        let stride = std::mem::size_of::<STORAGE_TEMPERATURE_INFO>();
+
+        // Two sensors: first reports NOT_REPORTED, second reports 41 °C.
+        buf[count_off..count_off + 2].copy_from_slice(&2u16.to_ne_bytes());
+        buf[base + temp_off..base + temp_off + 2]
+            .copy_from_slice(&(STORAGE_TEMPERATURE_VALUE_NOT_REPORTED as i16).to_ne_bytes());
+        buf[base + stride + temp_off..base + stride + temp_off + 2]
+            .copy_from_slice(&41i16.to_ne_bytes());
+        assert_eq!(super::parse_windows_temp_descriptor(&buf), Some(41.0));
+
+        // Short buffer returns None safely.
+        assert_eq!(super::parse_windows_temp_descriptor(&buf[..8]), None);
     }
 }

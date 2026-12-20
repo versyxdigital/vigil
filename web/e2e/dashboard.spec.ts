@@ -116,6 +116,33 @@ async function collector(page: Page, feed: (socket: WebSocketRoute, before: numb
     (route) => route.fulfill({ json: probes }),
   );
   await page.route(
+    (url) => url.pathname === "/events",
+    (route) => route.fulfill({ json: { active_count: 0, severity: "ok", events: [] } }),
+  );
+  await page.route(
+    (url) => url.pathname === "/history",
+    (route) =>
+      route.fulfill({
+        json: {
+          interval_ms: 1000,
+          points: {
+            ts_ms: [],
+            cpu: [],
+            gpu: [],
+            mem_percent: [],
+            mem_used: [],
+            disk_read: [],
+            disk_write: [],
+            disk_read_iops: [],
+            disk_write_iops: [],
+            rx: [],
+            tx: [],
+            disks: {},
+          },
+        },
+      }),
+  );
+  await page.route(
     (url) => url.pathname === "/worker",
     (route) => {
       calls.worker++;
@@ -123,6 +150,10 @@ async function collector(page: Page, feed: (socket: WebSocketRoute, before: numb
         json: { id: `worker-${calls.worker}`, url: null, message: "Websocket connection ready" },
       });
     },
+  );
+  await page.route(
+    (url) => url.pathname === "/auth/status",
+    (route) => route.fulfill({ json: { required: false, authenticated: true } }),
   );
   await page.route(
     (url) => url.pathname.startsWith("/control"),

@@ -15,9 +15,10 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
-use super::form;
+use super::form::{self, AlertFields, ThresholdFields};
 use super::log::Log;
-use crate::config::{MAX_PROBES, Settings};
+use crate::alerts::TestAlertRequest;
+use crate::config::{MAX_PROBES, Settings, TempThresholds, UsageThresholds};
 use crate::log::Line;
 use crate::native::ui::{Check, Form, LogRow, Note, ServerVerdict, SettingsWindow, Verdict};
 use crate::server::control::{Changed, OpenTarget, ServerAction, StatusBody};
@@ -33,10 +34,15 @@ const NOTE_ERROR: i32 = 2;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Section {
     Server = 0,
+    Auth,
     Connections,
+    Desktop,
     Logs,
     Checks,
+    Thresholds,
+    Alerts,
     About,
+    Diagnostics,
 }
 
 /// Something for the collector to do.
@@ -46,6 +52,7 @@ pub enum Work {
     Change(Value),
     Server(ServerAction),
     Open(OpenTarget),
+    TestAlert(TestAlertRequest),
     Quit,
 }
 
@@ -65,6 +72,14 @@ pub enum Request {
     Job(Job),
     /// Have the compact window follow the readings live, or stop.
     Live(bool),
+    /// Add or remove Vigil from the Windows sign-in ``Run`` key.
+    StartWithWindows(bool),
+    /// Enable or disable the opt-in 8-step CPU/RAM tray meter icon.
+    TrayMeter(bool),
+    /// Register or clear the global show/hide hotkey chord.
+    Hotkey(String),
+    /// Copy a privacy-safe Markdown diagnostics summary to the clipboard.
+    CopyDiagnostics,
     /// Open a web address in the browser.
     Link(String),
     Minimize,
@@ -78,6 +93,8 @@ pub enum Outcome {
     Changed(Box<Changed>),
     /// The server was started or stopped: where things stand.
     Status(Box<StatusBody>),
+    /// An action returned a dynamic confirmation message (e.g. test alert).
+    Message(String),
     Done,
 }
 
@@ -87,7 +104,7 @@ struct State {
     /// The settings as they were last saved.
     saved: Settings,
     /// When each section's note is to be taken away, if it is.
-    notes_until: [Option<Instant>; 5],
+    notes_until: [Option<Instant>; 10],
 }
 
 /// What the layout's callbacks share.
@@ -119,7 +136,7 @@ impl View {
             state: RefCell::new(State {
                 status,
                 saved,
-                notes_until: [None; 5],
+                notes_until: [None; 10],
             }),
             log: RefCell::new(Log::default()),
             checks: Rc::new(VecModel::default()),
@@ -130,8 +147,11 @@ impl View {
         inner.show_status(&ui);
         inner.show_saved(&ui);
         inner.fill_server_form(&ui);
+        inner.fill_auth_form(&ui);
         inner.fill_connections_form(&ui);
         inner.fill_checks_form(&ui);
+        inner.fill_thresholds_form(&ui);
+        inner.fill_alerts_form(&ui);
         listen(&ui, &inner);
         View { ui, inner }
     }
@@ -143,6 +163,45 @@ impl View {
     /// Shows whether the compact window follows the readings live.
     pub fn show_live(&self, live: bool) {
         self.ui.global::<Form>().set_live(live);
+    }
+
+    /// Shows the Windows desktop & tray preferences (startup, tray meter, hotkey).
+    pub fn show_desktop(
+        &self,
+        start_with_windows: bool,
+        tray_meter: bool,
+        hotkey: &str,
+        hotkey_registered: bool,
+    ) {
+        let form = self.ui.global::<Form>();
+        form.set_start_with_windows(start_with_windows);
+        form.set_tray_meter(tray_meter);
+        form.set_hotkey(hotkey.into());
+        form.set_hotkey_registered(hotkey_registered);
+    }
+
+    /// Shows the outcome of a desktop preference change beside the hotkey picker.
+    pub fn desktop_result(&self, result: Result<&str, String>, now: Instant) {
+        let form = self.ui.global::<Form>();
+        match result {
+            Ok(msg) => self.inner.say(&form, Section::Desktop, NOTE_OK, msg, now),
+            Err(why) => self
+                .inner
+                .say(&form, Section::Desktop, NOTE_ERROR, &why, now),
+        }
+    }
+
+    /// Shows the outcome of copying diagnostics beside the Copy Markdown button.
+    pub fn diagnostics_result(&self, result: Result<&str, String>, now: Instant) {
+        let form = self.ui.global::<Form>();
+        match result {
+            Ok(msg) => self
+                .inner
+                .say(&form, Section::Diagnostics, NOTE_OK, msg, now),
+            Err(why) => self
+                .inner
+                .say(&form, Section::Diagnostics, NOTE_ERROR, &why, now),
+        }
     }
 
     /// The number of the newest log line shown, to ask for those after.
@@ -205,6 +264,7 @@ impl View {
         set_busy(&form, section, false);
         match result {
             Ok(outcome) => {
+                let mut dynamic_done = None;
                 match outcome {
                     Outcome::Changed(changed) => {
                         {
@@ -216,19 +276,27 @@ impl View {
                         self.inner.show_saved(&self.ui);
                         match section {
                             Section::Server => self.inner.fill_server_form(&self.ui),
+                            Section::Auth => self.inner.fill_auth_form(&self.ui),
                             Section::Connections => self.inner.fill_connections_form(&self.ui),
                             Section::Checks => self.inner.fill_checks_form(&self.ui),
-                            Section::Logs | Section::About => {}
+                            Section::Thresholds => self.inner.fill_thresholds_form(&self.ui),
+                            Section::Alerts => self.inner.fill_alerts_form(&self.ui),
+                            Section::Logs
+                            | Section::Desktop
+                            | Section::About
+                            | Section::Diagnostics => {}
                         }
                         revise(&form);
                     }
                     Outcome::Status(status) => self.show(*status),
+                    Outcome::Message(msg) => dynamic_done = Some(msg),
                     Outcome::Done => {}
                 }
-                if done.is_empty() {
+                let text = dynamic_done.as_deref().unwrap_or(done);
+                if text.is_empty() {
                     self.inner.say(&form, section, 0, "", now);
                 } else {
-                    self.inner.say(&form, section, NOTE_OK, done, now);
+                    self.inner.say(&form, section, NOTE_OK, text, now);
                 }
             }
             Err(why) => self.inner.say(&form, section, NOTE_ERROR, &why, now),
@@ -258,12 +326,17 @@ impl View {
     }
 }
 
-const SECTIONS: [Section; 5] = [
+const SECTIONS: [Section; 10] = [
     Section::Server,
+    Section::Auth,
     Section::Connections,
+    Section::Desktop,
     Section::Logs,
     Section::Checks,
+    Section::Thresholds,
+    Section::Alerts,
     Section::About,
+    Section::Diagnostics,
 ];
 
 /// Has the forms' verdicts worked out again: what they are compared with
@@ -275,9 +348,13 @@ fn revise(form: &Form) {
 fn set_busy(form: &Form, section: Section, busy: bool) {
     match section {
         Section::Server => form.set_server_busy(busy),
+        Section::Auth => form.set_auth_busy(busy),
         Section::Connections => form.set_connections_busy(busy),
+        Section::Desktop | Section::Diagnostics => {}
         Section::Logs => form.set_logs_busy(busy),
         Section::Checks => form.set_checks_busy(busy),
+        Section::Thresholds => form.set_thresholds_busy(busy),
+        Section::Alerts => form.set_alerts_busy(busy),
         Section::About => form.set_about_busy(busy),
     }
 }
@@ -285,9 +362,13 @@ fn set_busy(form: &Form, section: Section, busy: bool) {
 fn busy(form: &Form, section: Section) -> bool {
     match section {
         Section::Server => form.get_server_busy(),
+        Section::Auth => form.get_auth_busy(),
         Section::Connections => form.get_connections_busy(),
+        Section::Desktop | Section::Diagnostics => false,
         Section::Logs => form.get_logs_busy(),
         Section::Checks => form.get_checks_busy(),
+        Section::Thresholds => form.get_thresholds_busy(),
+        Section::Alerts => form.get_alerts_busy(),
         Section::About => form.get_about_busy(),
     }
 }
@@ -295,10 +376,15 @@ fn busy(form: &Form, section: Section) -> bool {
 fn set_note(form: &Form, section: Section, note: Note) {
     match section {
         Section::Server => form.set_server_note(note),
+        Section::Auth => form.set_auth_note(note),
         Section::Connections => form.set_connections_note(note),
+        Section::Desktop => form.set_desktop_note(note),
         Section::Logs => form.set_logs_note(note),
         Section::Checks => form.set_checks_note(note),
+        Section::Thresholds => form.set_thresholds_note(note),
+        Section::Alerts => form.set_alerts_note(note),
         Section::About => form.set_about_note(note),
+        Section::Diagnostics => form.set_diagnostics_note(note),
     }
 }
 
@@ -346,6 +432,7 @@ impl Inner {
         form.set_log_level_locked(status.log_level_locked);
         form.set_version(status.version.into());
         form.set_uptime(form::uptime(status.uptime_secs).into());
+        form.set_footprint(form::footprint(&status.footprint).into());
         form.set_settings_path(status.paths.settings.as_str().into());
         form.set_log_path(status.paths.log.as_str().into());
     }
@@ -357,6 +444,14 @@ impl Inner {
         let form = ui.global::<Form>();
         form.set_logging(state.saved.logging_enabled);
         form.set_log_level(form::level_shown(&state.saved.log_level).into());
+        form.set_api_token_set(!state.saved.api_token.is_empty());
+    }
+
+    fn fill_auth_form(&self, ui: &SettingsWindow) {
+        let token = self.state.borrow().saved.api_token.clone();
+        let form = ui.global::<Form>();
+        form.set_api_token(token.as_str().into());
+        form.set_api_token_set(!token.is_empty());
     }
 
     fn fill_server_form(&self, ui: &SettingsWindow) {
@@ -419,6 +514,73 @@ impl Inner {
             .map(|check| (check.name.to_string(), check.url.to_string()))
             .collect()
     }
+
+    fn fill_thresholds_values(
+        &self,
+        ui: &SettingsWindow,
+        usage: UsageThresholds,
+        temp: TempThresholds,
+    ) {
+        let form = ui.global::<Form>();
+        form.set_u_cpu_w(form::shown(usage.cpu.warning).into());
+        form.set_u_cpu_c(form::shown(usage.cpu.critical).into());
+        form.set_u_gpu_w(form::shown(usage.gpu.warning).into());
+        form.set_u_gpu_c(form::shown(usage.gpu.critical).into());
+        form.set_u_mem_w(form::shown(usage.memory.warning).into());
+        form.set_u_mem_c(form::shown(usage.memory.critical).into());
+        form.set_u_disk_w(form::shown(usage.disk.warning).into());
+        form.set_u_disk_c(form::shown(usage.disk.critical).into());
+        form.set_t_cpu_w(form::shown(temp.cpu.warning).into());
+        form.set_t_cpu_c(form::shown(temp.cpu.critical).into());
+        form.set_t_gpu_w(form::shown(temp.gpu.warning).into());
+        form.set_t_gpu_c(form::shown(temp.gpu.critical).into());
+        form.set_t_disk_w(form::shown(temp.disk.warning).into());
+        form.set_t_disk_c(form::shown(temp.disk.critical).into());
+        form.set_thresholds_edits(form.get_thresholds_edits().wrapping_add(1));
+    }
+
+    fn fill_thresholds_form(&self, ui: &SettingsWindow) {
+        let (usage, temp) = {
+            let state = self.state.borrow();
+            (state.saved.usage_thresholds, state.saved.temp_thresholds)
+        };
+        self.fill_thresholds_values(ui, usage, temp);
+    }
+
+    fn fill_alerts_form(&self, ui: &SettingsWindow) {
+        let alerts = self.state.borrow().saved.alerts.clone();
+        let form = ui.global::<Form>();
+        form.set_alerts_enabled(alerts.enabled);
+        form.set_alerts_desktop(alerts.desktop_notifications);
+        form.set_alerts_sustain(alerts.sustain_seconds.to_string().into());
+        form.set_alerts_cooldown(alerts.cooldown_seconds.to_string().into());
+        form.set_alerts_webhook_url(alerts.webhook_url.as_str().into());
+        form.set_alerts_webhook_format(alerts.webhook_format.as_str().into());
+        form.set_alerts_edits(form.get_alerts_edits().wrapping_add(1));
+    }
+}
+
+fn read_thresholds(form: &Form) -> ThresholdFields {
+    ThresholdFields {
+        u_cpu: (form.get_u_cpu_w().into(), form.get_u_cpu_c().into()),
+        u_gpu: (form.get_u_gpu_w().into(), form.get_u_gpu_c().into()),
+        u_mem: (form.get_u_mem_w().into(), form.get_u_mem_c().into()),
+        u_disk: (form.get_u_disk_w().into(), form.get_u_disk_c().into()),
+        t_cpu: (form.get_t_cpu_w().into(), form.get_t_cpu_c().into()),
+        t_gpu: (form.get_t_gpu_w().into(), form.get_t_gpu_c().into()),
+        t_disk: (form.get_t_disk_w().into(), form.get_t_disk_c().into()),
+    }
+}
+
+fn read_alerts(form: &Form) -> AlertFields {
+    AlertFields {
+        enabled: form.get_alerts_enabled(),
+        desktop_notifications: form.get_alerts_desktop(),
+        sustain: form.get_alerts_sustain().into(),
+        cooldown: form.get_alerts_cooldown().into(),
+        webhook_url: form.get_alerts_webhook_url().into(),
+        webhook_format: form.get_alerts_webhook_format().into(),
+    }
 }
 
 /// Connects the layout's callbacks.
@@ -435,6 +597,17 @@ fn listen(ui: &SettingsWindow, inner: &Rc<Inner>) {
                 dirty: verdict.dirty,
                 savable: verdict.savable,
                 port_valid: verdict.port_valid,
+            }
+        }
+    });
+    form.on_auth_verdict({
+        let inner = inner.clone();
+        move |token, _revision| {
+            let state = inner.state.borrow();
+            let verdict = form::auth(&token, &state.saved);
+            Verdict {
+                dirty: verdict.dirty,
+                problem: verdict.problem.into(),
             }
         }
     });
@@ -455,6 +628,36 @@ fn listen(ui: &SettingsWindow, inner: &Rc<Inner>) {
             let rows = inner.check_rows();
             let state = inner.state.borrow();
             let verdict = form::checks(&rows, &timeout, &state.saved);
+            Verdict {
+                dirty: verdict.dirty,
+                problem: verdict.problem.into(),
+            }
+        }
+    });
+    form.on_thresholds_verdict({
+        let (ui, inner) = (ui.as_weak(), inner.clone());
+        move |_edits, _revision| {
+            let Some(ui) = ui.upgrade() else {
+                return Verdict::default();
+            };
+            let fields = read_thresholds(&ui.global::<Form>());
+            let state = inner.state.borrow();
+            let verdict = form::thresholds(&fields, &state.saved);
+            Verdict {
+                dirty: verdict.dirty,
+                problem: verdict.problem.into(),
+            }
+        }
+    });
+    form.on_alerts_verdict({
+        let (ui, inner) = (ui.as_weak(), inner.clone());
+        move |_edits, _revision| {
+            let Some(ui) = ui.upgrade() else {
+                return Verdict::default();
+            };
+            let fields = read_alerts(&ui.global::<Form>());
+            let state = inner.state.borrow();
+            let verdict = form::alerts(&fields, &state.saved);
             Verdict {
                 dirty: verdict.dirty,
                 problem: verdict.problem.into(),
@@ -539,6 +742,40 @@ fn listen(ui: &SettingsWindow, inner: &Rc<Inner>) {
     }));
     form.on_reset_server(with(|ui, inner| inner.fill_server_form(ui)));
 
+    form.on_generate_auth(with(|ui, _| {
+        let form = ui.global::<Form>();
+        form.set_api_token(crate::server::worker::generate_id().into());
+        form.set_api_token_reveal(true);
+    }));
+    form.on_save_auth(with(|ui, inner| {
+        let form = ui.global::<Form>();
+        let verdict = form::auth(&form.get_api_token(), &inner.state.borrow().saved);
+        if verdict.dirty && verdict.problem.is_empty() {
+            let cleared = verdict
+                .changes
+                .get("api_token")
+                .and_then(|v| v.as_str())
+                .is_some_and(str::is_empty);
+            let done = if cleared {
+                "Token cleared. Public endpoints are now open."
+            } else {
+                "Token saved and active."
+            };
+            let work = Work::Change(Value::Object(verdict.changes));
+            inner.job(ui, Section::Auth, done, work);
+        }
+    }));
+    form.on_reset_auth(with(|ui, inner| inner.fill_auth_form(ui)));
+    form.on_clear_auth(with(|ui, inner| {
+        let work = Work::Change(json!({ "api_token": "" }));
+        inner.job(
+            ui,
+            Section::Auth,
+            "Token cleared. Public endpoints are now open.",
+            work,
+        );
+    }));
+
     form.on_save_connections(with(|ui, inner| {
         let form = ui.global::<Form>();
         let verdict = form::connections(
@@ -562,6 +799,18 @@ fn listen(ui: &SettingsWindow, inner: &Rc<Inner>) {
                 (inner.send)(Request::Live(live));
             }
         }
+    });
+    form.on_set_start_with_windows({
+        let inner = inner.clone();
+        move |on| (inner.send)(Request::StartWithWindows(on))
+    });
+    form.on_set_tray_meter({
+        let inner = inner.clone();
+        move |on| (inner.send)(Request::TrayMeter(on))
+    });
+    form.on_set_hotkey({
+        let inner = inner.clone();
+        move |chord| (inner.send)(Request::Hotkey(chord.into()))
     });
 
     form.on_set_logging({
@@ -631,9 +880,45 @@ fn listen(ui: &SettingsWindow, inner: &Rc<Inner>) {
     }));
     form.on_reset_checks(with(|ui, inner| inner.fill_checks_form(ui)));
 
+    form.on_save_thresholds(with(|ui, inner| {
+        let fields = read_thresholds(&ui.global::<Form>());
+        let verdict = form::thresholds(&fields, &inner.state.borrow().saved);
+        if verdict.dirty && verdict.problem.is_empty() {
+            let work = Work::Change(Value::Object(verdict.changes));
+            inner.job(ui, Section::Thresholds, "Saved.", work);
+        }
+    }));
+    form.on_reset_thresholds(with(|ui, inner| inner.fill_thresholds_form(ui)));
+    form.on_default_thresholds(with(|ui, inner| {
+        inner.fill_thresholds_values(ui, UsageThresholds::default(), TempThresholds::default());
+    }));
+
+    form.on_save_alerts(with(|ui, inner| {
+        let fields = read_alerts(&ui.global::<Form>());
+        let verdict = form::alerts(&fields, &inner.state.borrow().saved);
+        if verdict.dirty && verdict.problem.is_empty() {
+            let work = Work::Change(Value::Object(verdict.changes));
+            inner.job(ui, Section::Alerts, "Saved.", work);
+        }
+    }));
+    form.on_reset_alerts(with(|ui, inner| inner.fill_alerts_form(ui)));
+    form.on_test_alert(with(|ui, inner| {
+        let fields = read_alerts(&ui.global::<Form>());
+        let verdict = form::alerts(&fields, &inner.state.borrow().saved);
+        if verdict.problem.is_empty() {
+            let work = Work::TestAlert(TestAlertRequest {
+                desktop_notifications: Some(fields.desktop_notifications),
+                webhook_url: Some(fields.webhook_url.trim().to_string()),
+                webhook_format: Some(fields.webhook_format.trim().to_ascii_lowercase()),
+            });
+            inner.job(ui, Section::Alerts, "", work);
+        }
+    }));
+
     form.on_open_settings_file(with(|ui, inner| {
         inner.job(ui, Section::About, "", Work::Open(OpenTarget::Settings));
     }));
+    form.on_copy_diagnostics(with(|_, inner| (inner.send)(Request::CopyDiagnostics)));
     form.on_open_link({
         let inner = inner.clone();
         move |address| (inner.send)(Request::Link(address.to_string()))

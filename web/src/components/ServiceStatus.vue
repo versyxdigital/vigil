@@ -1,10 +1,46 @@
 <script setup lang="ts">
 import SectionHeader from "@/components/SectionHeader.vue";
 import { serviceLabel as labelFor, useProbes } from "@/composables/useProbes";
+import { config } from "@/config";
 
 const LATENCY_SCALE_MS = 1500;
+const SLOW_MS = config.services.thresholds.slow;
 
 const { state, overall, now } = useProbes();
+
+function isWebUrl(url: string): boolean {
+  return /^https?:\/\//i.test(url);
+}
+
+function isTcpUrl(url: string): boolean {
+  return /^tcp:\/\//i.test(url);
+}
+
+function tlsTone(days: number): "ok" | "warn" | "crit" {
+  if (days <= 3) return "crit";
+  if (days <= 14) return "warn";
+  return "ok";
+}
+
+function tlsLabel(days: number): string {
+  if (days < 0) return "TLS expired";
+  return `TLS ${days}d`;
+}
+
+function tlsTitle(days: number): string {
+  if (days < 0) return `Leaf TLS certificate expired ${-days} day(s) ago`;
+  if (days === 0) return "Leaf TLS certificate expires today";
+  return `Leaf TLS certificate expires in ${days} day(s)`;
+}
+
+function historyBarClass(ms: number | null): string {
+  if (ms === null) return "is-down";
+  return ms >= SLOW_MS ? "is-slow" : "is-ok";
+}
+
+function historyBarTitle(ms: number | null): string {
+  return ms === null ? "Offline" : `${ms} ms`;
+}
 
 function latencyPercent(ms: number | null): number {
   if (ms == null) return 0;
@@ -40,8 +76,8 @@ function relTime(ts: number | null): string {
 
     <div class="service-list">
       <div
-        v-for="svc in state"
-        :key="svc.url"
+        v-for="(svc, idx) in state"
+        :key="`${svc.name}\0${svc.url}\0${idx}`"
         class="service-row"
         :class="`is-${svc.status}`"
       >
@@ -56,15 +92,31 @@ function relTime(ts: number | null): string {
               :class="`code-${Math.floor(svc.statusCode / 100)}xx`"
               >{{ svc.statusCode }}</span
             >
+            <span v-else-if="isTcpUrl(svc.url)" class="code-badge code-tcp">TCP</span>
+            <span
+              v-if="svc.tlsExpiryDays != null"
+              class="meta-badge"
+              :class="`tls-${tlsTone(svc.tlsExpiryDays)}`"
+              :title="tlsTitle(svc.tlsExpiryDays)"
+              >{{ tlsLabel(svc.tlsExpiryDays) }}</span
+            >
+            <span
+              v-if="svc.uptimePercent != null"
+              class="meta-badge uptime-badge"
+              :title="`Rolling uptime across recent checks`"
+              >{{ svc.uptimePercent.toFixed(1) }}%</span
+            >
             <span class="status-label">{{ labelFor(svc.status) }}</span>
           </div>
           <a
+            v-if="isWebUrl(svc.url)"
             :href="svc.url"
             target="_blank"
             rel="noopener noreferrer"
             class="service-url"
             >{{ svc.url }}</a
           >
+          <span v-else class="service-url is-plain">{{ svc.url }}</span>
         </div>
 
         <div class="service-metrics">
@@ -83,7 +135,20 @@ function relTime(ts: number | null): string {
             </template>
           </div>
           <div
-            v-if="svc.status === 'online' || svc.status === 'slow'"
+            v-if="svc.historyMs && svc.historyMs.length >= 2"
+            class="history-strip"
+            aria-label="Recent check history"
+          >
+            <span
+              v-for="(sample, idx) in svc.historyMs"
+              :key="idx"
+              class="history-tick"
+              :class="historyBarClass(sample)"
+              :title="historyBarTitle(sample)"
+            ></span>
+          </div>
+          <div
+            v-else-if="svc.status === 'online' || svc.status === 'slow'"
             class="latency-bar"
           >
             <div
@@ -211,6 +276,21 @@ function relTime(ts: number | null): string {
 .code-3xx { background: var(--bg-elevated); color: var(--status-info); }
 .code-4xx { background: var(--bg-elevated); color: var(--status-warn); }
 .code-5xx { background: var(--bg-elevated);  color: var(--status-crit); }
+.code-tcp { background: var(--bg-elevated); color: var(--status-info); }
+
+.meta-badge {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: var(--fs-micro);
+  font-weight: 600;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: var(--bg-elevated);
+  letter-spacing: 0.03em;
+}
+.uptime-badge { color: var(--text-muted); }
+.tls-ok   { color: var(--text-muted); }
+.tls-warn { color: var(--status-warn); }
+.tls-crit { color: var(--status-crit); }
 
 .status-label {
   font-size: var(--fs-micro); font-weight: 700;
@@ -233,6 +313,24 @@ function relTime(ts: number | null): string {
   transition: color 0.15s ease;
 }
 .service-url:hover { color: var(--accent-ink); text-decoration: underline; }
+.service-url.is-plain:hover { color: var(--text-muted); text-decoration: none; }
+
+.history-strip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 2px;
+  margin-top: 8px;
+  height: 10px;
+}
+.history-tick {
+  width: 3px;
+  height: 100%;
+  border-radius: 1.5px;
+}
+.history-tick.is-ok   { background: var(--status-ok); opacity: 0.85; }
+.history-tick.is-slow { background: var(--status-warn); }
+.history-tick.is-down { background: var(--status-crit); }
 
 .service-metrics { flex: 0 0 auto; text-align: right; min-width: 130px; }
 

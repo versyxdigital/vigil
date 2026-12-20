@@ -33,12 +33,13 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, HICON, HTCAPTION,
-    HTCLIENT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, KillTimer, LoadCursorW, RegisterClassW,
-    SIZE_MINIMIZED, SetTimer, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR, WM_ERASEBKGND,
-    WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_SETFOCUS, WM_SYSKEYDOWN,
-    WM_SYSKEYUP, WM_TIMER, WNDCLASSW, WNDPROC,
+    CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, HICON, HTBORDER,
+    HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
+    HTTOPRIGHT, IDC_ARROW, KillTimer, LoadCursorW, RegisterClassW, SIZE_MINIMIZED, SetTimer,
+    WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN,
+    WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_SETFOCUS, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
+    WNDCLASSW, WNDPROC,
 };
 
 use super::bar::{self, Part};
@@ -106,6 +107,19 @@ impl Shell {
     /// # Safety
     /// Call on the tray thread.
     pub unsafe fn create(make: &Make) -> Result<HWND, String> {
+        // SAFETY (caller): forwards the same tray-thread creation request.
+        unsafe { Self::create_with_mode(make, None) }
+    }
+
+    /// Variant of ``create`` for fixed-height horizontal strips (HUD mode)
+    /// where native side/bottom borders are accounted for in the initial size.
+    ///
+    /// # Safety
+    /// Call on the tray thread.
+    pub unsafe fn create_with_mode(
+        make: &Make,
+        fixed_client_height: Option<i32>,
+    ) -> Result<HWND, String> {
         // SAFETY (caller): plain Win32 calls on this thread, with
         // NUL-terminated strings that outlive them.
         unsafe {
@@ -142,7 +156,7 @@ impl Shell {
                     std::io::Error::last_os_error()
                 ));
             }
-            frame::place(hwnd, make.place, make.size);
+            frame::place_with_mode(hwnd, make.place, make.size, fixed_client_height);
             Ok(hwnd)
         }
     }
@@ -329,7 +343,9 @@ impl Shell {
     /// Which part of the window is at a place on the screen (see
     /// ``bar.rs``), as the answer ``WM_NCHITTEST`` wants. ``bar`` is the
     /// layout's bar: its height, and how far from the left it is bare.
-    fn part_at(&self, mut at: POINT, bar: (f32, f32)) -> u32 {
+    /// When ``fixed_height`` is true (HUD strip mode), the entire draggable
+    /// region acts as ``HTCAPTION`` without a top vertical resize handle.
+    fn part_at(&self, mut at: POINT, bar: (f32, f32), fixed_height: bool) -> u32 {
         let mut client = RECT::default();
         // SAFETY: queries of this thread's own window into valid
         // out-pointers.
@@ -338,13 +354,17 @@ impl Shell {
             GetClientRect(self.hwnd, &mut client);
         }
         let scale = self.scale();
-        let part = bar::part_at(
-            at.x as f32 / scale,
-            at.y as f32 / scale,
-            client.right as f32 / scale,
-            bar.0,
-            bar.1,
-        );
+        let part = if fixed_height {
+            bar::hud_part_at(at.x as f32 / scale, bar.1)
+        } else {
+            bar::part_at(
+                at.x as f32 / scale,
+                at.y as f32 / scale,
+                client.right as f32 / scale,
+                bar.0,
+                bar.1,
+            )
+        };
         match part {
             Part::Inside => HTCLIENT,
             Part::Bar => HTCAPTION,
@@ -427,6 +447,25 @@ impl Shell {
         lparam: LPARAM,
         bar: (f32, f32),
     ) -> Option<LRESULT> {
+        // SAFETY (caller): forwards identical window-procedure arguments.
+        unsafe { self.handle_with_mode(msg, wparam, lparam, bar, false) }
+    }
+
+    /// Variant of ``handle`` for fixed-height horizontal strips (HUD mode),
+    /// suppressing top/bottom vertical resize edges while keeping left/right
+    /// horizontal resizing intact.
+    ///
+    /// # Safety
+    /// Call only from the window procedure of this shell's window, with
+    /// the message's own ``wparam`` and ``lparam``.
+    pub unsafe fn handle_with_mode(
+        &self,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        bar: (f32, f32),
+        fixed_height: bool,
+    ) -> Option<LRESULT> {
         let hwnd = self.hwnd;
         // SAFETY (caller): on the window's own thread, with pointers
         // valid for the messages they come with.
@@ -438,8 +477,28 @@ impl Shell {
                 // stand in for a title bar and a top border.
                 WM_NCHITTEST => {
                     let hit = DefWindowProcW(hwnd, msg, wparam, lparam);
+                    if fixed_height {
+                        return Some(match hit as u32 {
+                            HTCLIENT => self.part_at(point(lparam), bar, true) as LRESULT,
+                            HTTOPLEFT | HTBOTTOMLEFT => HTLEFT as LRESULT,
+                            HTTOPRIGHT | HTBOTTOMRIGHT => HTRIGHT as LRESULT,
+                            HTBOTTOM => HTBORDER as LRESULT,
+                            HTTOP => {
+                                let mut pt = point(lparam);
+                                let mut client = RECT::default();
+                                ScreenToClient(hwnd, &mut pt);
+                                GetClientRect(hwnd, &mut client);
+                                if pt.y >= 0 && pt.y < client.bottom {
+                                    self.part_at(point(lparam), bar, true) as LRESULT
+                                } else {
+                                    HTBORDER as LRESULT
+                                }
+                            }
+                            _ => hit,
+                        });
+                    }
                     return Some(if hit == HTCLIENT as LRESULT {
-                        self.part_at(point(lparam), bar) as LRESULT
+                        self.part_at(point(lparam), bar, false) as LRESULT
                     } else {
                         hit
                     });
@@ -579,6 +638,24 @@ pub unsafe fn frame_message(
     lparam: LPARAM,
     smallest: (i32, i32),
 ) -> Option<LRESULT> {
+    // SAFETY (caller): forwards identical window-procedure arguments.
+    unsafe { frame_message_bounded(hwnd, msg, wparam, lparam, smallest, None) }
+}
+
+/// Variant of ``frame_message`` with an optional maximum track height (in
+/// pixels at 100% scaling), used by the fixed-height horizontal HUD strip.
+///
+/// # Safety
+/// Call only from the window procedure of ``hwnd``, with the message's
+/// own ``wparam`` and ``lparam``.
+pub unsafe fn frame_message_bounded(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    smallest: (i32, i32),
+    max_height: Option<i32>,
+) -> Option<LRESULT> {
     // SAFETY (caller): the pointers in ``lparam`` are valid for the
     // messages they come with.
     unsafe {
@@ -586,7 +663,7 @@ pub unsafe fn frame_message(
             // No title bar: the layout draws one.
             WM_NCCALCSIZE => Some(frame::without_title_bar(hwnd, wparam, lparam)),
             WM_GETMINMAXINFO => {
-                frame::no_smaller_than(hwnd, lparam, smallest);
+                frame::track_bounds(hwnd, lparam, smallest, max_height);
                 Some(0)
             }
             // The picture covers everything, so there is nothing to clear

@@ -1,3 +1,4 @@
+pub mod battery;
 pub mod cpu;
 pub mod disk;
 pub mod gpu;
@@ -5,6 +6,8 @@ pub mod gpu;
 mod gpu_counters;
 #[cfg(target_os = "linux")]
 mod gpu_linux;
+#[cfg(any(target_os = "linux", test))]
+mod gpu_nvidia_linux;
 #[cfg(windows)]
 mod gpu_windows;
 pub mod mem;
@@ -12,6 +15,7 @@ pub mod net;
 #[cfg(windows)]
 mod pdh;
 pub mod platform;
+pub mod pressure;
 pub mod process;
 pub mod smbios;
 #[cfg(any(windows, test))]

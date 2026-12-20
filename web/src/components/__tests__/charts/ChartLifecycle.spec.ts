@@ -143,4 +143,60 @@ describe("Chart lifecycle and animations", () => {
     expect(vi.getTimerCount()).toBe(0);
     wrapper.unmount();
   });
+
+  it("formats BarChart and PieChart as percentages when unit is %", async () => {
+    const bar = mount(BarChart, {
+      props: {
+        id: "cpu-procs",
+        unit: "%",
+        series: [{ name: "rustc", color: "#a78bfa", data: [24.55] }],
+      },
+    });
+    const pie = mount(PieChart, {
+      props: {
+        id: "cpu-pie",
+        unit: "%",
+        series: [{ name: "rustc", color: "#a78bfa", y: 24.55 }],
+      },
+    });
+
+    vi.advanceTimersByTime(1_100);
+    await bar.vm.$nextTick();
+    await pie.vm.$nextTick();
+
+    expect(bar.find(".bar-value").text()).toBe("24.6%");
+    expect(pie.find(".donut-center-value").text()).toBe("24.6%");
+
+    bar.unmount();
+    pie.unmount();
+  });
+
+  it("seeds RealtimeLineChart from initialPoints and redraws when timeframe changes", async () => {
+    const now = Date.now();
+    const wrapper = mount(RealtimeLineChart, {
+      props: {
+        dataPoint: 40,
+        yAxisRange: [0, 100],
+        windowMs: 30_000,
+        initialPoints: [
+          { time: now - 20_000, value: 15 },
+          { time: now - 10_000, value: 30 },
+        ],
+        seedVersion: 1,
+      },
+    });
+
+    vi.advanceTimersByTime(100);
+    await wrapper.vm.$nextTick();
+    // Both paths are populated immediately without waiting for two local samples.
+    const lineD = wrapper.find(".paths path:nth-child(2)").attributes("d") ?? "";
+    expect(lineD.length).toBeGreaterThan(0);
+
+    await wrapper.setProps({ windowMs: 300_000 });
+    vi.advanceTimersByTime(100);
+    await wrapper.vm.$nextTick();
+    expect(wrapper.find(".paths path:nth-child(2)").attributes("d")?.length).toBeGreaterThan(0);
+
+    wrapper.unmount();
+  });
 });

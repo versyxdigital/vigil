@@ -11,18 +11,164 @@
 //! which is the tray thread.
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+};
 use windows_sys::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, DestroyIcon, GetSystemMetrics, GetWindowPlacement, HICON, ICON_BIG, ICON_SMALL,
-    IsIconic, IsZoomed, MINMAXINFO, SM_CXICON, SM_CXPADDEDBORDER, SM_CXSMICON, SM_CYSIZEFRAME,
-    SPI_GETWORKAREA, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW,
-    SetForegroundWindow, SetWindowPlacement, SetWindowPos, ShowWindow, SystemParametersInfoW,
-    WINDOWPLACEMENT, WM_NCCALCSIZE, WM_SETICON, WPF_RESTORETOMAXIMIZED,
+    DefWindowProcW, DestroyIcon, GetSystemMetrics, GetWindowPlacement, GetWindowRect, HICON,
+    HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IsIconic, IsZoomed, MINMAXINFO, SM_CXICON,
+    SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SM_CXSMICON, SM_CYSIZEFRAME, SPI_GETWORKAREA, SW_HIDE,
+    SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWNORMAL, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetForegroundWindow,
+    SetWindowPlacement, SetWindowPos, ShowWindow, SystemParametersInfoW, WINDOWPLACEMENT,
+    WM_NCCALCSIZE, WM_SETICON, WPF_RESTORETOMAXIMIZED,
 };
 
 use crate::config::WindowPlace;
 use crate::tray::load_icon;
+
+/// Pins or unpins a live window above ordinary windows without stealing focus.
+pub fn set_topmost(hwnd: HWND, on: bool) {
+    let after = if on { HWND_TOPMOST } else { HWND_NOTOPMOST };
+    // SAFETY: plain z-order change on this thread's own window.
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            after,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+/// Converts a desired client area (in logical pixels at 100% scaling) into
+/// physical outer window dimensions for a frameless window whose top bar is
+/// client area while its left, right, and bottom resize borders stay native.
+///
+/// # Safety
+/// ``hwnd`` must be a live window of this thread.
+pub unsafe fn client_to_outer(hwnd: HWND, client: (i32, i32)) -> (i32, i32) {
+    // SAFETY (caller): ``hwnd`` is live on this thread.
+    unsafe {
+        let dpi = GetDpiForWindow(hwnd).max(96);
+        let padded = GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+        let side = GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) + padded;
+        let bottom = GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) + padded;
+        (
+            client.0 * dpi as i32 / 96 + side * 2,
+            client.1 * dpi as i32 / 96 + bottom,
+        )
+    }
+}
+
+/// Work area of the monitor hosting ``hwnd``, falling back to the primary
+/// monitor's work area.
+///
+/// # Safety
+/// ``hwnd`` must be a live window of this thread.
+unsafe fn monitor_work_area(hwnd: HWND) -> Option<RECT> {
+    // SAFETY (caller): ``hwnd`` is live; ``info`` is correctly sized.
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if !monitor.is_null() {
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(monitor, &mut info) != 0 {
+                return Some(info.rcWork);
+            }
+        }
+        let mut area = RECT::default();
+        (SystemParametersInfoW(SPI_GETWORKAREA, 0, (&raw mut area).cast(), 0) != 0).then_some(area)
+    }
+}
+
+/// Resizes and repositions a live, visible window when switching between its
+/// standard compact card stack and the slim horizontal HUD strip. Uses
+/// ``saved`` when valid (letting Windows clamp it onto a connected monitor);
+/// otherwise keeps the current top-left corner on its current monitor and
+/// applies ``default`` scaled to the window's DPI. When ``fixed_client_height``
+/// is set (HUD strip), dimensions are computed with native side/bottom border
+/// insets so the Slint client area gets the full requested height, and any
+/// saved height is normalised to the current monitor's DPI.
+///
+/// # Safety
+/// ``hwnd`` must be a live window of this thread.
+pub unsafe fn resize_for_mode(
+    hwnd: HWND,
+    saved: Option<WindowPlace>,
+    default: (i32, i32),
+    fixed_client_height: Option<i32>,
+) {
+    // SAFETY (caller): ``hwnd`` is live on this thread.
+    unsafe {
+        if let Some(mut saved) = saved
+            && plausible(saved)
+        {
+            if let Some(client_h) = fixed_client_height {
+                saved.height = client_to_outer(hwnd, (0, client_h)).1;
+            }
+            let placement = WINDOWPLACEMENT {
+                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                showCmd: SW_SHOWNORMAL as u32,
+                rcNormalPosition: RECT {
+                    left: saved.x,
+                    top: saved.y,
+                    right: saved.x.saturating_add(saved.width),
+                    bottom: saved.y.saturating_add(saved.height),
+                },
+                ..Default::default()
+            };
+            if SetWindowPlacement(hwnd, &placement) != 0 {
+                SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+                return;
+            }
+        }
+        let (width, height) = if let Some(client_h) = fixed_client_height {
+            client_to_outer(hwnd, (default.0, client_h))
+        } else {
+            let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+            (default.0 * dpi / 96, default.1 * dpi / 96)
+        };
+        let mut rect = RECT::default();
+        let (x, y) = if GetWindowRect(hwnd, &mut rect) != 0 {
+            if let Some(area) = monitor_work_area(hwnd) {
+                let max_x = (area.right - width).max(area.left);
+                let max_y = (area.bottom - height).max(area.top);
+                (
+                    rect.left.clamp(area.left, max_x),
+                    rect.top.clamp(area.top, max_y),
+                )
+            } else {
+                (rect.left, rect.top)
+            }
+        } else {
+            (0, 0)
+        };
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            x,
+            y,
+            width,
+            height,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
+}
 
 /// Shows the window, out of the taskbar if it was minimised, in front of
 /// everything else.
@@ -48,18 +194,40 @@ pub fn bring_forward(hwnd: HWND) {
 /// # Safety
 /// ``hwnd`` must be a live window of this thread.
 pub unsafe fn place(hwnd: HWND, saved: Option<WindowPlace>, default: (i32, i32)) -> bool {
+    // SAFETY (caller): forwards the same live ``hwnd``.
+    unsafe { place_with_mode(hwnd, saved, default, None) }
+}
+
+/// Variant of ``place`` for fixed-height horizontal strips (HUD mode) where
+/// ``fixed_client_height`` ensures native side/bottom borders do not shrink
+/// the Slint client height and normalises saved heights after DPI changes.
+///
+/// # Safety
+/// ``hwnd`` must be a live window of this thread.
+pub unsafe fn place_with_mode(
+    hwnd: HWND,
+    saved: Option<WindowPlace>,
+    default: (i32, i32),
+    fixed_client_height: Option<i32>,
+) -> bool {
     // SAFETY (caller): ``hwnd`` is live; ``area`` is a valid out-pointer.
     unsafe {
-        if let Some(saved) = saved
-            && restore(hwnd, saved)
-        {
-            return saved.maximized;
+        if let Some(mut saved) = saved {
+            if let Some(client_h) = fixed_client_height {
+                saved.height = client_to_outer(hwnd, (0, client_h)).1;
+            }
+            if restore(hwnd, saved) {
+                return saved.maximized;
+            }
         }
-        let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+        let (mut width, mut height) = if let Some(client_h) = fixed_client_height {
+            client_to_outer(hwnd, (default.0, client_h))
+        } else {
+            let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+            (default.0 * dpi / 96, default.1 * dpi / 96)
+        };
         let mut area = RECT::default();
         let have_area = SystemParametersInfoW(SPI_GETWORKAREA, 0, (&raw mut area).cast(), 0) != 0;
-        let mut width = default.0 * dpi / 96;
-        let mut height = default.1 * dpi / 96;
         if !have_area {
             SetWindowPos(
                 hwnd,
@@ -200,24 +368,53 @@ pub unsafe fn without_title_bar(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> L
 }
 
 /// Answers ``WM_GETMINMAXINFO``: the window can't be dragged smaller than
-/// ``smallest``, in pixels at 100% scaling.
+/// ``smallest``, and when ``fixed_client_height`` is set (HUD strip mode)
+/// adds native side/bottom border insets so the Slint client area keeps the
+/// requested minimum width and exact fixed height at any DPI.
 ///
 /// # Safety
 /// Call only from the window procedure of ``hwnd``, with that message's
 /// own ``lparam``.
-pub unsafe fn no_smaller_than(hwnd: HWND, lparam: LPARAM, smallest: (i32, i32)) {
+pub unsafe fn track_bounds(
+    hwnd: HWND,
+    lparam: LPARAM,
+    smallest: (i32, i32),
+    fixed_client_height: Option<i32>,
+) {
     let info = lparam as *mut MINMAXINFO;
     if info.is_null() {
         return;
     }
     // SAFETY (caller): ``lparam`` is the message's pointer.
     unsafe {
-        let dpi = GetDpiForWindow(hwnd).max(96) as i32;
-        (*info).ptMinTrackSize = POINT {
-            x: smallest.0 * dpi / 96,
-            y: smallest.1 * dpi / 96,
-        };
+        if let Some(client_h) = fixed_client_height {
+            let (min_w, outer_h) = client_to_outer(hwnd, (smallest.0, client_h));
+            (*info).ptMinTrackSize = POINT {
+                x: min_w,
+                y: outer_h,
+            };
+            (*info).ptMaxTrackSize.y = outer_h;
+        } else {
+            let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+            (*info).ptMinTrackSize = POINT {
+                x: smallest.0 * dpi / 96,
+                y: smallest.1 * dpi / 96,
+            };
+        }
     }
+}
+
+/// Answers ``WM_GETMINMAXINFO``: the window can't be dragged smaller than
+/// ``smallest``, in pixels at 100% scaling.
+///
+/// # Safety
+/// Call only from the window procedure of ``hwnd``, with that message's
+/// own ``lparam``.
+// Only used by ``window.rs``, which MinGW builds without ``window-on-mingw`` omit.
+#[allow(dead_code)]
+pub unsafe fn no_smaller_than(hwnd: HWND, lparam: LPARAM, smallest: (i32, i32)) {
+    // SAFETY (caller): forwards the same ``hwnd`` and ``lparam``.
+    unsafe { track_bounds(hwnd, lparam, smallest, None) };
 }
 
 /// Answers ``WM_DPICHANGED``, sent when the window is dragged to a display

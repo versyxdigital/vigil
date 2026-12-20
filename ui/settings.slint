@@ -71,6 +71,18 @@ export global Form {
     callback save-server();
     callback reset-server();
 
+    // Public API token.
+    in-out property <string> api-token;
+    in-out property <bool> api-token-reveal;
+    in property <bool> api-token-set;
+    in property <bool> auth-busy;
+    in property <Note> auth-note;
+    pure callback auth-verdict(/* token */ string, /* revision */ int) -> Verdict;
+    callback generate-auth();
+    callback save-auth();
+    callback reset-auth();
+    callback clear-auth();
+
     // Connections.
     in property <int> connections-active;
     in property <int> connections-max;
@@ -83,6 +95,16 @@ export global Form {
     // Whether the compact window follows the readings live.
     in property <bool> live: true;
     callback set-live(bool);
+
+    // Desktop & tray preferences (Windows).
+    in property <bool> start-with-windows;
+    in property <bool> tray-meter;
+    in property <string> hotkey;
+    in property <bool> hotkey-registered: true;
+    in property <Note> desktop-note;
+    callback set-start-with-windows(bool);
+    callback set-tray-meter(bool);
+    callback set-hotkey(string);
 
     // Logs.
     in property <bool> logging;
@@ -116,14 +138,55 @@ export global Form {
     callback save-checks();
     callback reset-checks();
 
+    // Thresholds.
+    in-out property <string> u-cpu-w;
+    in-out property <string> u-cpu-c;
+    in-out property <string> u-gpu-w;
+    in-out property <string> u-gpu-c;
+    in-out property <string> u-mem-w;
+    in-out property <string> u-mem-c;
+    in-out property <string> u-disk-w;
+    in-out property <string> u-disk-c;
+    in-out property <string> t-cpu-w;
+    in-out property <string> t-cpu-c;
+    in-out property <string> t-gpu-w;
+    in-out property <string> t-gpu-c;
+    in-out property <string> t-disk-w;
+    in-out property <string> t-disk-c;
+    in-out property <int> thresholds-edits;
+    in property <bool> thresholds-busy;
+    in property <Note> thresholds-note;
+    pure callback thresholds-verdict(/* edits */ int, /* revision */ int) -> Verdict;
+    callback save-thresholds();
+    callback reset-thresholds();
+    callback default-thresholds();
+
+    // Alerts.
+    in-out property <bool> alerts-enabled: true;
+    in-out property <bool> alerts-desktop: true;
+    in-out property <string> alerts-sustain;
+    in-out property <string> alerts-cooldown;
+    in-out property <string> alerts-webhook-url;
+    in-out property <string> alerts-webhook-format;
+    in-out property <int> alerts-edits;
+    in property <bool> alerts-busy;
+    in property <Note> alerts-note;
+    pure callback alerts-verdict(/* edits */ int, /* revision */ int) -> Verdict;
+    callback save-alerts();
+    callback reset-alerts();
+    callback test-alert();
+
     // About.
     in property <string> version;
     in property <string> uptime;
+    in property <string> footprint;
     in property <string> settings-path;
     in property <string> log-path;
     in property <bool> about-busy;
     in property <Note> about-note;
+    in property <Note> diagnostics-note;
     callback open-settings-file();
+    callback copy-diagnostics();
     // Open a web address in the browser.
     callback open-link(string);
     callback quit();
@@ -708,6 +771,85 @@ component AccessPanel inherits Panel {
     }
 }
 
+component AuthPanel inherits Panel {
+    property <Verdict> verdict: Form.auth-verdict(Form.api-token, Form.revision);
+    function save() {
+        if self.verdict.dirty && self.verdict.problem == "" && !Form.auth-busy {
+            Form.save-auth();
+        }
+    }
+
+    title: "PUBLIC API TOKEN";
+    glyph: Icons.lock;
+    pill: Form.api-token-set ? "PROTECTED" : "OPEN";
+    pill-color: Form.api-token-set ? Theme.ok : Theme.muted;
+
+    Help {
+        text: "Optional token for public endpoints (/system, /metrics, /probes, /events and WebSockets). Local windows stay unaffected.";
+    }
+    HorizontalLayout {
+        spacing: 6px;
+        Field {
+            horizontal-stretch: 1;
+            text <=> Form.api-token;
+            mono: true;
+            input-type: Form.api-token-reveal ? InputType.text : InputType.password;
+            invalid: root.verdict.problem != "";
+            placeholder: "Leave blank for open access";
+            accepted => {
+                root.save();
+            }
+        }
+        Button {
+            text: Form.api-token-reveal ? "Hide" : "Show";
+            kind: 3;
+            clicked => {
+                Form.api-token-reveal = !Form.api-token-reveal;
+            }
+        }
+        Button {
+            text: "Generate";
+            enabled: !Form.auth-busy;
+            clicked => {
+                Form.generate-auth();
+            }
+        }
+    }
+    HorizontalLayout {
+        spacing: 6px;
+        Button {
+            text: "Save";
+            kind: 1;
+            enabled: root.verdict.dirty && root.verdict.problem == "" && !Form.auth-busy;
+            clicked => {
+                root.save();
+            }
+        }
+        if root.verdict.dirty: Button {
+            text: "Discard";
+            kind: 3;
+            enabled: !Form.auth-busy;
+            clicked => {
+                Form.reset-auth();
+            }
+        }
+        if Form.api-token-set: Button {
+            text: "Clear";
+            kind: 2;
+            enabled: !Form.auth-busy;
+            clicked => {
+                Form.clear-auth();
+            }
+        }
+        NoteLine {
+            horizontal-stretch: 1;
+            note: Form.auth-note;
+            hint: root.verdict.problem != "" ? root.verdict.problem : "Applied live without restarting the server.";
+            hint-is-problem: root.verdict.problem != "";
+        }
+    }
+}
+
 // ─── Connections ──────────────────────────────────────────────────────
 
 component ViewersPanel inherits Panel {
@@ -849,6 +991,115 @@ component LivePanel inherits Panel {
     Help {
         text: Form.live ? "The compact window follows every reading as it is taken."
             : "The compact window is static: it is brought up to date every 30 seconds.";
+    }
+}
+
+component HotkeyPicker inherits Rectangle {
+    in property <string> current;
+    in property <bool> registered: true;
+    callback picked(string);
+    height: 22px;
+    HorizontalLayout {
+        alignment: start;
+        spacing: 2px;
+        for opt in [
+            { label: "Off", value: "" },
+            { label: "Ctrl+Shift+V", value: "Ctrl+Shift+V" },
+            { label: "Ctrl+Alt+V", value: "Ctrl+Alt+V" },
+            { label: "Alt+Shift+V", value: "Alt+Shift+V" },
+        ]: choice := Rectangle {
+            property <bool> active: root.current == opt.value && (opt.value == "" || root.registered);
+            border-radius: 4px;
+            background: self.active ? Theme.accent-muted
+                : area.has-hover ? Theme.hover : transparent;
+            area := TouchArea {
+                enabled: !choice.active;
+                clicked => {
+                    root.picked(opt.value);
+                }
+            }
+            HorizontalLayout {
+                padding-left: 6px;
+                padding-right: 6px;
+                Text {
+                    text: opt.label;
+                    font-family: Type.mono;
+                    font-weight: 700;
+                    font-size: 9px;
+                    letter-spacing: 0.4px;
+                    color: choice.active ? Theme.accent : Theme.muted;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+}
+
+component DesktopPanel inherits Panel {
+    property <bool> is-custom-hotkey: Form.hotkey != ""
+        && Form.hotkey != "Ctrl+Shift+V"
+        && Form.hotkey != "Ctrl+Alt+V"
+        && Form.hotkey != "Alt+Shift+V";
+    property <bool> registration-failed: Form.hotkey != "" && !Form.hotkey-registered;
+
+    title: "DESKTOP & TRAY";
+    glyph: Icons.desktop;
+
+    VerticalLayout {
+        spacing: 6px;
+        HorizontalLayout {
+            alignment: start;
+            Toggle {
+                label: "Start with Windows";
+                on: Form.start-with-windows;
+                toggled => {
+                    Form.set-start-with-windows(!Form.start-with-windows);
+                }
+            }
+        }
+        Help {
+            text: "Launch Vigil in the system tray when you sign in.";
+        }
+    }
+    Rule { }
+    VerticalLayout {
+        spacing: 6px;
+        HorizontalLayout {
+            alignment: start;
+            Toggle {
+                label: "Tray meter icon";
+                on: Form.tray-meter;
+                toggled => {
+                    Form.set-tray-meter(!Form.tray-meter);
+                }
+            }
+        }
+        Help {
+            text: "Replace the tray logo with a live CPU and memory bar icon.";
+        }
+    }
+    Rule { }
+    VerticalLayout {
+        spacing: 5px;
+        Label {
+            text: "GLOBAL HOTKEY";
+        }
+        HotkeyPicker {
+            current: Form.hotkey;
+            registered: Form.hotkey-registered;
+            picked(chord) => {
+                Form.set-hotkey(chord);
+            }
+        }
+        NoteLine {
+            note: Form.desktop-note;
+            hint: root.registration-failed
+                ? Form.hotkey + " is unavailable — pick a preset to retry or choose another."
+                : root.is-custom-hotkey
+                    ? "Active custom shortcut: " + Form.hotkey + "."
+                    : "Toggle the Vigil window from any app.";
+            hint-is-problem: root.registration-failed;
+        }
     }
 }
 
@@ -1027,7 +1278,7 @@ component ChecksPanel inherits Panel {
                 horizontal-stretch: 1;
                 text: check.url;
                 mono: true;
-                placeholder: "https://example.com/health";
+                placeholder: "https://... or tcp://host:port";
                 edited(text) => {
                     check.url = text;
                     Form.checks-edits += 1;
@@ -1107,6 +1358,405 @@ component ChecksPanel inherits Panel {
     }
 }
 
+// ─── Thresholds and alerts ────────────────────────────────────────────
+
+component ThresholdRow inherits HorizontalLayout {
+    in property <string> name;
+    in property <string> unit;
+    in-out property <string> warn;
+    in-out property <string> crit;
+    callback edited();
+    callback accepted();
+
+    spacing: 6px;
+    Text {
+        width: 98px;
+        text: root.name;
+        font-size: 10.5px;
+        font-weight: 500;
+        color: Theme.soft;
+        vertical-alignment: center;
+    }
+    Field {
+        width: 56px;
+        text <=> root.warn;
+        mono: true;
+        input-type: decimal;
+        edited(_) => {
+            root.edited();
+        }
+        accepted => {
+            root.accepted();
+        }
+    }
+    Text {
+        width: 22px;
+        text: root.unit;
+        font-size: 10px;
+        color: Theme.muted;
+        vertical-alignment: center;
+    }
+    Field {
+        width: 56px;
+        text <=> root.crit;
+        mono: true;
+        input-type: decimal;
+        edited(_) => {
+            root.edited();
+        }
+        accepted => {
+            root.accepted();
+        }
+    }
+    Text {
+        width: 22px;
+        text: root.unit;
+        font-size: 10px;
+        color: Theme.muted;
+        vertical-alignment: center;
+    }
+}
+
+component WebhookFormats inherits Rectangle {
+    in property <string> format;
+    in property <bool> enabled: true;
+    callback picked(string);
+
+    width: row.preferred-width;
+    height: 22px;
+    row := HorizontalLayout {
+        padding: 2px;
+        for item in [
+            { id: "auto", label: "AUTO" },
+            { id: "generic", label: "JSON" },
+            { id: "ntfy", label: "NTFY" },
+            { id: "discord", label: "DISCORD" },
+            { id: "slack", label: "SLACK" },
+        ]: choice := Rectangle {
+            property <bool> active: root.format == item.id;
+            border-radius: 4px;
+            background: self.active ? Theme.accent-muted
+                : area.has-hover ? Theme.hover : transparent;
+            area := TouchArea {
+                enabled: root.enabled && !choice.active;
+                clicked => {
+                    root.picked(item.id);
+                }
+            }
+            HorizontalLayout {
+                padding-left: 5px;
+                padding-right: 5px;
+                Text {
+                    text: item.label;
+                    font-family: Type.mono;
+                    font-weight: 700;
+                    font-size: 9px;
+                    letter-spacing: 0.4px;
+                    color: (choice.active ? Theme.accent : Theme.muted).with-alpha(root.enabled ? 1 : 0.45);
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+}
+
+component ThresholdsPanel inherits Panel {
+    property <Verdict> verdict: Form.thresholds-verdict(Form.thresholds-edits, Form.revision);
+    function save() {
+        if self.verdict.dirty && self.verdict.problem == "" && !Form.thresholds-busy {
+            Form.save-thresholds();
+        }
+    }
+
+    title: "THRESHOLDS";
+    glyph: Icons.sliders;
+
+    VerticalLayout {
+        spacing: 5px;
+        HorizontalLayout {
+            spacing: 6px;
+            Label {
+                width: 98px;
+                text: "UTILISATION";
+            }
+            Label {
+                width: 84px;
+                text: "WARNING";
+            }
+            Label {
+                width: 84px;
+                text: "CRITICAL";
+            }
+        }
+        ThresholdRow {
+            name: "CPU";
+            unit: "%";
+            warn <=> Form.u-cpu-w;
+            crit <=> Form.u-cpu-c;
+            edited => { Form.thresholds-edits += 1; }
+            accepted => { root.save(); }
+        }
+        ThresholdRow {
+            name: "GPU";
+            unit: "%";
+            warn <=> Form.u-gpu-w;
+            crit <=> Form.u-gpu-c;
+            edited => { Form.thresholds-edits += 1; }
+            accepted => { root.save(); }
+        }
+        ThresholdRow {
+            name: "Memory";
+            unit: "%";
+            warn <=> Form.u-mem-w;
+            crit <=> Form.u-mem-c;
+            edited => { Form.thresholds-edits += 1; }
+            accepted => { root.save(); }
+        }
+        ThresholdRow {
+            name: "Disk";
+            unit: "%";
+            warn <=> Form.u-disk-w;
+            crit <=> Form.u-disk-c;
+            edited => { Form.thresholds-edits += 1; }
+            accepted => { root.save(); }
+        }
+    }
+    Rule { }
+    VerticalLayout {
+        spacing: 5px;
+        HorizontalLayout {
+            spacing: 6px;
+            Label {
+                width: 98px;
+                text: "TEMPERATURE";
+            }
+            Label {
+                width: 84px;
+                text: "WARNING";
+            }
+            Label {
+                width: 84px;
+                text: "CRITICAL";
+            }
+        }
+        ThresholdRow {
+            name: "CPU";
+            unit: "°C";
+            warn <=> Form.t-cpu-w;
+            crit <=> Form.t-cpu-c;
+            edited => { Form.thresholds-edits += 1; }
+            accepted => { root.save(); }
+        }
+        ThresholdRow {
+            name: "GPU";
+            unit: "°C";
+            warn <=> Form.t-gpu-w;
+            crit <=> Form.t-gpu-c;
+            edited => { Form.thresholds-edits += 1; }
+            accepted => { root.save(); }
+        }
+        ThresholdRow {
+            name: "Drive";
+            unit: "°C";
+            warn <=> Form.t-disk-w;
+            crit <=> Form.t-disk-c;
+            edited => { Form.thresholds-edits += 1; }
+            accepted => { root.save(); }
+        }
+    }
+    HorizontalLayout {
+        spacing: 6px;
+        Button {
+            text: "Save";
+            kind: 1;
+            enabled: root.verdict.dirty && root.verdict.problem == "" && !Form.thresholds-busy;
+            clicked => {
+                root.save();
+            }
+        }
+        if root.verdict.dirty: Button {
+            text: "Discard";
+            kind: 3;
+            enabled: !Form.thresholds-busy;
+            clicked => {
+                Form.reset-thresholds();
+            }
+        }
+        Button {
+            text: "Defaults";
+            kind: 3;
+            enabled: !Form.thresholds-busy;
+            clicked => {
+                Form.default-thresholds();
+            }
+        }
+        NoteLine {
+            horizontal-stretch: 1;
+            note: Form.thresholds-note;
+            hint: root.verdict.problem != "" ? root.verdict.problem : "Shared by colours and alerts.";
+            hint-is-problem: root.verdict.problem != "";
+        }
+    }
+}
+
+component AlertsPanel inherits Panel {
+    property <Verdict> verdict: Form.alerts-verdict(Form.alerts-edits, Form.revision);
+    function save() {
+        if self.verdict.dirty && self.verdict.problem == "" && !Form.alerts-busy {
+            Form.save-alerts();
+        }
+    }
+
+    title: "ALERTS & NOTIFICATIONS";
+    glyph: Icons.bell;
+    pill: Form.alerts-enabled ? "ON" : "OFF";
+    pill-color: Form.alerts-enabled ? Theme.ok : Theme.muted;
+
+    HorizontalLayout {
+        alignment: start;
+        spacing: 14px;
+        Toggle {
+            label: "Enable alerts";
+            on: Form.alerts-enabled;
+            enabled: !Form.alerts-busy;
+            toggled => {
+                Form.alerts-enabled = !Form.alerts-enabled;
+                Form.alerts-edits += 1;
+            }
+        }
+        Toggle {
+            label: "Desktop alerts";
+            on: Form.alerts-desktop;
+            enabled: !Form.alerts-busy;
+            toggled => {
+                Form.alerts-desktop = !Form.alerts-desktop;
+                Form.alerts-edits += 1;
+            }
+        }
+    }
+    HorizontalLayout {
+        spacing: 10px;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            spacing: 4px;
+            Label {
+                text: "SUSTAIN FOR";
+            }
+            HorizontalLayout {
+                spacing: 5px;
+                Field {
+                    width: 64px;
+                    text <=> Form.alerts-sustain;
+                    mono: true;
+                    input-type: number;
+                    edited(_) => { Form.alerts-edits += 1; }
+                    accepted => { root.save(); }
+                }
+                Text {
+                    text: "seconds";
+                    font-size: 10.5px;
+                    color: Theme.muted;
+                    vertical-alignment: center;
+                }
+            }
+            Help {
+                text: "Continuous breach before alerting.";
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            spacing: 4px;
+            Label {
+                text: "COOLDOWN";
+            }
+            HorizontalLayout {
+                spacing: 5px;
+                Field {
+                    width: 64px;
+                    text <=> Form.alerts-cooldown;
+                    mono: true;
+                    input-type: number;
+                    edited(_) => { Form.alerts-edits += 1; }
+                    accepted => { root.save(); }
+                }
+                Text {
+                    text: "seconds";
+                    font-size: 10.5px;
+                    color: Theme.muted;
+                    vertical-alignment: center;
+                }
+            }
+            Help {
+                text: "Minimum gap between repeats.";
+            }
+        }
+    }
+    VerticalLayout {
+        spacing: 4px;
+        Label {
+            text: "WEBHOOK URL";
+        }
+        Field {
+            text <=> Form.alerts-webhook-url;
+            mono: true;
+            placeholder: "https://ntfy.sh/vigil-alerts (optional)";
+            edited(_) => { Form.alerts-edits += 1; }
+            accepted => { root.save(); }
+        }
+        HorizontalLayout {
+            spacing: 6px;
+            alignment: start;
+            Text {
+                text: "Format";
+                font-size: 10px;
+                font-weight: 500;
+                color: Theme.soft;
+                vertical-alignment: center;
+            }
+            WebhookFormats {
+                format: Form.alerts-webhook-format;
+                enabled: !Form.alerts-busy;
+                picked(fmt) => {
+                    Form.alerts-webhook-format = fmt;
+                    Form.alerts-edits += 1;
+                }
+            }
+        }
+    }
+    HorizontalLayout {
+        spacing: 6px;
+        Button {
+            text: "Save";
+            kind: 1;
+            enabled: root.verdict.dirty && root.verdict.problem == "" && !Form.alerts-busy;
+            clicked => {
+                root.save();
+            }
+        }
+        if root.verdict.dirty: Button {
+            text: "Discard";
+            kind: 3;
+            enabled: !Form.alerts-busy;
+            clicked => {
+                Form.reset-alerts();
+            }
+        }
+        Button {
+            text: "Send test";
+            enabled: !Form.alerts-busy && root.verdict.problem == "";
+            clicked => {
+                Form.test-alert();
+            }
+        }
+        NoteLine {
+            horizontal-stretch: 1;
+            note: Form.alerts-note;
+            hint: root.verdict.problem;
+            hint-is-problem: root.verdict.problem != "";
+        }
+    }
+}
+
 // ─── About ────────────────────────────────────────────────────────────
 
 component Fact inherits HorizontalLayout {
@@ -1159,6 +1809,18 @@ component AboutPanel inherits Panel {
                 font-size: 11px;
                 color: Theme.text;
                 vertical-alignment: center;
+            }
+        }
+        Fact {
+            name: "FOOTPRINT";
+            Text {
+                horizontal-stretch: 1;
+                text: Form.footprint;
+                font-family: Type.mono;
+                font-size: 10.5px;
+                color: Theme.soft;
+                vertical-alignment: center;
+                wrap: word-wrap;
             }
         }
         Fact {
@@ -1255,6 +1917,30 @@ component AboutPanel inherits Panel {
     }
 }
 
+component DiagnosticsPanel inherits Panel {
+    title: "DIAGNOSTICS";
+    glyph: Icons.clipboard;
+
+    Help {
+        text: "Copy a privacy-safe Markdown summary of system metrics, service probes and recent incidents. API tokens and webhook URLs are omitted.";
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        Button {
+            text: "Copy Markdown";
+            glyph: Icons.clipboard;
+            clicked => {
+                Form.copy-diagnostics();
+            }
+        }
+        NoteLine {
+            horizontal-stretch: 1;
+            note: Form.diagnostics-note;
+            hint: "Ready to paste into a bug report or support thread.";
+        }
+    }
+}
+
 // ─── The title bar and the tabs ───────────────────────────────────────
 
 component SettingsBar inherits BarBack {
@@ -1325,8 +2011,9 @@ component Tabs inherits Rectangle {
     }
 
     HorizontalLayout {
-        for name[index] in ["Server", "Connections", "Logs", "Checks", "About"]: cell := Rectangle {
+        for name[index] in ["Server", "Connections", "Logs", "Checks", "Alerts", "About"]: cell := Rectangle {
             property <bool> active: root.current == index;
+            min-width: label.preferred-width + 8px;
             horizontal-stretch: 1;
             background: area.has-hover && !self.active ? Theme.hover : transparent;
             area := TouchArea {
@@ -1334,7 +2021,7 @@ component Tabs inherits Rectangle {
                     root.current = index;
                 }
             }
-            Text {
+            label := Text {
                 text: name;
                 font-size: 10.5px;
                 font-weight: 600;
@@ -1424,6 +2111,7 @@ export component SettingsWindow inherits Window {
         height: root.height - root.top;
         ServerPanel { }
         AccessPanel { }
+        AuthPanel { }
     }
     if Form.tab == 1: Scrolled {
         y: root.top;
@@ -1431,6 +2119,7 @@ export component SettingsWindow inherits Window {
         ViewersPanel { }
         LimitsPanel { }
         LivePanel { }
+        DesktopPanel { }
     }
     if Form.tab == 2: VerticalLayout {
         y: root.top;
@@ -1451,6 +2140,13 @@ export component SettingsWindow inherits Window {
     if Form.tab == 4: Scrolled {
         y: root.top;
         height: root.height - root.top;
+        ThresholdsPanel { }
+        AlertsPanel { }
+    }
+    if Form.tab == 5: Scrolled {
+        y: root.top;
+        height: root.height - root.top;
         AboutPanel { }
+        DiagnosticsPanel { }
     }
 }

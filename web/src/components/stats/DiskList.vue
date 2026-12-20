@@ -3,6 +3,7 @@ import { computed } from "vue";
 import { usageBand, type UsageThresholds } from "@/utilities/usage";
 import type { DiskUsageInformation } from "@/interfaces/SystemInformation";
 import { formatSize } from "@/utilities/format-size";
+import { mapDriveTemperatureColor } from "@/utilities/color-map";
 
 const props = defineProps<{
   disks: DiskUsageInformation[];
@@ -26,6 +27,12 @@ const size = (gib: number) => formatSize(gib, "GiB", 1);
           <span class="disk-sub">
             <span class="disk-device">{{ disk.device }}</span>
             <span class="disk-fs">{{ disk.fstype }}</span>
+            <span
+              v-if="typeof disk.temp === 'number' && Number.isFinite(disk.temp) && disk.temp > 0"
+              class="disk-temp"
+              :style="{ color: mapDriveTemperatureColor(disk.temp) }"
+              title="Drive temperature"
+            >{{ disk.temp.toFixed(0) }} °C</span>
           </span>
         </div>
         <div class="disk-usage">
@@ -113,6 +120,10 @@ const size = (gib: number) => formatSize(gib, "GiB", 1);
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.08em;
+}
+.disk-temp {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
 }
 
 .disk-usage {

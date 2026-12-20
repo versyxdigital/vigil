@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, onBeforeMount, ref } from "vue";
+import { computed, onBeforeMount, onBeforeUnmount, ref } from "vue";
 import { config } from "@/config";
 import { useLoadingStore } from "@/stores/loading";
 import { useSystemStore } from "@/stores/system";
+import { useAuthStore } from "@/stores/auth";
 import { useDocumentTitle } from "@/composables/useDocumentTitle";
 import SectionHeader from "@/components/SectionHeader.vue";
 import StatCard from "@/components/stats/StatCard.vue";
@@ -17,29 +18,69 @@ import DiskIoChart from "@/components/charts/DiskIoChart.vue";
 import BarChart from "@/components/charts/BarChart.vue";
 import PieChart from "@/components/charts/PieChart.vue";
 import ServiceStatus from "@/components/ServiceStatus.vue";
+import IncidentTimeline from "@/components/IncidentTimeline.vue";
 import DiskList from "@/components/stats/DiskList.vue";
 import DataTable from "@/components/DataTable.vue";
 import CompactDashboard from "@/components/compact/CompactDashboard.vue";
 import { useCompactLayout } from "@/composables/useCompactLayout";
+import { useWindowFrame } from "@/composables/useWindowFrame";
+import { useEvents } from "@/composables/useEvents";
 import { usageBand } from "@/utilities/usage";
 import { memoryName } from "@/utilities/hardware";
+import { zipSeries } from "@/utilities/chart-window";
+import { formatRate } from "@/utilities/format-rate";
 
 useDocumentTitle("Host Overview");
 
 const loader = useLoadingStore();
 const system = useSystemStore();
+const auth = useAuthStore();
 // The full dashboard's window made narrow gets a layout of its own.
 const { compact } = useCompactLayout();
+const { framed } = useWindowFrame();
 
-// The graphics card, on a machine that has one the collector can read.
-// With it the top row holds five cards instead of four.
-const gpu = computed(() => (system.live ? system.realtime.gpu : system.data.gpu) ?? null);
+// Every graphics card the collector can read (primary first), with an
+// optional switcher when a machine has more than one (e.g. iGPU + dGPU).
+const activeSource = computed(() => (system.live ? system.realtime : system.data));
+const gpus = computed(() => {
+  const list = activeSource.value.gpus;
+  if (list && list.length > 0) return list;
+  return activeSource.value.gpu ? [activeSource.value.gpu] : [];
+});
+const selectedGpuIdx = ref(0);
+const activeGpuIdx = computed(() =>
+  gpus.value.length > 0 ? Math.min(selectedGpuIdx.value, gpus.value.length - 1) : 0,
+);
+const gpu = computed(() => gpus.value[activeGpuIdx.value] ?? null);
+const networkInterfaces = computed(() => activeSource.value.network_interfaces ?? []);
+const showAdapters = ref(false);
+const eventsEnabled = computed(() => !compact.value);
+const {
+  events,
+  activeCount: activeAlerts,
+  severity: alertSeverity,
+  now: eventsNow,
+} = useEvents(eventsEnabled);
+const showIncidents = ref(false);
+const formatAdapterRate = (bytes: number) => {
+  const r = formatRate(bytes);
+  return `${r.value} ${r.unit}`;
+};
+const formatLinkSpeed = (mbps?: number) => {
+  if (!mbps || !Number.isFinite(mbps) || mbps <= 0) return "–";
+  if (mbps >= 1000) {
+    const gbps = mbps / 1000;
+    return `${Number.isInteger(gbps) ? gbps.toFixed(0) : gbps.toFixed(1)} Gbps`;
+  }
+  return `${Math.round(mbps)} Mbps`;
+};
+
 const bands = computed(() => {
-  const metrics = system.live ? system.realtime : system.data;
+  const metrics = activeSource.value;
   const thresholds = system.usageThresholds;
   return {
     cpu: usageBand(metrics.cpu?.usage, "cpu", thresholds),
-    gpu: usageBand(metrics.gpu?.usage, "gpu", thresholds),
+    gpu: usageBand(gpu.value?.usage, "gpu", thresholds),
     memory: usageBand(metrics.mem?.percent, "memory", thresholds),
     disk: usageBand(metrics.disk?.percent, "disk", thresholds),
   };
@@ -48,12 +89,70 @@ const statColumn = computed(() =>
   gpu.value ? "col-sm-12 col-md-6 col-lg" : "col-sm-12 col-md-6 col-lg-3",
 );
 
-const processesView = ref<"charts" | "table">("charts");
-const processesData = computed(() =>
-  system.live && system.realtime.processes.length > 0
-    ? system.realtime.processes
-    : system.data.processes,
+const CHART_WINDOWS = [
+  { label: "30s", ms: 30_000 },
+  { label: "1m", ms: 60_000 },
+  { label: "5m", ms: 300_000 },
+  { label: "15m", ms: 900_000 },
+] as const;
+const chartWindowMs = ref<number>(30_000);
+const chartWindowLabel = computed(
+  () => CHART_WINDOWS.find((w) => w.ms === chartWindowMs.value)?.label ?? "30s",
 );
+
+// Lazy seed getters: read non-reactive ``longHistory`` only when a chart
+// runs ``draw()`` (mount, resize, timeframe switch, or history hydration)
+// rather than allocating new point arrays on every live tick.
+const getNetRxSeed = () => zipSeries(system.longHistory.tsMs, system.longHistory.rx);
+const getNetTxSeed = () => zipSeries(system.longHistory.tsMs, system.longHistory.tx);
+const getDiskReadSeed = () => zipSeries(system.longHistory.tsMs, system.longHistory.diskRead);
+const getDiskWriteSeed = () => zipSeries(system.longHistory.tsMs, system.longHistory.diskWrite);
+const getCpuSeed = () => zipSeries(system.longHistory.tsMs, system.longHistory.cpu);
+const getMemSeed = () => zipSeries(system.longHistory.tsMs, system.longHistory.memUsed);
+
+type ProcessOrder = "mem" | "cpu" | "gpu";
+const processesView = ref<"charts" | "table">("charts");
+const selectedProcessMetric = ref<ProcessOrder>("mem");
+
+// Select the active source first (matching CompactProcesses) so live mode
+// never falls back to stale static lists when a list empties or disappears.
+const processSource = computed(() => (system.live ? system.realtime : system.data));
+const processesByMem = computed(() => processSource.value.processes ?? []);
+const processesByCpu = computed(() => {
+  const byCpu = processSource.value.processes_by_cpu;
+  return byCpu && byCpu.length > 0 ? byCpu : processesByMem.value;
+});
+const processesByGpu = computed(() => processSource.value.processes_by_gpu ?? []);
+const hasGpuProcesses = computed(() => processesByGpu.value.length > 0);
+const processesMetric = computed<ProcessOrder>(() =>
+  selectedProcessMetric.value === "gpu" && !hasGpuProcesses.value
+    ? "mem"
+    : selectedProcessMetric.value,
+);
+
+const processesData = computed(() => {
+  if (processesMetric.value === "cpu") return processesByCpu.value;
+  if (processesMetric.value === "gpu") return processesByGpu.value;
+  return processesByMem.value;
+});
+const cpuCores = computed(() => {
+  const cores = (system.live ? system.realtime.cpu?.cores : system.data.cpu?.cores) ?? 1;
+  return cores > 0 ? cores : 1;
+});
+const processChartUnit = computed(() => (processesMetric.value === "mem" ? "MiB" : "%"));
+const processChartDivisor = computed(() =>
+  processesMetric.value === "cpu" ? cpuCores.value : 1,
+);
+const processesSubtitle = computed(() => {
+  if (processesMetric.value === "cpu") return "Per-process CPU · top 10";
+  if (processesMetric.value === "gpu") return "Per-process GPU · top 10";
+  return "Per-process memory · top 10";
+});
+const processAxisText = computed(() => {
+  if (processesMetric.value === "cpu") return "CPU Usage";
+  if (processesMetric.value === "gpu") return "GPU Usage";
+  return "Memory Used";
+});
 
 // Scale the memory chart to this host's RAM rather than a fixed 16 GiB.
 const memAxisMax = computed(() =>
@@ -61,8 +160,18 @@ const memAxisMax = computed(() =>
 );
 
 // In the mode chosen last time, else the build's default. Coming back from
-// Settings finds it already running and changes nothing.
-onBeforeMount(() => {
+// Settings finds it already running and changes nothing. On remote browser
+// loads, wait for the quick /auth/status check so token-protected servers show
+// AuthGate cleanly without firing an initial 401 burst.
+let active = true;
+onBeforeUnmount(() => {
+  active = false;
+});
+onBeforeMount(async () => {
+  if (!framed.value && !auth.checked) {
+    await auth.checkStatus();
+    if (!active || auth.locked) return;
+  }
   const connectionType = system.connectionType ?? config.api.connectionType;
   system.connect({ websocket: connectionType === "websocket" });
 });
@@ -70,8 +179,8 @@ onBeforeMount(() => {
 
 <template>
   <Transition name="fade">
-    <CompactDashboard v-if="loader.loaded && compact" />
-    <div v-else-if="loader.loaded" class="container-fluid py-0 py-md-2 dashboard-root">
+    <CompactDashboard v-if="loader.loaded && !auth.locked && compact" />
+    <div v-else-if="loader.loaded && !auth.locked" class="container-fluid py-0 py-md-2 dashboard-root">
       <!-- Top stat cards -->
       <section id="statistics" class="page-section mt-0">
         <div class="row g-2">
@@ -83,6 +192,8 @@ onBeforeMount(() => {
                 <PlatformDetail
                   :detail="system.data.platform"
                   :uptime="system.realtime.uptime"
+                  :battery="activeSource.battery ?? null"
+                  :pressure="activeSource.pressure ?? null"
                 />
               </template>
             </StatCard>
@@ -93,6 +204,7 @@ onBeforeMount(() => {
                 <CpuDetail
                   :band="bands.cpu"
                   :detail="system.live ? system.realtime.cpu : system.data.cpu"
+                  :thresholds="system.usageThresholds"
                 />
               </template>
             </StatCard>
@@ -100,7 +212,13 @@ onBeforeMount(() => {
           <div v-if="gpu" class="d-flex align-items-stretch" :class="statColumn">
             <StatCard title="GPU" icon="fa-solid fa-gpu-card">
               <template #detail>
-                <GpuDetail :detail="gpu" :band="bands.gpu" />
+                <GpuDetail
+                  :detail="gpu"
+                  :band="bands.gpu"
+                  :gpus="gpus"
+                  :selected-index="activeGpuIdx"
+                  @select="selectedGpuIdx = $event"
+                />
               </template>
             </StatCard>
           </div>
@@ -140,7 +258,54 @@ onBeforeMount(() => {
                 title="System Resources"
                 subtitle="Live utilisation"
                 icon="fa-solid fa-gauge-high"
-              />
+              >
+                <template
+                  v-if="events.length > 0 || (!system.live && networkInterfaces.length > 0)"
+                  #right
+                >
+                  <div class="header-actions">
+                    <button
+                      v-if="events.length > 0"
+                      type="button"
+                      class="adapters-toggle"
+                      :class="{
+                        active: showIncidents,
+                        'alert-pill-warn': activeAlerts > 0 && alertSeverity === 'warning',
+                        'alert-pill-crit': activeAlerts > 0 && alertSeverity === 'critical',
+                      }"
+                      :aria-expanded="showIncidents"
+                      @click="showIncidents = !showIncidents"
+                    >
+                      <span v-if="activeAlerts > 0" class="alert-dot"></span>
+                      <span>
+                        {{
+                          activeAlerts > 0
+                            ? `${activeAlerts} ${activeAlerts === 1 ? "Alert" : "Alerts"}`
+                            : `Incidents (${events.length})`
+                        }}
+                      </span>
+                      <font-awesome-icon
+                        :icon="showIncidents ? 'fa-solid fa-chevron-up' : 'fa-solid fa-chevron-down'"
+                        class="adapters-chevron"
+                      />
+                    </button>
+                    <button
+                      v-if="!system.live && networkInterfaces.length > 0"
+                      type="button"
+                      class="adapters-toggle"
+                      :class="{ active: showAdapters }"
+                      :aria-expanded="showAdapters"
+                      @click="showAdapters = !showAdapters"
+                    >
+                      <span>Adapters ({{ networkInterfaces.length }})</span>
+                      <font-awesome-icon
+                        :icon="showAdapters ? 'fa-solid fa-chevron-up' : 'fa-solid fa-chevron-down'"
+                        class="adapters-chevron"
+                      />
+                    </button>
+                  </div>
+                </template>
+              </SectionHeader>
               <div class="panel-body resource-gauges-body">
                 <div class="resource-gauge-cell">
                   <GaugeChart
@@ -190,20 +355,70 @@ onBeforeMount(() => {
         </div>
       </section>
 
+      <!-- Expandable incident timeline (shown on toggle when incidents exist) -->
+      <section v-if="showIncidents && events.length > 0" id="incidents" class="page-section">
+        <IncidentTimeline
+          :events="events"
+          :active-count="activeAlerts"
+          :severity="alertSeverity"
+          :now="eventsNow"
+        />
+      </section>
+
       <!-- Row 3: realtime line charts (live mode only) -->
       <section id="d3-line-charts" v-if="system.live" class="page-section">
+        <div class="chart-range-bar">
+          <span class="chart-range-label">Timeframe</span>
+          <div
+            class="view-toggle btn-group btn-group-sm"
+            role="group"
+            aria-label="Live chart timeframe"
+          >
+            <button
+              v-for="w in CHART_WINDOWS"
+              :key="w.ms"
+              type="button"
+              class="btn chart-range-btn"
+              :class="{ active: chartWindowMs === w.ms }"
+              :aria-pressed="chartWindowMs === w.ms"
+              @click="chartWindowMs = w.ms"
+            >
+              {{ w.label }}
+            </button>
+          </div>
+        </div>
         <div class="row g-2">
           <div class="col-sm-12 col-md-6 col-lg-3">
             <div class="card panel-card">
               <SectionHeader
                 title="Network Traffic"
-                subtitle="Live in/out · 30s"
+                :subtitle="`Live in/out · ${chartWindowLabel}`"
                 icon="fa-solid fa-tower-broadcast"
-              />
+              >
+                <template v-if="networkInterfaces.length > 0" #right>
+                  <button
+                    type="button"
+                    class="adapters-toggle"
+                    :class="{ active: showAdapters }"
+                    :aria-expanded="showAdapters"
+                    @click="showAdapters = !showAdapters"
+                  >
+                    <span>Adapters ({{ networkInterfaces.length }})</span>
+                    <font-awesome-icon
+                      :icon="showAdapters ? 'fa-solid fa-chevron-up' : 'fa-solid fa-chevron-down'"
+                      class="adapters-chevron"
+                    />
+                  </button>
+                </template>
+              </SectionHeader>
               <div class="panel-body p-0">
                 <NetworkTrafficChart
                   :rx="system.realtime.network?.rx_bytes_per_sec ?? 0"
                   :tx="system.realtime.network?.tx_bytes_per_sec ?? 0"
+                  :window-ms="chartWindowMs"
+                  :get-initial-rx="getNetRxSeed"
+                  :get-initial-tx="getNetTxSeed"
+                  :seed-version="system.historySeeded"
                 />
               </div>
             </div>
@@ -212,7 +427,7 @@ onBeforeMount(() => {
             <div class="card panel-card">
               <SectionHeader
                 title="Disk I/O"
-                subtitle="Live read/write · 30s"
+                :subtitle="`Live read/write · ${chartWindowLabel}`"
                 icon="fa-solid fa-hard-drive"
               />
               <div class="panel-body p-0">
@@ -221,6 +436,10 @@ onBeforeMount(() => {
                   :write="system.realtime.disk_io?.write_bytes_per_sec ?? 0"
                   :read-iops="system.realtime.disk_io?.read_iops ?? 0"
                   :write-iops="system.realtime.disk_io?.write_iops ?? 0"
+                  :window-ms="chartWindowMs"
+                  :get-initial-read="getDiskReadSeed"
+                  :get-initial-write="getDiskWriteSeed"
+                  :seed-version="system.historySeeded"
                 />
               </div>
             </div>
@@ -229,7 +448,7 @@ onBeforeMount(() => {
             <div class="card panel-card">
               <SectionHeader
                 title="CPU Usage"
-                subtitle="Last 30s · %"
+                :subtitle="`Last ${chartWindowLabel} · %`"
                 icon="fa-solid fa-wave-square"
               />
               <div class="panel-body p-0">
@@ -239,6 +458,9 @@ onBeforeMount(() => {
                   :y-axis-range="[0, 100]"
                   unit="%"
                   :decimals="0"
+                  :window-ms="chartWindowMs"
+                  :get-initial-points="getCpuSeed"
+                  :seed-version="system.historySeeded"
                 />
               </div>
             </div>
@@ -247,7 +469,7 @@ onBeforeMount(() => {
             <div class="card panel-card">
               <SectionHeader
                 title="Memory Usage"
-                subtitle="System total · 30s · GiB"
+                :subtitle="`System total · ${chartWindowLabel} · GiB`"
                 icon="fa-solid fa-wave-square"
               />
               <div class="panel-body p-0">
@@ -257,8 +479,52 @@ onBeforeMount(() => {
                   :y-axis-range="[0, memAxisMax]"
                   unit="GiB"
                   :decimals="1"
+                  :window-ms="chartWindowMs"
+                  :get-initial-points="getMemSeed"
+                  :seed-version="system.historySeeded"
                 />
               </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Expandable network adapters table (live and static modes) -->
+      <section v-if="showAdapters && networkInterfaces.length > 0" id="network-adapters" class="page-section">
+        <div class="card panel-card">
+          <SectionHeader
+            title="Network Adapters"
+            subtitle="Per-interface live throughput, link speed & drops"
+            icon="fa-solid fa-network-wired"
+          />
+          <div class="panel-body p-0">
+            <div class="table-responsive">
+              <table class="adapter-table">
+                <thead>
+                  <tr>
+                    <th>Interface</th>
+                    <th class="num">Link</th>
+                    <th class="num">Download</th>
+                    <th class="num">Upload</th>
+                    <th class="num">Drops (In / Out)</th>
+                    <th class="num">Errors (In / Out)</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="iface in networkInterfaces" :key="iface.name">
+                    <td class="iface-name">{{ iface.name }}</td>
+                    <td class="num">{{ formatLinkSpeed(iface.speed_mbps) }}</td>
+                    <td class="num rx-col">↓ {{ formatAdapterRate(iface.rx_bytes_per_sec) }}</td>
+                    <td class="num tx-col">↑ {{ formatAdapterRate(iface.tx_bytes_per_sec) }}</td>
+                    <td class="num" :class="{ 'warn-count': iface.dropin + iface.dropout > 0 }">
+                      {{ iface.dropin }} / {{ iface.dropout }}
+                    </td>
+                    <td class="num" :class="{ 'crit-count': iface.error_in + iface.error_out > 0 }">
+                      {{ iface.error_in }} / {{ iface.error_out }}
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
             </div>
           </div>
         </div>
@@ -271,35 +537,71 @@ onBeforeMount(() => {
             <div class="card panel-card flex-fill">
               <SectionHeader
                 title="Top Processes"
-                subtitle="Per-process memory · top 10"
+                :subtitle="processesSubtitle"
                 icon="fa-solid fa-list-ul"
               >
                 <template #right>
-                  <div
-                    class="view-toggle btn-group btn-group-sm"
-                    role="group"
-                    aria-label="Top processes view"
-                  >
-                    <button
-                      type="button"
-                      class="btn"
-                      :class="{ active: processesView === 'charts' }"
-                      :aria-pressed="processesView === 'charts'"
-                      title="Charts view"
-                      @click="processesView = 'charts'"
+                  <div class="process-controls">
+                    <div
+                      class="view-toggle btn-group btn-group-sm"
+                      role="group"
+                      aria-label="Top processes metric"
                     >
-                      <font-awesome-icon icon="fa-solid fa-chart-pie" />
-                    </button>
-                    <button
-                      type="button"
-                      class="btn"
-                      :class="{ active: processesView === 'table' }"
-                      :aria-pressed="processesView === 'table'"
-                      title="Table view"
-                      @click="processesView = 'table'"
+                      <button
+                        type="button"
+                        class="btn metric-toggle-btn"
+                        :class="{ active: processesMetric === 'mem' }"
+                        :aria-pressed="processesMetric === 'mem'"
+                        @click="selectedProcessMetric = 'mem'"
+                      >
+                        Memory
+                      </button>
+                      <button
+                        type="button"
+                        class="btn metric-toggle-btn"
+                        :class="{ active: processesMetric === 'cpu' }"
+                        :aria-pressed="processesMetric === 'cpu'"
+                        @click="selectedProcessMetric = 'cpu'"
+                      >
+                        CPU
+                      </button>
+                      <button
+                        v-if="hasGpuProcesses"
+                        type="button"
+                        class="btn metric-toggle-btn"
+                        :class="{ active: processesMetric === 'gpu' }"
+                        :aria-pressed="processesMetric === 'gpu'"
+                        @click="selectedProcessMetric = 'gpu'"
+                      >
+                        GPU
+                      </button>
+                    </div>
+                    <div
+                      class="view-toggle btn-group btn-group-sm"
+                      role="group"
+                      aria-label="Top processes view"
                     >
-                      <font-awesome-icon icon="fa-solid fa-table-list" />
-                    </button>
+                      <button
+                        type="button"
+                        class="btn"
+                        :class="{ active: processesView === 'charts' }"
+                        :aria-pressed="processesView === 'charts'"
+                        title="Charts view"
+                        @click="processesView = 'charts'"
+                      >
+                        <font-awesome-icon icon="fa-solid fa-chart-pie" />
+                      </button>
+                      <button
+                        type="button"
+                        class="btn"
+                        :class="{ active: processesView === 'table' }"
+                        :aria-pressed="processesView === 'table'"
+                        title="Table view"
+                        @click="processesView = 'table'"
+                      >
+                        <font-awesome-icon icon="fa-solid fa-table-list" />
+                      </button>
+                    </div>
                   </div>
                 </template>
               </SectionHeader>
@@ -316,12 +618,14 @@ onBeforeMount(() => {
                       :series="
                         system.formatBarChartDataForSystem(
                           processesData,
-                          'mem',
+                          processesMetric,
+                          processChartDivisor,
                         )
                       "
+                      :unit="processChartUnit"
                       sort-key="data"
                       sort-order="desc"
-                      y-axis-text="Memory Used"
+                      :y-axis-text="processAxisText"
                       x-axis-text="System Process"
                     />
                   </div>
@@ -329,7 +633,14 @@ onBeforeMount(() => {
                     <PieChart
                       id="system-processes"
                       title=""
-                      :series="system.formatPieChartDataForProcesses(processesData)"
+                      :unit="processChartUnit"
+                      :series="
+                        system.formatPieChartDataForProcesses(
+                          processesData,
+                          processesMetric,
+                          processChartDivisor,
+                        )
+                      "
                     />
                   </div>
                 </div>
@@ -337,7 +648,7 @@ onBeforeMount(() => {
                   v-else
                   type="horizontal"
                   :data="processesData"
-                  sort-key="mem"
+                  :sort-key="processesMetric"
                   sort-order="desc"
                 />
               </div>
@@ -396,6 +707,37 @@ onBeforeMount(() => {
   max-width: 130px;
 }
 
+/* Live charts timeframe selector */
+.chart-range-bar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.5rem;
+  margin-bottom: 0.4rem;
+}
+.chart-range-label {
+  font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: var(--fs-micro);
+  font-weight: 600;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+.chart-range-btn,
+.metric-toggle-btn {
+  font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: var(--fs-micro);
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+.process-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  flex-wrap: wrap;
+}
+
 /* View toggle in the Top Processes panel header */
 .view-toggle .btn {
   background: var(--bg-surface);
@@ -423,4 +765,93 @@ onBeforeMount(() => {
   outline-offset: 2px;
   z-index: 2;
 }
+
+.adapters-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  border-radius: 6px;
+  padding: 0.2rem 0.5rem;
+  font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: var(--fs-micro);
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  cursor: pointer;
+}
+.adapters-toggle:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+.adapters-toggle.active {
+  background: var(--accent-muted);
+  color: var(--accent-ink);
+  border-color: var(--border-accent);
+}
+.adapters-toggle:focus-visible {
+  outline: 2px solid var(--accent-ink);
+  outline-offset: 2px;
+}
+.adapters-chevron { font-size: 9px; }
+.header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+.alert-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.adapters-toggle.alert-pill-warn {
+  color: var(--status-warn);
+  border-color: color-mix(in srgb, var(--status-warn) 45%, transparent);
+  background: color-mix(in srgb, var(--status-warn) 10%, transparent);
+}
+.adapters-toggle.alert-pill-crit {
+  color: var(--status-crit);
+  border-color: color-mix(in srgb, var(--status-crit) 45%, transparent);
+  background: color-mix(in srgb, var(--status-crit) 12%, transparent);
+}
+
+.adapter-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--fs-caption);
+  font-variant-numeric: tabular-nums;
+}
+.adapter-table th {
+  font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: var(--fs-micro);
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+  color: var(--text-muted);
+  padding: 0.5rem 0.85rem;
+  border-bottom: 1px solid var(--border-subtle);
+  text-align: left;
+  white-space: nowrap;
+}
+.adapter-table td {
+  padding: 0.45rem 0.85rem;
+  border-bottom: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  white-space: nowrap;
+}
+.adapter-table tbody tr:last-child td { border-bottom: none; }
+.adapter-table .iface-name {
+  font-family: "Lato", system-ui, sans-serif;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.adapter-table .num { text-align: right; }
+.adapter-table .rx-col { color: var(--accent-ink); }
+.adapter-table .tx-col { color: var(--accent-compare); }
+.adapter-table .warn-count { color: var(--status-warn); font-weight: 600; }
+.adapter-table .crit-count { color: var(--status-crit); font-weight: 600; }
 </style>

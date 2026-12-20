@@ -15,6 +15,12 @@ export const mapTemperatureColor = (value: number) => {
   return "var(--status-ok)";
 };
 
+export const mapDriveTemperatureColor = (value: number) => {
+  if (value > 60) return "var(--status-crit)";
+  if (value > 45) return "var(--status-warn)";
+  return "var(--status-ok)";
+};
+
 export const mapSpeedtestColor = (metric: string, { min, max }: { min: number; max: number }) => {
   const value = parseInt(metric);
   let color = "dark";

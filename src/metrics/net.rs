@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use sysinfo::Networks;
 
-use crate::snapshot::{NetIfaceStats, Throughput};
+use crate::snapshot::{NetIfaceStats, NetInterface, Throughput};
 
 /// Every counted interface's byte counters as they stood at the last
 /// reading, by name, for the next reading to take its rates from.
@@ -21,6 +21,13 @@ struct Counters {
     sent: u64,
 }
 
+/// Total and per-interface live byte rates from a single counter pass.
+#[derive(Clone, Debug, Default)]
+pub struct NetRates {
+    pub total: Throughput,
+    pub per_iface: HashMap<OsString, Throughput>,
+}
+
 /// Loopback by name (``lo`` on Linux, ``lo0`` on macOS/BSD), or by every
 /// address on it being a loopback address, which also catches renamed or
 /// aliased loopbacks. Windows never reaches this with its loopback: sysinfo
@@ -33,78 +40,170 @@ fn is_loopback(name: &OsStr, data: &sysinfo::NetworkData) -> bool {
     !ips.is_empty() && ips.iter().all(|n| n.addr.is_loopback())
 }
 
-/// Interfaces to leave out of every network figure.
-///
-/// On Windows that's NDIS *filter* interfaces ("WiFi-VirtualBox NDIS
-/// Light-Weight Filter-0000", "Ethernet-WFP Native MAC Layer LightWeight
-/// Filter-0000", ...). Each is a view of an adapter it sits on top of and
-/// reports that adapter's counters, so summing them double-counts its
-/// traffic. They have their own GUID and MAC, so sysinfo's de-duplication
-/// doesn't catch them; ``GetIfTable2``'s ``FilterInterface`` flag does.
-/// Empty elsewhere.
-#[derive(Default)]
-pub struct Hidden(HashSet<OsString>);
+/// Per-adapter counters and link speed harvested from Windows'
+/// ``GetIfTable2`` pass without extra syscalls.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IfaceExtra {
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    pub dropin: u64,
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    pub dropout: u64,
+    pub speed_mbps: Option<u64>,
+}
 
-impl Hidden {
-    fn contains(&self, name: &OsStr) -> bool {
-        self.0.contains(name)
+/// Interfaces to leave out of every network figure plus per-adapter extras
+/// gathered in the same OS pass.
+///
+/// On Windows, NDIS *filter* interfaces ("WiFi-VirtualBox NDIS Light-Weight
+/// Filter-0000", "Ethernet-WFP Native MAC Layer LightWeight Filter-0000", …)
+/// mirror an underlying adapter's counters, so summing them double-counts
+/// its traffic. They have their own GUID and MAC, so sysinfo's de-duplication
+/// doesn't catch them; ``GetIfTable2``'s ``FilterInterface`` flag does. The
+/// same ``MIB_IF_ROW2`` rows also carry ``InDiscards``, ``OutDiscards``, and
+/// link speed at zero extra syscall cost.
+#[derive(Default)]
+pub struct InterfaceTable {
+    hidden: HashSet<OsString>,
+    extra: HashMap<OsString, IfaceExtra>,
+}
+
+impl InterfaceTable {
+    fn is_hidden(&self, name: &OsStr) -> bool {
+        self.hidden.contains(name)
+    }
+
+    fn extra(&self, name: &OsStr) -> IfaceExtra {
+        self.extra.get(name).copied().unwrap_or_default()
     }
 }
 
+/// Converts Windows ``TransmitLinkSpeed`` / ``ReceiveLinkSpeed`` (bits/sec,
+/// with ``0`` or ``u64::MAX`` meaning unknown) into Mbps.
+#[cfg(any(windows, test))]
+fn link_speed_mbps(tx_bps: u64, rx_bps: u64) -> Option<u64> {
+    let valid = |bps: u64| (bps > 0 && bps != u64::MAX).then_some(bps);
+    let bps = match (valid(tx_bps), valid(rx_bps)) {
+        (Some(t), Some(r)) => t.max(r),
+        (Some(t), None) => t,
+        (None, Some(r)) => r,
+        (None, None) => return None,
+    };
+    let mbps = bps / 1_000_000;
+    (mbps > 0).then_some(mbps)
+}
+
 #[cfg(windows)]
-pub fn hidden_interfaces() -> Hidden {
+pub fn inspect_interfaces() -> InterfaceTable {
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::NetworkManagement::IpHelper::{
         FreeMibTable, GetIfTable2, MIB_IF_ROW2, MIB_IF_TABLE2,
     };
+    use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 
     // Bit 1 of InterfaceAndOperStatusFlags (HardwareInterface is bit 0).
     const FILTER_INTERFACE: u8 = 1 << 1;
 
-    let mut set = HashSet::new();
+    let mut hidden = HashSet::new();
+    let mut extra = HashMap::new();
     let mut table: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
     // SAFETY: GetIfTable2 allocates the table and stores its address in
     // ``table``; on success it holds ``NumEntries`` rows laid out
     // contiguously from ``Table``, and is released with FreeMibTable.
     unsafe {
         if GetIfTable2(&mut table) != 0 || table.is_null() {
-            return Hidden(set);
+            return InterfaceTable::default();
         }
         let n = (*table).NumEntries as usize;
         let rows: &[MIB_IF_ROW2] =
             std::slice::from_raw_parts(std::ptr::addr_of!((*table).Table).cast(), n);
         for row in rows {
+            let len = row
+                .Alias
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(row.Alias.len());
+            let alias = OsString::from_wide(&row.Alias[..len]);
             if row.InterfaceAndOperStatusFlags._bitfield & FILTER_INTERFACE != 0 {
-                let len = row
-                    .Alias
-                    .iter()
-                    .position(|&c| c == 0)
-                    .unwrap_or(row.Alias.len());
-                set.insert(OsString::from_wide(&row.Alias[..len]));
+                hidden.insert(alias);
+            } else {
+                let speed_mbps = if row.OperStatus == IfOperStatusUp {
+                    link_speed_mbps(row.TransmitLinkSpeed, row.ReceiveLinkSpeed)
+                } else {
+                    None
+                };
+                extra
+                    .entry(alias)
+                    .and_modify(|existing: &mut IfaceExtra| {
+                        // Prefer an active ``Up`` row if two rows share an alias.
+                        if speed_mbps.is_some() {
+                            existing.dropin = row.InDiscards;
+                            existing.dropout = row.OutDiscards;
+                            existing.speed_mbps = speed_mbps;
+                        }
+                    })
+                    .or_insert(IfaceExtra {
+                        dropin: row.InDiscards,
+                        dropout: row.OutDiscards,
+                        speed_mbps,
+                    });
             }
         }
         FreeMibTable(table.cast());
     }
-    Hidden(set)
+    InterfaceTable { hidden, extra }
 }
 
 #[cfg(not(windows))]
-pub fn hidden_interfaces() -> Hidden {
-    Hidden::default()
+pub fn inspect_interfaces() -> InterfaceTable {
+    InterfaceTable::default()
 }
 
-/// Aggregate rx/tx bytes/sec over all interfaces (loopback and filter
-/// interfaces excluded): what each received and sent since the last call,
-/// added up. The first call (no previous reading) returns zeros.
-pub fn collect_throughput(
+/// Read negotiated link speeds (Mbps) from ``/sys/class/net/<iface>/speed``
+/// on Linux. Called on the slow cadence and cached by the sampler so fast
+/// ticks incur zero extra sysfs reads.
+#[cfg(target_os = "linux")]
+pub fn read_linux_speeds(networks: &Networks) -> HashMap<String, u64> {
+    let mut speeds = HashMap::new();
+    for name in networks.keys() {
+        let iface = name.to_string_lossy();
+        let path = format!("/sys/class/net/{iface}/speed");
+        if let Ok(raw) = std::fs::read_to_string(path)
+            && let Some(mbps) = parse_linux_speed(&raw)
+        {
+            speeds.insert(iface.into_owned(), mbps);
+        }
+    }
+    speeds
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn read_linux_speeds(_networks: &Networks) -> HashMap<String, u64> {
+    HashMap::new()
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_linux_speed(raw: &str) -> Option<u64> {
+    let speed = raw.trim().parse::<i64>().ok()?;
+    (speed > 0).then_some(speed as u64)
+}
+
+/// Aggregate (non-loopback) and per-interface live rx/tx bytes/sec over all
+/// non-hidden interfaces. Loopback interfaces receive their own ``per_iface``
+/// rates for ``GET /network`` while staying excluded from ``total``. The first
+/// call (no previous reading) returns zeros.
+pub fn collect_rates(
     networks: &Networks,
-    hidden: &Hidden,
+    table: &InterfaceTable,
     prev: &mut Option<NetIoPrev>,
-) -> Throughput {
+) -> NetRates {
     let mut counters = HashMap::new();
+    let mut loopbacks = HashSet::new();
     for (name, data) in networks.iter() {
-        if is_loopback(name, data) || hidden.contains(name) {
+        if table.is_hidden(name) {
             continue;
+        }
+        if is_loopback(name, data) {
+            loopbacks.insert(name.clone());
         }
         counters.insert(
             name.clone(),
@@ -114,22 +213,25 @@ pub fn collect_throughput(
             },
         );
     }
-    throughput(counters, Instant::now(), prev)
+    rates_from(counters, &loopbacks, Instant::now(), prev)
 }
 
-/// The rates from ``prev`` to ``counters``, read at ``now``, which then
-/// become ``prev``. Only interfaces in both readings count. One that has
-/// just appeared adds nothing yet: Windows drops a disconnected adapter
-/// from the list and adds it again on reconnect, and its running total
-/// would otherwise read as one tick's traffic. One that has gone takes
-/// nothing away from the others. A counter that went backwards (an
-/// adapter reset) counts as nothing.
-fn throughput(
+/// The aggregate and per-interface rates from ``prev`` to ``counters``, read
+/// at ``now``, which then become ``prev``. Only interfaces in both readings
+/// count. Interfaces in ``loopbacks`` are excluded from ``total`` while still
+/// populating ``per_iface``. One that has just appeared adds nothing yet:
+/// Windows drops a disconnected adapter from the list and adds it again on
+/// reconnect, and its running total would otherwise read as one tick's
+/// traffic. One that has gone takes nothing away from the others. A counter
+/// that went backwards (an adapter reset) counts as nothing.
+fn rates_from(
     counters: HashMap<OsString, Counters>,
+    loopbacks: &HashSet<OsString>,
     now: Instant,
     prev: &mut Option<NetIoPrev>,
-) -> Throughput {
-    let mut rates = Throughput::default();
+) -> NetRates {
+    let mut total = Throughput::default();
+    let mut per_iface = HashMap::with_capacity(counters.len());
     if let Some(last) = prev.as_ref() {
         let elapsed = now.duration_since(last.at).as_secs_f64();
         if elapsed > 0.0 {
@@ -137,39 +239,75 @@ fn throughput(
             let mut sent = 0u64;
             for (name, current) in &counters {
                 let Some(before) = last.counters.get(name) else {
+                    per_iface.insert(name.clone(), Throughput::default());
                     continue;
                 };
-                recv = recv.saturating_add(current.recv.saturating_sub(before.recv));
-                sent = sent.saturating_add(current.sent.saturating_sub(before.sent));
+                let d_recv = current.recv.saturating_sub(before.recv);
+                let d_sent = current.sent.saturating_sub(before.sent);
+                if !loopbacks.contains(name) {
+                    recv = recv.saturating_add(d_recv);
+                    sent = sent.saturating_add(d_sent);
+                }
+                per_iface.insert(
+                    name.clone(),
+                    Throughput {
+                        rx_bytes_per_sec: (d_recv as f64 / elapsed).round() as u64,
+                        tx_bytes_per_sec: (d_sent as f64 / elapsed).round() as u64,
+                    },
+                );
             }
-            rates = Throughput {
+            total = Throughput {
                 rx_bytes_per_sec: (recv as f64 / elapsed).round() as u64,
                 tx_bytes_per_sec: (sent as f64 / elapsed).round() as u64,
             };
         }
     }
     *prev = Some(NetIoPrev { at: now, counters });
-    rates
+    NetRates { total, per_iface }
 }
 
 /// Interface names, sorted so ``/network`` lists them in a stable order
 /// (sysinfo stores them in a HashMap) that matches ``statistics``.
-pub fn interface_names(networks: &Networks, hidden: &Hidden) -> Vec<String> {
+pub fn interface_names(networks: &Networks, table: &InterfaceTable) -> Vec<String> {
     let mut names: Vec<String> = networks
         .keys()
-        .filter(|name| !hidden.contains(name))
+        .filter(|name| !table.is_hidden(name))
         .map(|name| name.to_string_lossy().into_owned())
         .collect();
     names.sort_unstable();
     names
 }
 
-pub fn statistics(networks: &Networks, hidden: &Hidden) -> BTreeMap<String, NetIfaceStats> {
-    let mut out = BTreeMap::new();
+/// Per-interface statistics for ``/network`` and live adapter summaries for
+/// ``/system`` and WebSocket frames, built together so ``/proc/net/dev`` is
+/// read at most once per tick on Linux.
+pub fn statistics_and_live(
+    networks: &Networks,
+    table: &InterfaceTable,
+    rates: &NetRates,
+    linux_speeds: &HashMap<String, u64>,
+) -> (BTreeMap<String, NetIfaceStats>, Vec<NetInterface>) {
+    #[cfg(target_os = "linux")]
+    let linux_drops = read_proc_net_drops().unwrap_or_default();
+
+    let mut stats_map = BTreeMap::new();
+    let mut live_list = Vec::new();
+
     for (name, d) in networks.iter() {
-        if hidden.contains(name) {
+        if table.is_hidden(name) {
             continue;
         }
+        let key = name.to_string_lossy().into_owned();
+        let extra = table.extra(name);
+        let iface_rate = rates.per_iface.get(name).cloned().unwrap_or_default();
+
+        #[cfg(target_os = "linux")]
+        let (dropin, dropout) = linux_drops.get(&key).copied().unwrap_or((0, 0));
+        #[cfg(not(target_os = "linux"))]
+        let (dropin, dropout) = (extra.dropin, extra.dropout);
+
+        let speed_mbps = extra.speed_mbps.or_else(|| linux_speeds.get(&key).copied());
+
         let stats = NetIfaceStats {
             mb_sent: d.total_transmitted() as f64 / (1024.0 * 1024.0),
             mb_received: d.total_received() as f64 / (1024.0 * 1024.0),
@@ -177,27 +315,30 @@ pub fn statistics(networks: &Networks, hidden: &Hidden) -> BTreeMap<String, NetI
             pk_received: d.total_packets_received(),
             error_in: d.total_errors_on_received(),
             error_out: d.total_errors_on_transmitted(),
-            // sysinfo doesn't expose dropped-packet counters; psutil reads
-            // them from /proc/net/dev. Backfill from there on Linux,
-            // otherwise report 0. (Windows has InDiscards/OutDiscards in
-            // MIB_IF_ROW2, but sysinfo doesn't surface them either.)
-            dropin: 0,
-            dropout: 0,
+            dropin,
+            dropout,
+            rx_bytes_per_sec: iface_rate.rx_bytes_per_sec,
+            tx_bytes_per_sec: iface_rate.tx_bytes_per_sec,
+            speed_mbps,
         };
-        out.insert(name.to_string_lossy().into_owned(), stats);
-    }
-    #[cfg(target_os = "linux")]
-    {
-        if let Some(drops) = read_proc_net_drops() {
-            for (name, (din, dout)) in drops {
-                if let Some(s) = out.get_mut(&name) {
-                    s.dropin = din;
-                    s.dropout = dout;
-                }
-            }
+
+        if !is_loopback(name, d) {
+            live_list.push(NetInterface {
+                name: key.clone(),
+                rx_bytes_per_sec: stats.rx_bytes_per_sec,
+                tx_bytes_per_sec: stats.tx_bytes_per_sec,
+                speed_mbps: stats.speed_mbps,
+                error_in: stats.error_in,
+                error_out: stats.error_out,
+                dropin: stats.dropin,
+                dropout: stats.dropout,
+            });
         }
+        stats_map.insert(key, stats);
     }
-    out
+
+    live_list.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+    (stats_map, live_list)
 }
 
 #[cfg(target_os = "linux")]
@@ -226,11 +367,11 @@ fn read_proc_net_drops() -> Option<BTreeMap<String, (u64, u64)>> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::ffi::OsString;
     use std::time::{Duration, Instant};
 
-    use super::{Counters, NetIoPrev, throughput};
+    use super::{Counters, NetIoPrev, NetRates, link_speed_mbps, parse_linux_speed, rates_from};
 
     /// One reading: each interface's name and its bytes received and sent.
     fn reading(interfaces: &[(&str, u64, u64)]) -> HashMap<OsString, Counters> {
@@ -241,16 +382,21 @@ mod tests {
     }
 
     /// The rates over ``readings``, taken a second apart: the last pair's.
-    fn rates(readings: &[&[(&str, u64, u64)]]) -> (u64, u64) {
+    fn rates_all(readings: &[&[(&str, u64, u64)]]) -> NetRates {
         let start = Instant::now();
         let mut prev: Option<NetIoPrev> = None;
-        let mut last = (0, 0);
+        let mut last = NetRates::default();
+        let loopbacks = HashSet::from([OsString::from("lo")]);
         for (second, interfaces) in readings.iter().enumerate() {
             let at = start + Duration::from_secs(second as u64);
-            let t = throughput(reading(interfaces), at, &mut prev);
-            last = (t.rx_bytes_per_sec, t.tx_bytes_per_sec);
+            last = rates_from(reading(interfaces), &loopbacks, at, &mut prev);
         }
         last
+    }
+
+    fn rates(readings: &[&[(&str, u64, u64)]]) -> (u64, u64) {
+        let t = rates_all(readings).total;
+        (t.rx_bytes_per_sec, t.tx_bytes_per_sec)
     }
 
     #[test]
@@ -259,30 +405,54 @@ mod tests {
     }
 
     #[test]
-    fn throughput_is_each_interfaces_change_added_up() {
+    fn throughput_is_each_interfaces_change_added_up_and_kept_per_adapter() {
+        let res = rates_all(&[
+            &[("Ethernet", 1_000, 500), ("Wi-Fi", 10_000, 2_000)],
+            &[("Ethernet", 3_000, 900), ("Wi-Fi", 14_000, 2_400)],
+        ]);
         assert_eq!(
-            rates(&[
-                &[("Ethernet", 1_000, 500), ("Wi-Fi", 10_000, 2_000)],
-                &[("Ethernet", 3_000, 900), ("Wi-Fi", 14_000, 2_400)],
-            ]),
+            (res.total.rx_bytes_per_sec, res.total.tx_bytes_per_sec),
             (6_000, 800)
         );
+        let eth = &res.per_iface[&OsString::from("Ethernet")];
+        let wifi = &res.per_iface[&OsString::from("Wi-Fi")];
+        assert_eq!((eth.rx_bytes_per_sec, eth.tx_bytes_per_sec), (2_000, 400));
+        assert_eq!((wifi.rx_bytes_per_sec, wifi.tx_bytes_per_sec), (4_000, 400));
+
         // Per second, over the time between the two.
         let start = Instant::now();
         let mut prev = None;
-        throughput(reading(&[("Ethernet", 0, 0)]), start, &mut prev);
-        let t = throughput(
+        let no_lo = HashSet::new();
+        rates_from(reading(&[("Ethernet", 0, 0)]), &no_lo, start, &mut prev);
+        let t = rates_from(
             reading(&[("Ethernet", 8_000, 4_000)]),
+            &no_lo,
             start + Duration::from_secs(4),
             &mut prev,
-        );
+        )
+        .total;
         assert_eq!((t.rx_bytes_per_sec, t.tx_bytes_per_sec), (2_000, 1_000));
+
+        // Loopback gets per-iface rates without inflating the aggregate total.
+        let with_lo = rates_all(&[
+            &[("Ethernet", 1_000, 500), ("lo", 10_000, 10_000)],
+            &[("Ethernet", 2_000, 800), ("lo", 25_000, 25_000)],
+        ]);
+        assert_eq!(
+            (
+                with_lo.total.rx_bytes_per_sec,
+                with_lo.total.tx_bytes_per_sec
+            ),
+            (1_000, 300)
+        );
+        assert_eq!(
+            with_lo.per_iface[&OsString::from("lo")].rx_bytes_per_sec,
+            15_000
+        );
     }
 
     #[test]
     fn an_adapter_that_comes_back_is_no_spike() {
-        // Windows takes a disconnected adapter off the list and puts it
-        // back, its running total and all, when it reconnects.
         let wifi_total = 50_000_000_000;
         assert_eq!(
             rates(&[
@@ -294,7 +464,6 @@ mod tests {
             ]),
             (1_000, 500)
         );
-        // From then on it counts like any other.
         assert_eq!(
             rates(&[
                 &[("Ethernet", 1_000, 1_000)],
@@ -331,11 +500,29 @@ mod tests {
             ]),
             (1_000, 2_000)
         );
-        // And no time passing is no rate.
         let start = Instant::now();
         let mut prev = None;
-        throughput(reading(&[("Ethernet", 0, 0)]), start, &mut prev);
-        let t = throughput(reading(&[("Ethernet", 9_000, 9_000)]), start, &mut prev);
+        let no_lo = HashSet::new();
+        rates_from(reading(&[("Ethernet", 0, 0)]), &no_lo, start, &mut prev);
+        let t = rates_from(
+            reading(&[("Ethernet", 9_000, 9_000)]),
+            &no_lo,
+            start,
+            &mut prev,
+        )
+        .total;
         assert_eq!((t.rx_bytes_per_sec, t.tx_bytes_per_sec), (0, 0));
+    }
+
+    #[test]
+    fn link_speed_conversions_ignore_unknown_values() {
+        assert_eq!(link_speed_mbps(1_000_000_000, 1_000_000_000), Some(1000));
+        assert_eq!(link_speed_mbps(866_700_000, 433_300_000), Some(866));
+        assert_eq!(link_speed_mbps(u64::MAX, 2_500_000_000), Some(2500));
+        assert_eq!(link_speed_mbps(0, u64::MAX), None);
+        assert_eq!(link_speed_mbps(0, 0), None);
+        assert_eq!(parse_linux_speed("1000\n"), Some(1000));
+        assert_eq!(parse_linux_speed("-1\n"), None);
+        assert_eq!(parse_linux_speed("0\n"), None);
     }
 }

@@ -21,13 +21,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
+use arc_swap::ArcSwap;
 use serde::Serialize;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::{Notify, oneshot, watch};
 use tokio::task::JoinHandle;
 
+use crate::alerts::AlertEngine;
 use crate::config::{self, Settings};
-use crate::sampler::{CachedJson, Sampler};
+use crate::history::HistoryStore;
+use crate::sampler::{CachedJson, Sampler, SamplerStats};
+use crate::server::probes::ProbeRunner;
 use crate::server::{self, Serve};
 
 /// How a command's sender hears whether it worked. The error is a
@@ -98,6 +102,9 @@ pub struct Supervisor {
     /// an error, so whatever started it (systemd, launchd) can notice.
     stays_up: bool,
     sampler: Sampler,
+    probes: Arc<ProbeRunner>,
+    api_token: Arc<ArcSwap<String>>,
+    auth_epoch: watch::Sender<u64>,
     push_interval_ms: Arc<AtomicU64>,
     max_ws: Arc<AtomicUsize>,
     active_ws: Arc<AtomicUsize>,
@@ -117,7 +124,17 @@ impl Supervisor {
         search: bool,
         active_ws: Arc<AtomicUsize>,
     ) -> Self {
-        let sampler = Sampler::new(settings.ws_push_interval, settings.usage_thresholds);
+        let sampler = Sampler::new(
+            settings.ws_push_interval,
+            settings.usage_thresholds,
+            settings.temp_thresholds,
+            settings.alerts.clone(),
+        );
+        let probes = Arc::new(ProbeRunner::new(
+            server::probes_client().unwrap_or_else(|_| reqwest::Client::new()),
+        ));
+        let api_token = Arc::new(ArcSwap::from_pointee(settings.api_token.clone()));
+        let (auth_epoch, _) = watch::channel(0u64);
         let push_interval_ms = Arc::new(AtomicU64::new(sampler.interval().as_millis() as u64));
         let max_ws = Arc::new(AtomicUsize::new(settings.max_ws_connections));
         let (status, _) = watch::channel(Status::default());
@@ -128,6 +145,9 @@ impl Supervisor {
             search,
             stays_up: false,
             sampler,
+            probes,
+            api_token,
+            auth_epoch,
             push_interval_ms,
             max_ws,
             active_ws,
@@ -150,6 +170,31 @@ impl Supervisor {
 
     pub fn sampler_json(&self) -> Arc<CachedJson> {
         self.sampler.json()
+    }
+
+    /// Shared in-memory history ring buffer populated by the sampler.
+    pub fn sampler_history(&self) -> Arc<HistoryStore> {
+        self.sampler.history()
+    }
+
+    /// Shared sustained-breach alert engine and in-memory incident ring.
+    pub fn sampler_alerts(&self) -> Arc<AlertEngine> {
+        self.sampler.alerts()
+    }
+
+    /// Shared self-footprint telemetry updated by the sampler.
+    pub fn sampler_stats(&self) -> Arc<SamplerStats> {
+        self.sampler.stats()
+    }
+
+    /// Shared single-flight probe runner with 15 s cache and hourly TLS expiry.
+    pub fn probes(&self) -> Arc<ProbeRunner> {
+        self.probes.clone()
+    }
+
+    /// Shared hot-reloadable public API token.
+    pub fn api_token(&self) -> Arc<ArcSwap<String>> {
+        self.api_token.clone()
     }
 
     /// The sampler's readings as they are taken, for the compact window.
@@ -211,6 +256,12 @@ impl Supervisor {
         let stop = shutdown.clone();
         let serve = Serve {
             sampler_json: self.sampler.json(),
+            stats: self.sampler.stats(),
+            history: self.sampler.history(),
+            alerts: self.sampler.alerts(),
+            probes: self.probes.clone(),
+            api_token: self.api_token.clone(),
+            auth_epoch: Some(self.auth_epoch.subscribe()),
             push_interval_ms: self.push_interval_ms.clone(),
             max_ws: self.max_ws.clone(),
             active_ws: self.active_ws.clone(),
@@ -286,11 +337,26 @@ impl Supervisor {
         self.max_ws
             .store(settings.max_ws_connections, Ordering::Release);
         self.sampler.set_interval(settings.ws_push_interval);
-        self.sampler.set_usage_thresholds(settings.usage_thresholds);
+        self.sampler.set_alert_config(
+            settings.usage_thresholds,
+            settings.temp_thresholds,
+            settings.alerts.clone(),
+        );
         self.push_interval_ms.store(
             self.sampler.interval().as_millis() as u64,
             Ordering::Release,
         );
+        if self.settings.probes != settings.probes
+            || (self.settings.probe_timeout - settings.probe_timeout).abs() > f64::EPSILON
+        {
+            self.probes.invalidate();
+        }
+        if self.settings.api_token != settings.api_token {
+            self.api_token.store(Arc::new(settings.api_token.clone()));
+            if !settings.api_token.is_empty() {
+                self.auth_epoch.send_modify(|n| *n = n.wrapping_add(1));
+            }
+        }
         crate::log::apply(&settings.log_level, settings.logging_enabled);
         self.settings = settings;
     }

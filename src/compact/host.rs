@@ -21,18 +21,21 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, HTCLIENT, IDC_HAND, LoadCursorW, PostMessageW, SW_MINIMIZE, SetCursor,
-    SetTimer, ShowWindow, WM_APP, WM_CLOSE, WM_DPICHANGED, WM_SETCURSOR, WM_SIZE, WM_TIMER,
-    WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW,
+    DefWindowProcW, HTCLIENT, IDC_HAND, IsIconic, IsWindowVisible, LoadCursorW, PostMessageW,
+    SW_MINIMIZE, SetCursor, SetTimer, ShowWindow, WM_APP, WM_CLOSE, WM_DPICHANGED, WM_SETCURSOR,
+    WM_SIZE, WM_TIMER, WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW,
 };
 
+use super::spark::HISTORY;
 use super::view::{self, History};
+use crate::alerts::AlertEngine;
 use crate::config::{self, WindowKind, WindowLook, WindowPlace, is_web_address};
 use crate::frame;
+use crate::history::HistoryStore;
 use crate::native::shell::{self, FIRST_OWN_TIMER, Make, Shell};
 use crate::native::surface;
 use crate::native::ui::{Charts, CompactWindow, Host, Theme};
-use crate::server::probes::{self, ProbeResult};
+use crate::server::probes::{ProbeResult, ProbeRunner};
 use crate::snapshot::Snapshot;
 use crate::tray::open_external;
 
@@ -41,6 +44,11 @@ const CLASS_NAME: &str = "VigilCompactWindow";
 /// At the first, everything fits without scrolling.
 const DEFAULT_SIZE: (i32, i32) = (420, 580);
 const MIN_SIZE: (i32, i32) = (360, 300);
+/// Default and minimum dimensions for the slim horizontal HUD strip (at 100% DPI).
+const HUD_HEIGHT: i32 = 36;
+const HUD_MIN_SIZE: (i32, i32) = (320, HUD_HEIGHT);
+const HUD_DEFAULT_WIDTH: i32 = 430;
+const HUD_DEFAULT_WIDTH_GPU: i32 = 540;
 /// How much taller the first size is on a machine with a graphics card,
 /// which has a card more to fit: the card and the gap under it.
 const GPU_CARD_HEIGHT: i32 = 46 + 6;
@@ -49,6 +57,8 @@ const GPU_CARD_HEIGHT: i32 = 46 + 6;
 /// more, the window scrolls rather than outgrow the screen.
 const DISK_CARD_HEIGHT: i32 = 55 + 6;
 const DISK_CARDS_FITTED: usize = 4;
+/// Extra height for the optional Battery card on laptops and UPS-backed hosts.
+const BATTERY_CARD_HEIGHT: i32 = 55 + 6;
 
 /// Posted by the collector's thread: there are new readings.
 const WM_READINGS: u32 = WM_APP + 1;
@@ -83,6 +93,12 @@ enum Ask {
     /// The theme was changed here: paint the page behind the cards in it,
     /// and tell the full dashboard, if it is open.
     Theme,
+    /// Toggle always-on-top z-order and persist it.
+    Pin,
+    /// Collapse into the slim horizontal HUD strip.
+    EnterHud,
+    /// Expand back from the HUD strip to the vertical compact card stack.
+    LeaveHud,
 }
 
 impl Ask {
@@ -93,6 +109,9 @@ impl Ask {
             Ask::Settings,
             Ask::Link,
             Ask::Theme,
+            Ask::Pin,
+            Ask::EnterHud,
+            Ask::LeaveHud,
         ]
         .into_iter()
         .find(|ask| *ask as usize == wparam)
@@ -100,22 +119,32 @@ impl Ask {
 }
 
 /// What the window is fed from, handed over by ``main``: the collector's
-/// readings, and the means to run the service checks on its thread.
+/// readings, its shared history ring, and the means to run the service
+/// checks on its thread.
 #[derive(Clone)]
 pub struct Feed {
     readings: watch::Receiver<Arc<Snapshot>>,
+    history: Arc<HistoryStore>,
+    alerts: Arc<AlertEngine>,
+    probes: Arc<ProbeRunner>,
     runtime: tokio::runtime::Handle,
-    client: reqwest::Client,
 }
 
 impl Feed {
     /// Call on the collector's thread, inside its runtime.
-    pub fn new(readings: watch::Receiver<Arc<Snapshot>>) -> Result<Feed, String> {
-        Ok(Feed {
+    pub fn new(
+        readings: watch::Receiver<Arc<Snapshot>>,
+        history: Arc<HistoryStore>,
+        alerts: Arc<AlertEngine>,
+        probes: Arc<ProbeRunner>,
+    ) -> Feed {
+        Feed {
             readings,
+            history,
+            alerts,
+            probes,
             runtime: tokio::runtime::Handle::current(),
-            client: crate::server::probes_client().map_err(|e| e.to_string())?,
-        })
+        }
     }
 
     /// The collector's thread, for work that has to wait on it.
@@ -147,6 +176,10 @@ struct Open {
 
 thread_local! {
     static OPEN: RefCell<Option<Rc<Open>>> = const { RefCell::new(None) };
+    /// True while ``Shell::create`` is constructing a window in HUD mode so
+    /// the synchronous ``WM_GETMINMAXINFO`` during ``CreateWindowExW`` uses
+    /// HUD track bounds before ``OPEN`` is populated.
+    static CREATING_HUD: Cell<bool> = const { Cell::new(false) };
 }
 
 /// The open window, if there is one. A clone, so nothing stays borrowed
@@ -163,15 +196,54 @@ pub fn show(feed: &Feed) -> Result<(), String> {
         frame::bring_forward(open.shell.hwnd);
         return Ok(());
     }
-    let open = raise(
-        feed,
-        config::window_look(),
-        config::window_place(WindowKind::Compact),
-    )?;
+    let look = config::window_look();
+    let kind = if look.hud {
+        WindowKind::Hud
+    } else {
+        WindowKind::Compact
+    };
+    let open = raise(feed, look, config::window_place(kind))?;
     open.check_services();
     // SAFETY: a plain call on this thread's own window.
     unsafe { SetTimer(open.shell.hwnd, SERVICES_TIMER, SERVICES_EVERY_MS, None) };
     Ok(())
+}
+
+/// Toggles the compact/HUD window for the global shortcut: hides (closes) it
+/// if it is currently visible and not minimised, otherwise opens or restores
+/// and brings it forward.
+pub fn toggle(feed: &Feed) -> Result<(), String> {
+    if let Some(open) = open() {
+        let hwnd = open.shell.hwnd;
+        // SAFETY: plain queries on this thread's own live window.
+        let visible = unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 };
+        drop(open);
+        if visible {
+            close();
+            return Ok(());
+        }
+        frame::bring_forward(hwnd);
+        return Ok(());
+    }
+    show(feed)
+}
+
+/// Ensures ``CREATING_HUD`` stays active across ``Shell::create_with_mode``,
+/// ``frame::set_topmost``, and ``Shell::new`` until ``OPEN`` is installed, and
+/// always clears on error exit.
+struct CreatingHudGuard;
+
+impl CreatingHudGuard {
+    fn enter(hud: bool) -> Self {
+        CREATING_HUD.set(hud);
+        Self
+    }
+}
+
+impl Drop for CreatingHudGuard {
+    fn drop(&mut self) {
+        CREATING_HUD.set(false);
+    }
 }
 
 /// Makes the window and puts it on the screen, showing the newest
@@ -181,22 +253,40 @@ fn raise(feed: &Feed, look: WindowLook, place: Option<WindowPlace>) -> Result<Rc
     let (ui, surface) = surface::open(CompactWindow::new)?;
     ui.global::<Theme>().set_dark(look.dark);
     ui.set_live(look.live);
+    ui.set_pinned(look.always_on_top);
+    ui.set_hud(look.hud);
     let history = Rc::new(RefCell::new(History::default()));
     view::draw_from(&ui, &history);
 
+    let default_size = {
+        let readings = feed.readings.borrow();
+        if look.hud {
+            hud_default_size(&readings)
+        } else {
+            first_size(&readings)
+        }
+    };
+
+    let _creating_hud = CreatingHudGuard::enter(look.hud);
     // SAFETY: plain Win32 calls on this thread.
     let hwnd = unsafe {
-        Shell::create(&Make {
-            class: CLASS_NAME,
-            title: "Vigil",
-            // It has no use for being maximised: the full dashboard is
-            // what a big window is for, and the bar has a button for it.
-            style: WS_OVERLAPPEDWINDOW & !WS_MAXIMIZEBOX,
-            procedure: Some(window_proc),
-            place,
-            size: first_size(&feed.readings.borrow()),
-        })?
+        Shell::create_with_mode(
+            &Make {
+                class: CLASS_NAME,
+                title: "Vigil",
+                // It has no use for being maximised: the full dashboard is
+                // what a big window is for, and the bar has a button for it.
+                style: WS_OVERLAPPEDWINDOW & !WS_MAXIMIZEBOX,
+                procedure: Some(window_proc),
+                place,
+                size: default_size,
+            },
+            look.hud.then_some(HUD_HEIGHT),
+        )?
     };
+    if look.always_on_top {
+        frame::set_topmost(hwnd, true);
+    }
     let link = Rc::new(RefCell::new(None));
     listen(&ui, hwnd, &link);
 
@@ -228,9 +318,19 @@ fn raise(feed: &Feed, look: WindowLook, place: Option<WindowPlace>) -> Result<Rc
         link,
     });
     OPEN.set(Some(open.clone()));
+    drop(_creating_hud);
 
     open.fit();
-    open.take_readings();
+    let initial = open.feed.readings.borrow().clone();
+    let seeded = open
+        .history
+        .borrow_mut()
+        .seed(&open.feed.history.tail(HISTORY), &initial);
+    if seeded {
+        open.show_readings(&initial);
+    } else {
+        open.take_readings();
+    }
     // SAFETY: a plain call on this thread's own window.
     unsafe { SetTimer(hwnd, PAUSED_TIMER, PAUSED_EVERY_MS, None) };
     frame::bring_forward(hwnd);
@@ -245,11 +345,25 @@ fn first_size(readings: &Snapshot) -> (i32, i32) {
     } else {
         0
     };
+    let battery = if readings.battery.is_some() {
+        BATTERY_CARD_HEIGHT
+    } else {
+        0
+    };
     let more_disks = view::disk_cards(readings).min(DISK_CARDS_FITTED) as i32 - 1;
     (
         DEFAULT_SIZE.0,
-        DEFAULT_SIZE.1 + gpu + more_disks * DISK_CARD_HEIGHT,
+        DEFAULT_SIZE.1 + gpu + battery + more_disks * DISK_CARD_HEIGHT,
     )
+}
+
+fn hud_default_size(readings: &Snapshot) -> (i32, i32) {
+    let width = if readings.gpu.is_some() {
+        HUD_DEFAULT_WIDTH_GPU
+    } else {
+        HUD_DEFAULT_WIDTH
+    };
+    (width, HUD_HEIGHT)
 }
 
 /// Connects the layout's buttons to the window.
@@ -284,12 +398,26 @@ fn listen(ui: &CompactWindow, hwnd: HWND, link: &Rc<RefCell<Option<String>>>) {
             }
         }
     });
+    host.on_set_pinned({
+        let ui = ui.as_weak();
+        move |pinned| {
+            if let Some(ui) = ui.upgrade() {
+                ui.set_pinned(pinned);
+                ask(Ask::Pin);
+            }
+        }
+    });
+    host.on_set_hud(move |hud| {
+        ask(if hud { Ask::EnterHud } else { Ask::LeaveHud });
+    });
 }
 
 fn remember_look(ui: &CompactWindow) {
     config::remember_window_look(WindowLook {
         dark: ui.global::<Theme>().get_dark(),
         live: ui.get_live(),
+        always_on_top: ui.get_pinned(),
+        hud: ui.get_hud(),
     });
 }
 
@@ -334,8 +462,15 @@ pub fn set_live(live: bool) {
 /// closed already this does nothing, so it is safe to call again: the
 /// tray closes it as the session ends and once more on the way out.
 pub fn close() {
-    if let Some(place) = shut() {
-        config::remember_window_place(WindowKind::Compact, place);
+    let kind = open().map(|open| {
+        if open.ui.get_hud() {
+            WindowKind::Hud
+        } else {
+            WindowKind::Compact
+        }
+    });
+    if let (Some(kind), Some(place)) = (kind, shut()) {
+        config::remember_window_place(kind, place);
     }
 }
 
@@ -386,11 +521,13 @@ impl Open {
         if self.checking.replace(true) {
             return;
         }
-        let client = self.feed.client.clone();
+        let probes = self.feed.probes.clone();
+        let alerts = self.feed.alerts.clone();
         let report = self.report.clone();
         let hwnd = self.shell.hwnd as usize;
         self.feed.runtime.spawn(async move {
-            let found = probes::run(&client).await.probes;
+            let found = probes.run().await.probes;
+            alerts.evaluate_probes_and_dispatch(&found);
             // SAFETY: as for ``WM_READINGS``. If the window has gone, so
             // has the other end of ``report``, and both simply fail.
             if report.send(found).is_ok() {
@@ -419,6 +556,62 @@ impl Open {
                 crate::window::set_theme(dark);
                 crate::settings::theme_changed(dark);
             }
+            Ask::Pin => {
+                let pinned = self.ui.get_pinned();
+                frame::set_topmost(self.shell.hwnd, pinned);
+                remember_look(&self.ui);
+            }
+            Ask::EnterHud | Ask::LeaveHud => {
+                let now_hud = matches!(ask, Ask::EnterHud);
+                if self.ui.get_hud() == now_hud {
+                    return;
+                }
+                let previous_kind = if now_hud {
+                    WindowKind::Compact
+                } else {
+                    WindowKind::Hud
+                };
+                if let Some(place) = frame::placement(self.shell.hwnd) {
+                    config::remember_window_place(
+                        previous_kind,
+                        WindowPlace {
+                            maximized: false,
+                            ..place
+                        },
+                    );
+                }
+                self.ui.set_hud(now_hud);
+                remember_look(&self.ui);
+                let target_kind = if now_hud {
+                    WindowKind::Hud
+                } else {
+                    WindowKind::Compact
+                };
+                let readings = self.feed.readings.borrow().clone();
+                let default_size = if now_hud {
+                    hud_default_size(&readings)
+                } else {
+                    first_size(&readings)
+                };
+                // SAFETY: ``self.shell.hwnd`` is this thread's live window.
+                unsafe {
+                    frame::resize_for_mode(
+                        self.shell.hwnd,
+                        config::window_place(target_kind),
+                        default_size,
+                        now_hud.then_some(HUD_HEIGHT),
+                    );
+                }
+                if self.ui.get_pinned() {
+                    frame::set_topmost(self.shell.hwnd, true);
+                }
+                self.ui.invoke_forget_pointer();
+                self.fit();
+                if !now_hud {
+                    self.show_readings(&readings);
+                    self.check_services();
+                }
+            }
         }
     }
 }
@@ -439,7 +632,17 @@ unsafe extern "system" fn window_proc(
     // SAFETY: called by the system on the tray thread for its own window;
     // the pointers in ``lparam`` are valid for the messages they come with.
     unsafe {
-        if let Some(answer) = shell::frame_message(hwnd, msg, wparam, lparam, MIN_SIZE) {
+        let hud = open()
+            .filter(|open| open.shell.hwnd == hwnd)
+            .map_or_else(|| CREATING_HUD.get(), |open| open.ui.get_hud());
+        let (min_size, max_height) = if hud {
+            (HUD_MIN_SIZE, Some(HUD_HEIGHT))
+        } else {
+            (MIN_SIZE, None)
+        };
+        if let Some(answer) =
+            shell::frame_message_bounded(hwnd, msg, wparam, lparam, min_size, max_height)
+        {
             return answer;
         }
         // The close button puts Vigil back in the tray; Quit is in the
@@ -452,7 +655,10 @@ unsafe extern "system" fn window_proc(
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         };
         let bar = (open.ui.get_bar_height(), open.ui.get_caption_until());
-        if let Some(answer) = open.shell.handle(msg, wparam, lparam, bar) {
+        if let Some(answer) =
+            open.shell
+                .handle_with_mode(msg, wparam, lparam, bar, open.ui.get_hud())
+        {
             return answer;
         }
         match msg {
@@ -482,7 +688,9 @@ unsafe extern "system" fn window_proc(
             }
             WM_TIMER => {
                 match wparam {
-                    SERVICES_TIMER if !open.shell.minimized() => open.check_services(),
+                    SERVICES_TIMER if !open.shell.minimized() && !open.ui.get_hud() => {
+                        open.check_services()
+                    }
                     PAUSED_TIMER if !open.ui.get_live() => open.take_readings(),
                     _ => {}
                 }
@@ -528,6 +736,7 @@ mod tests {
     use super::super::tests::snapshot;
     use super::{Ask, Feed, WindowLook, link_to_open, open, raise, shut};
     use crate::native::shell::{lparam, pump};
+    use crate::server::probes::ProbeRunner;
 
     #[test]
     fn only_web_addresses_go_to_the_browser_in_any_case() {
@@ -562,6 +771,9 @@ mod tests {
             Ask::Settings,
             Ask::Link,
             Ask::Theme,
+            Ask::Pin,
+            Ask::EnterHud,
+            Ask::LeaveHud,
         ] {
             assert_eq!(
                 Ask::from_wparam(ask as usize).map(|a| a as usize),
@@ -603,14 +815,19 @@ mod tests {
         let (readings, _) = watch::channel(Arc::new(snapshot(0)));
         let feed = Feed {
             readings: readings.subscribe(),
+            history: Arc::new(crate::history::HistoryStore::default()),
+            alerts: Arc::new(crate::alerts::AlertEngine::new(
+                Default::default(),
+                Default::default(),
+                Default::default(),
+            )),
+            probes: Arc::new(ProbeRunner::new(
+                crate::server::probes_client().expect("a client"),
+            )),
             runtime: handle_rx.recv().expect("the runtime's handle"),
-            client: crate::server::probes_client().expect("a client"),
         };
 
-        let look = WindowLook {
-            dark: true,
-            live: true,
-        };
+        let look = WindowLook::default();
         let open = raise(&feed, look, None).expect("the window opens");
         let hwnd = open.shell.hwnd;
         let scale = open.shell.scale();
@@ -675,6 +892,37 @@ mod tests {
         // Closing it again, as on the way out after the session has
         // ended, does nothing.
         assert!(shut().is_none());
+
+        // HUD mode opens at full 36 logical px client height, drags across
+        // the metrics area, and leaves buttons interactive.
+        let hud_look = WindowLook {
+            hud: true,
+            always_on_top: true,
+            ..WindowLook::default()
+        };
+        let hud_open = raise(&feed, hud_look, None).expect("HUD strip opens");
+        let hud_hwnd = hud_open.shell.hwnd;
+        let hud_scale = hud_open.shell.scale();
+        drop(hud_open);
+        let (_, hud_w, hud_h) = super::open().expect("HUD open").shell.picture();
+        assert_eq!((hud_h as f32 / hud_scale).round() as i32, super::HUD_HEIGHT);
+        let hud_layout_w = hud_w as f32 / hud_scale;
+        let hud_part = |x: f32, y: f32| {
+            let mut at = POINT {
+                x: (x * hud_scale) as i32,
+                y: (y * hud_scale) as i32,
+            };
+            // SAFETY: plain calls on this thread's own window.
+            unsafe {
+                ClientToScreen(hud_hwnd, &mut at);
+                SendMessageW(hud_hwnd, WM_NCHITTEST, 0, lparam(at.x as f32, at.y as f32)) as u32
+            }
+        };
+        assert_eq!(hud_part(120.0, 18.0), HTCAPTION);
+        assert_eq!(hud_part(120.0, 1.0), HTCAPTION);
+        assert_eq!(hud_part(hud_layout_w - 16.0, 18.0), HTCLIENT);
+        assert!(shut().is_some());
+
         let _ = stop.send(());
         collector.join().expect("the runtime's thread ends");
     }

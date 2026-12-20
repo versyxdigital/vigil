@@ -1,13 +1,16 @@
 use axum::body::Body;
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use rust_embed::Embed;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use std::sync::atomic::Ordering;
 
 use super::AppState;
-use super::probes;
+use super::metrics_export;
+use crate::alerts;
+use crate::history;
 
 /// The Vue dashboard (``web/``), built by build.rs into ``web/dist``.
 #[derive(Embed)]
@@ -84,16 +87,61 @@ pub async fn create_worker(State(state): State<AppState>, headers: HeaderMap) ->
 }
 
 pub async fn system(State(state): State<AppState>) -> Response {
-    raw_json(Bytes::clone(&state.sampler_json.http_system.load()))
+    raw_json(state.sampler_json.http_system())
 }
 
 pub async fn network(State(state): State<AppState>) -> Response {
-    raw_json(Bytes::clone(&state.sampler_json.network.load()))
+    raw_json(state.sampler_json.network())
+}
+
+#[derive(Deserialize)]
+pub struct HistoryQuery {
+    points: Option<usize>,
+}
+
+pub async fn history(State(state): State<AppState>, Query(query): Query<HistoryQuery>) -> Response {
+    let points = query.points.unwrap_or(history::CAPACITY);
+    let interval_ms = state.push_interval_ms.load(Ordering::Acquire);
+    let response = state.history.response(points, interval_ms);
+    json_response(&response)
+}
+
+#[derive(Deserialize)]
+pub struct EventsQuery {
+    limit: Option<usize>,
+}
+
+pub async fn events(State(state): State<AppState>, Query(query): Query<EventsQuery>) -> Response {
+    let limit = query.limit.unwrap_or(alerts::CAPACITY);
+    json_response(&state.alerts.response(limit))
 }
 
 pub async fn probes(State(state): State<AppState>) -> Response {
-    let result = probes::run(&state.probes_client).await;
+    let result = state.probes.run().await;
+    state.alerts.evaluate_probes_and_dispatch(&result.probes);
     json_response(&result)
+}
+
+pub async fn metrics(State(state): State<AppState>) -> Response {
+    let snapshot = state.sampler_json.latest_snapshot();
+    let footprint = state.stats.snapshot();
+    let cached_probes = state.probes.cached();
+    let (alert_level, active_alerts) = state.alerts.summary_counts();
+    let text = metrics_export::render(
+        &snapshot,
+        &footprint,
+        &cached_probes,
+        alert_level,
+        active_alerts,
+    );
+    let mut res = Response::new(Body::from(text));
+    res.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(metrics_export::CONTENT_TYPE),
+    );
+    res.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    res
 }
 
 pub fn json_response<T: Serialize>(value: &T) -> Response {

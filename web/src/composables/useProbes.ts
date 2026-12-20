@@ -2,8 +2,10 @@
  * The service checks: what the collector's probes last found, asked for
  * again every half minute while a component is using them.
  */
-import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, getCurrentInstance, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import type { Pinia } from "pinia";
 import { config } from "@/config";
+import { useAuthStore } from "@/stores/auth";
 
 export type ServiceStatusName = "pending" | "online" | "slow" | "offline";
 
@@ -14,6 +16,9 @@ interface ProbeResult {
   status_code: number | null;
   latency_ms: number;
   error: string | null;
+  tls_expiry_days?: number | null;
+  uptime_percent?: number | null;
+  history_ms?: Array<number | null>;
 }
 
 export interface ServiceState {
@@ -24,6 +29,9 @@ export interface ServiceState {
   statusCode: number | null;
   error: string | null;
   checkedAt: number | null;
+  tlsExpiryDays: number | null;
+  uptimePercent: number | null;
+  historyMs: Array<number | null>;
 }
 
 export interface ServicesOverall {
@@ -50,6 +58,10 @@ export function serviceLabel(status: ServiceStatusName): string {
 }
 
 export function useProbes() {
+  const pinia = getCurrentInstance()?.appContext.config.globalProperties.$pinia as
+    | Pinia
+    | undefined;
+  const auth = pinia ? useAuthStore(pinia) : null;
   const state = ref<ServiceState[]>([]);
   const now = ref(Date.now());
 
@@ -59,16 +71,23 @@ export function useProbes() {
   let lastCompletedAt = 0;
   let disposed = false;
 
+  const isLocked = () => Boolean(auth?.locked);
+
   async function refresh() {
-    if (disposed || document.hidden) return;
+    if (disposed || document.hidden || isLocked()) return;
     inFlight?.abort();
     const controller = new AbortController();
     inFlight = controller;
     try {
       const response = await fetch(probesUrl, {
         cache: "no-store",
+        credentials: "same-origin",
         signal: controller.signal,
       });
+      if (response.status === 401) {
+        auth?.requireAuth();
+        return;
+      }
       if (!response.ok) throw new Error(`probes endpoint returned ${response.status}`);
       const body = (await response.json()) as { probes: ProbeResult[] };
       if (disposed || controller.signal.aborted) return;
@@ -83,6 +102,15 @@ export function useProbes() {
         statusCode: p.status_code,
         error: p.error,
         checkedAt,
+        tlsExpiryDays:
+          typeof p.tls_expiry_days === "number" && Number.isFinite(p.tls_expiry_days)
+            ? p.tls_expiry_days
+            : null,
+        uptimePercent:
+          typeof p.uptime_percent === "number" && Number.isFinite(p.uptime_percent)
+            ? p.uptime_percent
+            : null,
+        historyMs: Array.isArray(p.history_ms) ? p.history_ms : [],
       }));
     } catch (err) {
       if (disposed || controller.signal.aborted) return;
@@ -98,6 +126,9 @@ export function useProbes() {
           statusCode: null,
           error: err instanceof Error ? err.message : "unreachable",
           checkedAt,
+          tlsExpiryDays: null,
+          uptimePercent: null,
+          historyMs: [],
         },
       ];
     } finally {
@@ -133,7 +164,7 @@ export function useProbes() {
   }
 
   function startTimers() {
-    if (disposed || document.hidden) return;
+    if (disposed || document.hidden || isLocked()) return;
     if (pollTimer === null) {
       pollTimer = setInterval(() => void refresh(), pollInterval);
     }
@@ -146,7 +177,7 @@ export function useProbes() {
 
   function onVisibilityChange() {
     if (disposed) return;
-    if (document.hidden) {
+    if (document.hidden || isLocked()) {
       stopTimers();
       inFlight?.abort();
       inFlight = null;
@@ -159,9 +190,29 @@ export function useProbes() {
     }
   }
 
+  if (auth) {
+    watch(
+      () => auth.locked,
+      (locked) => {
+        if (disposed) return;
+        if (locked) {
+          stopTimers();
+          inFlight?.abort();
+          inFlight = null;
+        } else if (!document.hidden) {
+          now.value = Date.now();
+          if (lastCompletedAt === 0 || Date.now() - lastCompletedAt >= pollInterval) {
+            void refresh();
+          }
+          startTimers();
+        }
+      },
+    );
+  }
+
   onMounted(() => {
     document.addEventListener("visibilitychange", onVisibilityChange);
-    if (!document.hidden) {
+    if (!document.hidden && !isLocked()) {
       void refresh();
       startTimers();
     }

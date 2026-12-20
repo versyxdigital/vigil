@@ -110,7 +110,8 @@ $ vigil --port 4500
 11. [`supervisor.start_sampler()`](../src/supervisor.rs) runs
     [`Sampler::start`](../src/sampler.rs). It builds the `SamplerState`
     and takes one reading **synchronously** on the runtime thread,
-    publishes it to the JSON cache and the readings channel, then spawns
+    stores it in the lazy JSON cache and the readings channel (without
+    pushing tick 0's zero rates into the history ring), then spawns
     the tick task. The seed is what makes the first read non-empty
     instead of the `{}` placeholder. Its rate fields (`network`,
     `disk_io`, each disk's `io`) still read 0 until the first real tick,
@@ -119,8 +120,9 @@ $ vigil --port 4500
     initialise at all on this platform; that too exits 1.
 12. An unbounded `mpsc` channel of [`Command`](../src/supervisor.rs)s is
     made, and a [`Panel`](../src/server/control.rs) that holds a sender,
-    the status receiver, the connection count and cap, and the start
-    time. The `Panel` is what Settings works through.
+    the status receiver, the connection count and cap, the sampler's
+    self-footprint `SamplerStats`, and the start time. The `Panel` is
+    what Settings works through.
 13. [`private_listener`](../src/main.rs) opens the full dashboard
     window's own listener on 127.0.0.1, if this run has one:
     - in tray mode on a build with the window (MSVC, or MinGW with
@@ -133,7 +135,8 @@ $ vigil --port 4500
     It is served on a task of its own with the control API, its own
     connection count, a cap of `WINDOW_MAX_WS` = 8, and a shutdown
     future that waits on the `window_stop` `Notify`. It shares the
-    sampler's JSON and tick rate with the public server. See
+    sampler's JSON cache, history ring and tick rate with the public
+    server. See
     [ARCHITECTURE.md](./ARCHITECTURE.md#the-window-and-the-control-api).
 14. With a tray or a private listener, `supervisor.stay_up()` is called:
     a server that stops by itself is then logged and shown as stopped,
@@ -142,8 +145,9 @@ $ vigil --port 4500
     process exits 1, so systemd's `Restart=on-failure` or launchd's
     `KeepAlive` can start it again (see [Shutdown](#shutdown)).
 15. **Windows tray mode.** `compact::Feed::new` takes a receiver of the
-    sampler's readings and keeps it with the runtime's handle and a new
-    reqwest client, for the compact window.
+    sampler's readings together with the shared `Arc<HistoryStore>`,
+    `Arc<AlertEngine>`, `Arc<ProbeRunner>`, and the runtime's handle, for the
+    compact window.
     [`Tray::start`](../src/tray.rs) spawns the OS thread
     `tray` and blocks until it reports ready. The thread turns on
     per-monitor DPI awareness and COM, creates the hidden
@@ -177,9 +181,15 @@ $ vigil --port 4500
     after step 15, the launcher exits only once the tray's window is up
     and the server is listening. The icon may still be on its way if
     the taskbar couldn't take it yet.
-18. On Windows with a tray, a task forwards each change of `Status.url`
-    to the tray thread, which updates the tooltip, the menu and the
-    hidden window's title.
+18. On Windows with a tray, `main` registers the tray's desktop notification
+    sink with `AlertEngine` and spawns three forwarder tasks: one relays each
+    change of `Status.url` (updating tooltip, menu and hidden window title),
+    one watches `AlertEngine::state_watch()` (updating the tray badge and
+    alert count), and one forwards throttled CPU/RAM/GPU summaries from
+    `supervisor.readings()` for the live hover tooltip and opt-in meter icon.
+    On every platform, `main` also spawns a 30 s background probe-alert monitor
+    that checks configured probes only when alerts are on and no viewer has
+    polled `/probes` recently.
 19. [`supervisor.run(&mut requests, wait_for_signal())`](../src/supervisor.rs)
     is the run loop. It `select!`s over three things: the signal future,
     the next `Command`, and the running server's `JoinHandle`. Commands
@@ -202,11 +212,14 @@ loop {
     let kept = state.take();
     (snapshot, s) = spawn_blocking(move || {
         let mut s = kept, or SamplerState::new()? after a failed tick;
-        (s.refresh(), s)
+        (s.refresh(&stats), s)
     }).await
     state = Some(s)
-    json.publish(&snapshot)
-    readings.send_replace(Arc::new(snapshot))
+    let shared = Arc::new(snapshot);
+    json.publish(shared.clone());       // stores generation; no eager serde_json
+    history.record(&shared);            // appends scalar metrics to 900-pt ring
+    alerts.evaluate_and_dispatch(&shared); // monotonic sustain/hysteresis + sinks
+    readings.send_replace(shared);
 }
 ```
 
@@ -235,17 +248,26 @@ Walked in detail:
    only a failed tick loses it.
 3. [`refresh()`](../src/sampler.rs) does the tiered sysinfo work on the
    blocking pool (full per-metric breakdown in
-   [the-sampler.md](./the-sampler.md)) and returns a `Snapshot`.
-4. [`CachedJson::publish`](../src/sampler.rs) projects the snapshot into
-   `HttpSystemView` / `WsSystemView` / `NetworkView` (views that borrow
-   from it — see [snapshot.rs](../src/snapshot.rs)), serialises each,
-   and stores it as `Bytes` in the matching `ArcSwap`. A serialisation
-   error logs a warning and keeps the old buffer.
-5. `readings.send_replace(Arc::new(snapshot))` puts the newest
-   `Snapshot` in a `watch` channel. On Windows the compact window reads
-   it from there, without JSON: while the window is open, a task turns
-   each change into a `WM_READINGS` post to it. `send_replace` runs on
-   every platform, whether or not anything reads it.
+   [the-sampler.md](./the-sampler.md)), updates `SamplerStats` with its
+   tick duration (and Vigil's own RSS/CPU on the slow process scan) and
+   returns a `Snapshot`.
+4. [`CachedJson::publish`](../src/sampler.rs) wraps the snapshot in an
+   `Arc` and stores it alongside a monotonically increasing generation
+   number without running `serde_json`. Whichever HTTP or WebSocket
+   reader first asks for `http_system()`, `ws_system()` or `network()`
+   in that generation projects and serialises that view once into its
+   `ArcSwap` slot; every subsequent reader in the same generation gets
+   a lock-free `Bytes` refcount bump. A serialisation error logs a
+   warning and keeps the old buffer.
+5. [`HistoryStore::record`](../src/history.rs) appends the tick's scalar
+   metrics to the bounded 900-sample in-memory ring buffer,
+   [`AlertEngine::evaluate_and_dispatch`](../src/alerts.rs) checks sustained
+   utilisation and temperature thresholds against the snapshot (capturing
+   top processes at onset, queuing desktop notifications, and spawning
+   bounded async webhook POSTs), and `readings.send_replace(shared)` puts
+   the same `Arc<Snapshot>` in a `watch` channel for the Windows compact
+   window, which reads it without JSON. `send_replace` runs on every
+   platform, whether or not anything reads it.
 
 If a tick errors (the only path is a `spawn_blocking` join failure, that
 is, a panic in `refresh`; release builds set `panic = "abort"`, so this
@@ -266,73 +288,84 @@ TCP accept -> axum router -> http::system handler -> response
 ```
 
 1. axum picks the route from the [router](../src/server/mod.rs) and
-   extracts `State<AppState>`. On the private listener the request
-   passes `control::guard` (`Host` and token) first. `server::serve`
-   builds a fresh `AppState` each time a listener starts: the shared
-   `Arc<CachedJson>`, a new `WorkerRegistry`, the `max_ws` and
-   `push_interval_ms` atomics, a new `reqwest::Client` for `/probes`,
-   the `active_ws` counter and a new `closing` watch receiver. Only
-   `sampler_json`, `push_interval_ms`, `max_ws` and `active_ws` come in
-   through `Serve` and outlive the run; a Stop, Restart or move drops
-   the rest. The state is cheap to clone per request: `Arc`s (the
-   atomics included), a `reqwest::Client` (an `Arc` inside) and a
-   `watch::Receiver`.
+   extracts `State<AppState>`. On the public listener, protected routes
+   pass `auth::guard` (Bearer, Basic, or `vigil_auth` cookie when `api_token`
+   is set); on the private listener every request passes `control::guard`
+   (`Host` and session token) first. `server::serve` builds a fresh `AppState`
+   each time a listener starts: the shared `Arc<CachedJson>`,
+   `Arc<HistoryStore>`, `Arc<AlertEngine>`, `Arc<SamplerStats>`,
+   `Arc<ProbeRunner>`, `Arc<PublicAuth>`, optional `auth_epoch` watch
+   receiver (public listener only), a new `WorkerRegistry`, the `max_ws` and
+   `push_interval_ms` atomics, the `active_ws` counter and a new `closing`
+   watch receiver. Everything except `WorkerRegistry` and `closing` comes in
+   through `Serve` and outlives the run; a Stop, Restart or move drops only
+   the run's unclaimed worker ids and `closing` channel. The state is cheap to
+   clone per request: `Arc`s (the atomics included) and `watch::Receiver`s.
 2. [`http::system`](../src/server/http.rs) calls
-   `state.sampler_json.http_system.load()`, a lock-free read that
-   returns a guard over the current `Arc<Bytes>`.
-3. It clones the `Bytes` (a refcount bump, no copy of the JSON), and
-   `raw_json` wraps it in a `Body`, sets `Content-Type:
+   `state.sampler_json.http_system()`, which checks the cached slot's
+   generation against the newest snapshot; on a hit it clones the
+   cached `Bytes` (a refcount bump, no copy of the JSON), and on the
+   first read of a new generation it serialises `http_view()` once and
+   caches it.
+3. `raw_json` wraps the `Bytes` in a `Body`, sets `Content-Type:
    application/json`, and returns.
 
-`/network` is identical against the `network` slot.
+`/network` is identical against the `network` slot, `/metrics` lazily
+renders Prometheus 0.0.4 text exposition from `sampler_json.latest_snapshot()`,
+`stats.snapshot()`, `probes.cached()` and `alerts.summary_counts()` (zero
+outbound network I/O on scrape), `/history` slices up to `?points=` newest
+entries out of `state.history` (returning `now_ms`, `interval_ms`, and
+columnar `points`), and `/events` returns up to `?limit=` newest incidents
+from `state.alerts` (`now_ms`, `active_count`, `severity`, `events[]`). On
+the public server, `auth::guard` runs before these API and WebSocket
+handlers whenever `api_token` is non-empty, accepting Bearer, HTTP Basic, or
+the `HttpOnly` `vigil_auth` cookie set by `POST /auth`.
 
 On the public listener a `CorsLayer` adds `Access-Control-Allow-Origin:
 *` to every answer and answers any `OPTIONS` request itself, before
 any handler runs, with an empty 200 that allows any method and header. The
-`preflight` handlers on `/worker`, `/system`, `/network` and `/probes`
-(204) are reached only on the private listener, which has no CORS layer,
-and only after `control::guard`.
+`preflight` handlers on `/worker`, `/system`, `/network`, `/history`,
+`/events`, `/probes`, `/metrics`, `/auth` and `/auth/status` (204) are
+reached only on the private listener, which has no CORS layer, and only
+after `control::guard`.
 
 ## A `GET /probes` request
 
-Unlike `/system`, this handler does its work when asked: nothing is
-cached.
+Requests share one [`ProbeRunner`](../src/server/probes.rs) across the public
+server, private listener, Windows compact window and 30 s background alert
+monitor:
 
-1. [`probes::run`](../src/server/probes.rs) calls
-   `config::peek_settings_off_thread()`, which reads the settings file
-   with [`config::peek_settings`](../src/config.rs) on the blocking
-   pool, so the runtime thread never waits on the disk. The file is read
-   on every call, so an edit to the probe list or `probe_timeout`
-   applies from the next call without a restart. The read never writes:
-   a missing file means the default checks and is not created again. A
-   file that can't be read or parsed means the defaults too, and
-   `Failed to read <path>: …` or `Failed to parse <path>: …` (each
-   ending `— falling back to defaults`) is logged at ERROR the first
-   time, then again only once the problem changes or the file has read
-   cleanly in between.
-2. It uses `AppState::probes_client`, one `reqwest::Client` per run of
-   the listener (its connection pool included), which follows up to 10
-   redirects. The timeout, `probe_timeout` held to 0.1–120 s (NaN or
-   infinity means the default 5 s, as a hand edit can put anything
-   there), is set on each request.
-3. Each probe runs [`probe_one`](../src/server/probes.rs), all at once
-   through `futures_util::future::join_all`:
-   - Try `HEAD url`.
-   - If the status is `405`, try again with `GET`. Each request gets the
-     full timeout.
-   - Return `{ name, url, ok, status_code, latency_ms, error }`.
-     `latency_ms` covers everything, redirects and a `GET` retry
-     included.
+1. `ProbeRunner::run` calls `config::peek_settings_off_thread()`, reading the
+   settings file on the blocking pool so the runtime thread never waits on
+   disk. The read never writes: a missing or malformed file falls back to
+   defaults and logs each problem once.
+2. If a cached sweep with the same `(probes, timeout)` finished within the
+   last 15 seconds, `ProbeRunner::run_targets` returns it immediately; if
+   another sweep is already in flight, concurrent callers await its `Notify`
+   and share the single sweep (an RAII `InFlightGuard` guarantees waiters
+   always wake even if a leader request is cancelled). Saving changed probes
+   or timeouts in Settings calls `ProbeRunner::invalidate()` so the next
+   request probes immediately.
+3. Otherwise the leader runs [`probe_one`](../src/server/probes.rs) for every
+   target concurrently via `futures_util::future::join_all`:
+   - `tcp://host:port` (or `tcp://[ipv6]:port`): measures `TcpStream::connect`
+     within `timeout` (`status_code: null`).
+   - `http://` / `https://`: sends `HEAD` (retrying with `GET` on `405`) via
+     the shared `reqwest::Client` (up to 10 redirects, body unread). For
+     reachable `https://` targets whose leaf certificate hasn't been checked
+     in the last hour, performs one lightweight `rustls` handshake to parse
+     `Validity.notAfter` from the leaf X.509 DER certificate and caches it per
+     `(host, port)` for 1 hour (bounded to 128 entries).
+   - Appends the result to a 60-sample in-memory outcome ring per probe,
+     computing `uptime_percent` and exposing the last 30 latency samples in
+     `history_ms` (pruning removed checks).
 
-The answer is `{ "probes": [...] }`. `ok` means the final status is in
-`200..400`. Redirects are followed, so an HTTP-to-HTTPS redirect is
-judged by the page it leads to; a 3xx is seen only when it can't be
-followed, and too many redirects is an error (`ok: false`).
-
-The compact window runs the same `probes::run`, on the collector's
-runtime with a client of its own. `GET /control/settings` and the
-native Settings window, as it opens, read the file the same
-look-only way.
+The answer is `{ "probes": [...] }`. Before returning, `http::probes`
+passes the results to `AlertEngine::evaluate_probes_and_dispatch` so probe
+outages, recoveries and HTTPS TLS expiry breaches (`<= 14 d` Warning, `<= 3 d`
+Critical) enter `/events` and fire notifications (the compact window and the
+30 s background probe monitor do the same). `ok` means the final HTTP status
+is in `200..400` or the TCP dial succeeded.
 
 ## A WebSocket session
 
@@ -435,7 +468,7 @@ async fn push_loop(socket: &mut WebSocket, state: &AppState) -> anyhow::Result<(
         let started = Instant::now();
         // Read each time round: the tick rate can change while connected.
         let interval = Duration::from_millis(state.push_interval_ms.load(Ordering::Acquire));
-        let bytes = Bytes::clone(&state.sampler_json.ws_system.load());
+        let bytes = state.sampler_json.ws_system();
         let text = Utf8Bytes::try_from(bytes)?;
         socket.send(Message::Text(text)).await?;
 
@@ -473,7 +506,9 @@ cached JSON is valid UTF-8 without copying it. Three subtle bits:
 When the loop ends, `run_session` calls `socket.close()`, which flushes
 the Close reply queued when the client's Close arrived (or sends Vigil's
 own), so the client sees a clean close rather than 1006.
-`going_away` sends Close `1001` with the reason "server shutting down".
+`going_away` sends Close `1001` with the reason "server shutting down",
+and on the public listener a change to `auth_epoch` (setting or rotating
+a non-empty `api_token`) sends Close `1008` ("authentication required").
 `run_session` holds the `Slot` until it returns, so the connection count
 drops once the close handshake is done.
 
@@ -512,10 +547,13 @@ whose dev server sends the token as a Bearer header.
      `merged(changes)` lays the changed keys over it. An unknown key or
      a value of the wrong type is refused with 400.
    - `validate()` checks what Settings allows: a non-empty address, port
-     1–65535, at most 10000 connections, an interval of 0.1–3600 s, a
-     check timeout of 0.1–120 s, a known log level, and at most 50
-     checks, each named and starting `http://` or `https://` in any
-     letter case (`config::is_web_address`). A failure is a 400.
+     1–65535, an optional cookie-safe printable-ASCII `api_token` (up to 256
+     characters, no spaces, `"`, `,`, `;` or `\`), at most 10000 connections,
+     an interval of 0.1–3600 s, a check timeout of 0.1–120 s, a known log
+     level, valid utilisation and temperature threshold pairs, alert sustain/
+     cooldown/webhook rules, and at most 50 checks, each named and passing
+     `config::is_probe_address` (`http://`, `https://` or `tcp://host:port`
+     in any letter case). A failure is a 400.
    - It sends `Command::Apply { settings, address_set, port_set, reply }`
      over the command channel and awaits the `oneshot` reply.
      `address_set` and `port_set` are true when the change names
@@ -550,8 +588,10 @@ whose dev server sends the token as a Bearer header.
      moved or not. Choosing the port already in use (4501 on such a
      copy) keeps the server running there and saves it.
    - `adopt` takes on what applies without touching the listener. It
-     stores `max_ws`, calls `Sampler::set_interval`, stores
-     `push_interval_ms`, and calls `log::apply` for the level and the
+     stores `max_ws`, updates the hot-reloadable `api_token`, invalidates
+     `ProbeRunner`'s cache if checks or timeouts changed, calls
+     `Sampler::set_interval`, stores `push_interval_ms`, updates
+     thresholds and alerts, and calls `log::apply` for the level and the
      log-file switch (the level is left alone when `RUST_LOG` is set;
      the switch still decides whether `app.log` is written).
    - `publish()` sends the new `Status` to the tray and Settings.
@@ -580,9 +620,11 @@ whose dev server sends the token as a Bearer header.
    at once. The web page stores the settings and status it gets back.
 
 A move stops the old listener with the same `stop()` that shutdown
-uses, so open dashboards get Close 1001. The probe list and timeout need
-nothing from the supervisor: `Apply` has nothing to do for them, and
-`/probes` reads the file again on its next call.
+uses, so open dashboards get Close 1001. When `probes` or `probe_timeout`
+changes, `adopt` invalidates `ProbeRunner`'s cache so the next `/probes`
+request probes immediately; when `api_token` changes to a new non-empty
+value, `adopt` swaps `PublicAuth` and bumps `auth_epoch` so already-open
+public WebSockets close with `1008`.
 
 Start, Stop and Restart, from the tray menu or Settings
 (`Panel::server`), are `Command`s on the same channel. Restart is

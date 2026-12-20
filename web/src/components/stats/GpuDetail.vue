@@ -9,6 +9,13 @@ import { gpuModel } from "@/utilities/hardware";
 const props = defineProps<{
   detail: GpuInformation;
   band?: UsageBand;
+  /** All detected GPUs when the host has more than one. */
+  gpus?: GpuInformation[];
+  selectedIndex?: number;
+}>();
+
+const emit = defineEmits<{
+  (e: "select", index: number): void;
 }>();
 
 // Used and total in one unit, the total's: "2.6 / 8.0 GiB".
@@ -26,9 +33,31 @@ const memory = computed(() => {
 
 <template>
   <div class="metric-block">
-    <div class="metric-primary metric-num" :class="band && `usage-${band}`" :title="band ? `Utilisation: ${band}` : undefined">
-      <span class="metric-value">{{ detail.usage }}</span>
-      <span class="metric-unit">%</span>
+    <div class="gpu-top-row">
+      <div class="metric-primary metric-num" :class="band && `usage-${band}`" :title="band ? `Utilisation: ${band}` : undefined">
+        <span class="metric-value">{{ detail.usage }}</span>
+        <span class="metric-unit">%</span>
+      </div>
+      <div
+        v-if="gpus && gpus.length > 1"
+        class="gpu-switcher"
+        role="group"
+        aria-label="Select GPU"
+      >
+        <button
+          v-for="(item, idx) in gpus"
+          :key="idx"
+          type="button"
+          class="gpu-pill"
+          :class="{ active: (selectedIndex ?? 0) === idx }"
+          :aria-pressed="(selectedIndex ?? 0) === idx"
+          :aria-label="`GPU ${idx}: ${item.name}`"
+          :title="item.name"
+          @click="emit('select', idx)"
+        >
+          #{{ idx }}
+        </button>
+      </div>
     </div>
     <div class="metric-label">GPU LOAD</div>
   </div>
@@ -56,6 +85,39 @@ const memory = computed(() => {
 
 <style scoped>
 .metric-block { margin-bottom: 0.65rem; }
+.gpu-top-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.4rem;
+}
+.gpu-switcher {
+  display: inline-flex;
+  gap: 3px;
+  flex-shrink: 0;
+}
+.gpu-pill {
+  border: 1px solid var(--border-default);
+  background: var(--bg-elevated);
+  color: var(--text-muted);
+  border-radius: 5px;
+  padding: 1px 5px;
+  font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.3;
+  cursor: pointer;
+}
+.gpu-pill:hover { color: var(--text-primary); }
+.gpu-pill.active {
+  background: var(--accent-muted);
+  color: var(--accent-ink);
+  border-color: var(--border-accent);
+}
+.gpu-pill:focus-visible {
+  outline: 2px solid var(--accent-ink);
+  outline-offset: 2px;
+}
 .metric-primary {
   font-feature-settings: "tnum";
   font-variant-numeric: tabular-nums;

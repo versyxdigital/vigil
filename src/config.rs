@@ -15,6 +15,16 @@ pub const MIN_PROBE_TIMEOUT: f64 = 0.1;
 pub const MAX_PROBE_TIMEOUT: f64 = 120.0;
 pub const DEFAULT_LOG_LEVEL: &str = "INFO";
 pub const DEFAULT_LOG_ENABLED: bool = true;
+/// Upper bound accepted for temperature thresholds, in degrees Celsius.
+pub const MAX_TEMP_THRESHOLD: f64 = 150.0;
+/// Bounds and defaults for sustained alert evaluation and cooldowns.
+pub const MIN_ALERT_SUSTAIN_SECS: u64 = 1;
+pub const MAX_ALERT_SUSTAIN_SECS: u64 = 3600;
+pub const DEFAULT_ALERT_SUSTAIN_SECS: u64 = 10;
+pub const MAX_ALERT_COOLDOWN_SECS: u64 = 86_400;
+pub const DEFAULT_ALERT_COOLDOWN_SECS: u64 = 300;
+/// Supported webhook payload formats; ``auto`` picks from the URL.
+pub const WEBHOOK_FORMATS: [&str; 5] = ["auto", "generic", "ntfy", "discord", "slack"];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Probe {
@@ -51,7 +61,7 @@ pub enum UsageBand {
 }
 
 impl UsageThreshold {
-    fn valid(self) -> bool {
+    pub fn valid(self) -> bool {
         0.0 < self.warning && self.warning < self.critical && self.critical <= 100.0
     }
 
@@ -158,7 +168,205 @@ impl From<UsageThresholdChanges> for UsageThresholds {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// The temperatures (in degrees Celsius) at which a sensor enters each alert band.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct TempThreshold {
+    pub warning: f64,
+    pub critical: f64,
+}
+
+impl TempThreshold {
+    pub fn valid(self) -> bool {
+        0.0 < self.warning && self.warning < self.critical && self.critical <= MAX_TEMP_THRESHOLD
+    }
+
+    fn or_default(self, default: Self) -> Self {
+        if self.valid() { self } else { default }
+    }
+}
+
+/// Temperature alert thresholds for CPU, GPU, and storage drives.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(from = "TempThresholdChanges")]
+pub struct TempThresholds {
+    pub cpu: TempThreshold,
+    pub gpu: TempThreshold,
+    pub disk: TempThreshold,
+}
+
+impl Default for TempThresholds {
+    fn default() -> Self {
+        Self {
+            cpu: TempThreshold {
+                warning: 75.0,
+                critical: 90.0,
+            },
+            gpu: TempThreshold {
+                warning: 80.0,
+                critical: 92.0,
+            },
+            disk: TempThreshold {
+                warning: 55.0,
+                critical: 65.0,
+            },
+        }
+    }
+}
+
+impl TempThresholds {
+    fn with_valid_pairs(self) -> Self {
+        let defaults = Self::default();
+        Self {
+            cpu: self.cpu.or_default(defaults.cpu),
+            gpu: self.gpu.or_default(defaults.gpu),
+            disk: self.disk.or_default(defaults.disk),
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct TempThresholdChange {
+    warning: Option<f64>,
+    critical: Option<f64>,
+}
+
+impl TempThresholdChange {
+    fn over(self, existing: TempThreshold) -> TempThreshold {
+        TempThreshold {
+            warning: self.warning.unwrap_or(existing.warning),
+            critical: self.critical.unwrap_or(existing.critical),
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct TempThresholdChanges {
+    cpu: TempThresholdChange,
+    gpu: TempThresholdChange,
+    disk: TempThresholdChange,
+}
+
+impl TempThresholdChanges {
+    fn over(self, existing: TempThresholds) -> TempThresholds {
+        TempThresholds {
+            cpu: self.cpu.over(existing.cpu),
+            gpu: self.gpu.over(existing.gpu),
+            disk: self.disk.over(existing.disk),
+        }
+    }
+}
+
+impl From<TempThresholdChanges> for TempThresholds {
+    fn from(changes: TempThresholdChanges) -> Self {
+        changes.over(Self::default())
+    }
+}
+
+/// Sustained-breach alerting and notification sink configuration.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "AlertSettingsChanges")]
+pub struct AlertSettings {
+    pub enabled: bool,
+    pub desktop_notifications: bool,
+    pub sustain_seconds: u64,
+    pub cooldown_seconds: u64,
+    pub webhook_url: String,
+    pub webhook_format: String,
+}
+
+impl std::fmt::Debug for AlertSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AlertSettings")
+            .field("enabled", &self.enabled)
+            .field("desktop_notifications", &self.desktop_notifications)
+            .field("sustain_seconds", &self.sustain_seconds)
+            .field("cooldown_seconds", &self.cooldown_seconds)
+            .field(
+                "webhook_url",
+                &if self.webhook_url.is_empty() {
+                    ""
+                } else {
+                    "<redacted>"
+                },
+            )
+            .field("webhook_format", &self.webhook_format)
+            .finish()
+    }
+}
+
+impl Default for AlertSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            desktop_notifications: true,
+            sustain_seconds: DEFAULT_ALERT_SUSTAIN_SECS,
+            cooldown_seconds: DEFAULT_ALERT_COOLDOWN_SECS,
+            webhook_url: String::new(),
+            webhook_format: "auto".into(),
+        }
+    }
+}
+
+impl AlertSettings {
+    /// Brings hand-edited values safely inside valid bounds so a manual
+    /// typo in ``settings.json`` never prevents start-up.
+    fn sanitised(mut self) -> Self {
+        self.sustain_seconds = self
+            .sustain_seconds
+            .clamp(MIN_ALERT_SUSTAIN_SECS, MAX_ALERT_SUSTAIN_SECS);
+        self.cooldown_seconds = self.cooldown_seconds.min(MAX_ALERT_COOLDOWN_SECS);
+        self.webhook_url = self.webhook_url.trim().to_string();
+        let lower = self.webhook_format.trim().to_ascii_lowercase();
+        self.webhook_format = if WEBHOOK_FORMATS.contains(&lower.as_str()) {
+            lower
+        } else {
+            "auto".into()
+        };
+        self
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct AlertSettingsChanges {
+    enabled: Option<bool>,
+    desktop_notifications: Option<bool>,
+    sustain_seconds: Option<u64>,
+    cooldown_seconds: Option<u64>,
+    webhook_url: Option<String>,
+    webhook_format: Option<String>,
+}
+
+impl AlertSettingsChanges {
+    fn over(self, existing: AlertSettings) -> AlertSettings {
+        AlertSettings {
+            enabled: self.enabled.unwrap_or(existing.enabled),
+            desktop_notifications: self
+                .desktop_notifications
+                .unwrap_or(existing.desktop_notifications),
+            sustain_seconds: self.sustain_seconds.unwrap_or(existing.sustain_seconds),
+            cooldown_seconds: self.cooldown_seconds.unwrap_or(existing.cooldown_seconds),
+            webhook_url: self
+                .webhook_url
+                .map(|url| url.trim().to_string())
+                .unwrap_or(existing.webhook_url),
+            webhook_format: self
+                .webhook_format
+                .map(|fmt| fmt.trim().to_ascii_lowercase())
+                .unwrap_or(existing.webhook_format),
+        }
+    }
+}
+
+impl From<AlertSettingsChanges> for AlertSettings {
+    fn from(changes: AlertSettingsChanges) -> Self {
+        changes.over(Self::default())
+    }
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
     #[serde(default = "default_log_enabled")]
     pub logging_enabled: bool,
@@ -178,6 +386,40 @@ pub struct Settings {
     pub probe_timeout: f64,
     #[serde(default)]
     pub usage_thresholds: UsageThresholds,
+    #[serde(default)]
+    pub temp_thresholds: TempThresholds,
+    #[serde(default)]
+    pub alerts: AlertSettings,
+    /// Optional shared bearer/basic/cookie token protecting the public HTTP/WS
+    /// API (and ``GET /metrics``). Empty disables authentication (default).
+    #[serde(default)]
+    pub api_token: String,
+}
+
+impl std::fmt::Debug for Settings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Settings")
+            .field("logging_enabled", &self.logging_enabled)
+            .field("log_level", &self.log_level)
+            .field("address", &self.address)
+            .field("port_number", &self.port_number)
+            .field("max_ws_connections", &self.max_ws_connections)
+            .field("ws_push_interval", &self.ws_push_interval)
+            .field("probes", &self.probes)
+            .field("probe_timeout", &self.probe_timeout)
+            .field("usage_thresholds", &self.usage_thresholds)
+            .field("temp_thresholds", &self.temp_thresholds)
+            .field("alerts", &self.alerts)
+            .field(
+                "api_token",
+                &if self.api_token.is_empty() {
+                    ""
+                } else {
+                    "<redacted>"
+                },
+            )
+            .finish()
+    }
 }
 
 fn default_log_enabled() -> bool {
@@ -214,6 +456,9 @@ impl Default for Settings {
             probes: default_probes(),
             probe_timeout: DEFAULT_PROBE_TIMEOUT,
             usage_thresholds: UsageThresholds::default(),
+            temp_thresholds: TempThresholds::default(),
+            alerts: AlertSettings::default(),
+            api_token: String::new(),
         }
     }
 }
@@ -222,6 +467,8 @@ impl Default for Settings {
 pub const MAX_WS_CONNECTIONS_LIMIT: usize = 10_000;
 /// The most service checks the probe list can hold.
 pub const MAX_PROBES: usize = 50;
+/// Maximum byte length accepted for the optional public ``api_token``.
+pub const MAX_API_TOKEN_LEN: usize = 256;
 const LOG_LEVELS: [&str; 5] = ["DEBUG", "INFO", "WARNING", "WARN", "ERROR"];
 
 impl Settings {
@@ -261,6 +508,36 @@ impl Settings {
                 ));
             }
         }
+        for (name, threshold) in [
+            ("CPU", self.temp_thresholds.cpu),
+            ("GPU", self.temp_thresholds.gpu),
+            ("disk", self.temp_thresholds.disk),
+        ] {
+            if !threshold.valid() {
+                return Err(format!(
+                    "The {name} temperature warning must be above 0 °C, below the critical temperature, and at most {MAX_TEMP_THRESHOLD} °C."
+                ));
+            }
+        }
+        if !(MIN_ALERT_SUSTAIN_SECS..=MAX_ALERT_SUSTAIN_SECS).contains(&self.alerts.sustain_seconds)
+        {
+            return Err(format!(
+                "The alert sustain window must be between {MIN_ALERT_SUSTAIN_SECS} and {MAX_ALERT_SUSTAIN_SECS} seconds."
+            ));
+        }
+        if self.alerts.cooldown_seconds > MAX_ALERT_COOLDOWN_SECS {
+            return Err(format!(
+                "The alert cooldown can't be more than {MAX_ALERT_COOLDOWN_SECS} seconds."
+            ));
+        }
+        let webhook = self.alerts.webhook_url.trim();
+        if !webhook.is_empty() && !is_web_address(webhook) {
+            return Err("The webhook address must start with http:// or https://.".into());
+        }
+        let format = self.alerts.webhook_format.trim().to_ascii_lowercase();
+        if !WEBHOOK_FORMATS.contains(&format.as_str()) {
+            return Err("The webhook format must be auto, generic, ntfy, discord or slack.".into());
+        }
         if !LOG_LEVELS.contains(&self.log_level.to_uppercase().as_str()) {
             return Err("The log level must be DEBUG, INFO, WARNING or ERROR.".into());
         }
@@ -269,13 +546,26 @@ impl Settings {
                 "There can't be more than {MAX_PROBES} service checks."
             ));
         }
+        if !self.api_token.is_empty() {
+            if self.api_token.len() > MAX_API_TOKEN_LEN {
+                return Err(format!(
+                    "The API token can't be longer than {MAX_API_TOKEN_LEN} characters."
+                ));
+            }
+            if !is_api_token_chars_valid(&self.api_token) {
+                return Err(
+                    "The API token must use printable ASCII characters without spaces, quotes, commas, semicolons or backslashes."
+                        .into(),
+                );
+            }
+        }
         for probe in &self.probes {
             if probe.name.trim().is_empty() {
                 return Err("Every service check needs a name.".into());
             }
-            if !is_web_address(&probe.url) {
+            if !is_probe_address(&probe.url) {
                 return Err(format!(
-                    "The address for \"{}\" must start with http:// or https://.",
+                    "The address for \"{}\" must start with http://, https:// or tcp://host:port.",
                     probe.name
                 ));
             }
@@ -292,7 +582,10 @@ impl Settings {
         let mut value = serde_json::to_value(self).map_err(|e| e.to_string())?;
         if let Some(current) = value.as_object_mut() {
             for (key, new) in changes {
-                if key == "usage_thresholds" {
+                if matches!(
+                    key.as_str(),
+                    "usage_thresholds" | "temp_thresholds" | "alerts"
+                ) {
                     continue;
                 }
                 if !current.contains_key(key) {
@@ -304,12 +597,75 @@ impl Settings {
         let invalid = |error| format!("That setting isn't valid: {error}");
         let mut settings: Self = serde_json::from_value(value).map_err(invalid)?;
         if let Some(new) = changes.get("usage_thresholds") {
+            reject_unknown_threshold_keys(
+                new,
+                "usage_thresholds",
+                &["cpu", "gpu", "memory", "disk"],
+            )?;
             let changes: UsageThresholdChanges =
                 serde_json::from_value(new.clone()).map_err(invalid)?;
             settings.usage_thresholds = changes.over(self.usage_thresholds);
         }
+        if let Some(new) = changes.get("temp_thresholds") {
+            reject_unknown_threshold_keys(new, "temp_thresholds", &["cpu", "gpu", "disk"])?;
+            let changes: TempThresholdChanges =
+                serde_json::from_value(new.clone()).map_err(invalid)?;
+            settings.temp_thresholds = changes.over(self.temp_thresholds);
+        }
+        if let Some(new) = changes.get("alerts") {
+            reject_unknown_keys(
+                new,
+                "alerts",
+                &[
+                    "enabled",
+                    "desktop_notifications",
+                    "sustain_seconds",
+                    "cooldown_seconds",
+                    "webhook_url",
+                    "webhook_format",
+                ],
+            )?;
+            let changes: AlertSettingsChanges =
+                serde_json::from_value(new.clone()).map_err(invalid)?;
+            settings.alerts = changes.over(self.alerts.clone());
+        }
+        settings.api_token = settings.api_token.trim().to_string();
         Ok(settings)
     }
+}
+
+fn reject_unknown_keys(
+    value: &serde_json::Value,
+    section: &str,
+    allowed: &[&str],
+) -> Result<(), String> {
+    let Some(map) = value.as_object() else {
+        return Err(format!("Expected a JSON object for \"{section}\"."));
+    };
+    for key in map.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(format!("\"{section}.{key}\" isn't a setting."));
+        }
+    }
+    Ok(())
+}
+
+fn reject_unknown_threshold_keys(
+    value: &serde_json::Value,
+    section: &str,
+    metrics: &[&str],
+) -> Result<(), String> {
+    reject_unknown_keys(value, section, metrics)?;
+    if let Some(map) = value.as_object() {
+        for (metric, pair) in map {
+            reject_unknown_keys(
+                pair,
+                &format!("{section}.{metric}"),
+                &["warning", "critical"],
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// Whether ``url`` starts with ``http://`` or ``https://``, in any letter
@@ -320,6 +676,59 @@ pub fn is_web_address(url: &str) -> bool {
             .is_some_and(|start| start.eq_ignore_ascii_case(scheme))
     };
     starts("http://") || starts("https://")
+}
+
+/// Checks whether every byte in ``token`` is an RFC 6265 ``cookie-octet``
+/// (printable ASCII ``0x21..=0x7E`` excluding ``"``, ``,``, ``;``, and ``\``)
+/// so it round-trips cleanly in unquoted ``Set-Cookie`` / ``Cookie`` headers.
+pub fn is_api_token_chars_valid(token: &str) -> bool {
+    token
+        .bytes()
+        .all(|b| (0x21..=0x7E).contains(&b) && !matches!(b, b'"' | b',' | b';' | b'\\'))
+}
+
+/// Parses a ``tcp://host:port`` (or ``tcp://[ipv6]:port``) service-check
+/// target. Returns ``None`` if the scheme, host, or port (1–65535) is invalid.
+pub fn parse_tcp_target(url: &str) -> Option<(String, u16)> {
+    let prefix = url.get(..6)?;
+    if !prefix.eq_ignore_ascii_case("tcp://") {
+        return None;
+    }
+    let rest = &url[6..];
+    if rest.is_empty()
+        || rest.contains(['/', '?', '#', '@'])
+        || rest.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    let (host, port_str) = if let Some(after_open) = rest.strip_prefix('[') {
+        let (h, after_close) = after_open.split_once(']')?;
+        let p = after_close.strip_prefix(':')?;
+        if h.parse::<std::net::Ipv6Addr>().is_err() {
+            return None;
+        }
+        (h, p)
+    } else {
+        let (h, p) = rest.rsplit_once(':')?;
+        if h.contains(':') || h.contains('[') || h.contains(']') {
+            return None;
+        }
+        (h, p)
+    };
+    if host.is_empty() {
+        return None;
+    }
+    let port: u16 = port_str.parse().ok()?;
+    if port == 0 {
+        return None;
+    }
+    Some((host.to_string(), port))
+}
+
+/// Whether ``url`` is an accepted service-check target: ``http://``,
+/// ``https://``, or ``tcp://host:port``.
+pub fn is_probe_address(url: &str) -> bool {
+    is_web_address(url) || parse_tcp_target(url).is_some()
 }
 
 pub fn settings_dir() -> PathBuf {
@@ -449,6 +858,18 @@ fn load_settings_at(dir: &Path) -> (Settings, Vec<Note>) {
 fn parse_settings(raw: &str) -> serde_json::Result<Settings> {
     let mut settings: Settings = serde_json::from_str(raw.strip_prefix('\u{feff}').unwrap_or(raw))?;
     settings.usage_thresholds = settings.usage_thresholds.with_valid_pairs();
+    settings.temp_thresholds = settings.temp_thresholds.with_valid_pairs();
+    settings.alerts = settings.alerts.sanitised();
+    settings.api_token = settings.api_token.trim().to_string();
+    if !settings.api_token.is_empty()
+        && (settings.api_token.len() > MAX_API_TOKEN_LEN
+            || !is_api_token_chars_valid(&settings.api_token))
+    {
+        tracing::warn!(
+            "Ignoring invalid api_token in settings.json (must be <= {MAX_API_TOKEN_LEN} RFC 6265 cookie-safe ASCII chars)"
+        );
+        settings.api_token.clear();
+    }
     Ok(settings)
 }
 
@@ -486,8 +907,8 @@ pub struct WindowPlace {
 }
 
 /// Which of the desktop windows: the compact one that the tray opens
-/// (``compact/``), the one with the full dashboard (``window.rs``), or
-/// Settings (``settings/``).
+/// (``compact/``), its collapsed horizontal HUD strip (``Hud``), the full
+/// dashboard (``window.rs``), or Settings (``settings/``).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 // Only Windows has the windows, and a MinGW build without the
 // ``window-on-mingw`` feature has the compact one and Settings but not
@@ -495,17 +916,40 @@ pub struct WindowPlace {
 #[allow(dead_code)]
 pub enum WindowKind {
     Compact,
+    Hud,
     Full,
     Settings,
 }
 
-/// How the compact window was left: its theme, and whether it was
-/// following the readings live.
+/// How the compact window was left: its theme, whether it was following the
+/// readings live, whether it stays above other windows, and whether it is
+/// collapsed to the horizontal HUD strip.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(dead_code)]
 pub struct WindowLook {
     pub dark: bool,
     pub live: bool,
+    pub always_on_top: bool,
+    pub hud: bool,
+}
+
+impl Default for WindowLook {
+    fn default() -> Self {
+        Self {
+            dark: true,
+            live: true,
+            always_on_top: false,
+            hud: false,
+        }
+    }
+}
+
+/// Windows tray and global shortcut preferences persisted in ``window.json``.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)]
+pub struct DesktopPrefs {
+    pub tray_meter: bool,
+    pub hotkey: String,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -517,6 +961,10 @@ struct WindowState {
     /// over.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     place: Option<WindowPlace>,
+    /// The horizontal HUD strip's placement, remembered separately from the
+    /// full compact card stack.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hud: Option<WindowPlace>,
     /// The full dashboard's window.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     full: Option<WindowPlace>,
@@ -529,6 +977,14 @@ struct WindowState {
     light: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     paused: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    always_on_top: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    hud_mode: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    tray_meter: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    hotkey: String,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -536,12 +992,17 @@ fn is_false(value: &bool) -> bool {
 }
 
 /// What ``window.json`` holds, or nothing remembered if it is missing or
-/// not in a form this version understands.
+/// not in a form this version understands. Strips a leading UTF-8 BOM so
+/// files edited by Windows Notepad or PowerShell still parse cleanly.
 fn window_state() -> WindowState {
     fs::read_to_string(window_file())
         .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .and_then(|raw| parse_window_state(&raw))
         .unwrap_or_default()
+}
+
+fn parse_window_state(raw: &str) -> Option<WindowState> {
+    serde_json::from_str(raw.strip_prefix('\u{feff}').unwrap_or(raw)).ok()
 }
 
 /// Best effort: a window that can't be remembered still works.
@@ -576,6 +1037,7 @@ pub fn window_place(kind: WindowKind) -> Option<WindowPlace> {
     let state = window_state();
     match kind {
         WindowKind::Compact => state.place,
+        WindowKind::Hud => state.hud,
         WindowKind::Full => state.full,
         WindowKind::Settings => state.settings,
     }
@@ -587,6 +1049,7 @@ pub fn remember_window_place(kind: WindowKind, place: WindowPlace) {
     let mut state = window_state();
     let slot = match kind {
         WindowKind::Compact => &mut state.place,
+        WindowKind::Hud => &mut state.hud,
         WindowKind::Full => &mut state.full,
         WindowKind::Settings => &mut state.settings,
     };
@@ -603,16 +1066,45 @@ pub fn window_look() -> WindowLook {
     WindowLook {
         dark: !state.light,
         live: !state.paused,
+        always_on_top: state.always_on_top,
+        hud: state.hud_mode,
     }
 }
 
-/// Remembers the theme and whether the window follows the readings live.
+/// Remembers the theme, live state, always-on-top pin, and HUD mode.
 #[allow(dead_code)]
 pub fn remember_window_look(look: WindowLook) {
     let mut state = window_state();
-    if state.light == look.dark || state.paused == look.live {
+    if state.light == look.dark
+        || state.paused == look.live
+        || state.always_on_top != look.always_on_top
+        || state.hud_mode != look.hud
+    {
         state.light = !look.dark;
         state.paused = !look.live;
+        state.always_on_top = look.always_on_top;
+        state.hud_mode = look.hud;
+        remember_window_state(&state);
+    }
+}
+
+/// Tray and global shortcut preferences remembered in ``window.json``.
+#[allow(dead_code)]
+pub fn desktop_prefs() -> DesktopPrefs {
+    let state = window_state();
+    DesktopPrefs {
+        tray_meter: state.tray_meter,
+        hotkey: state.hotkey,
+    }
+}
+
+/// Persists the tray meter and global shortcut preferences in ``window.json``.
+#[allow(dead_code)]
+pub fn remember_desktop_prefs(prefs: &DesktopPrefs) {
+    let mut state = window_state();
+    if state.tray_meter != prefs.tray_meter || state.hotkey != prefs.hotkey {
+        state.tray_meter = prefs.tray_meter;
+        state.hotkey = prefs.hotkey.clone();
         remember_window_state(&state);
     }
 }
@@ -770,6 +1262,38 @@ mod tests {
         // Dark and live are what a file that says nothing means.
         let quiet: WindowState = serde_json::from_str(r#"{"port":1}"#).unwrap();
         assert!(!quiet.light && !quiet.paused);
+        assert!(!quiet.always_on_top && !quiet.hud_mode && !quiet.tray_meter);
+        assert!(quiet.hotkey.is_empty());
+        assert!(quiet.hud.is_none());
+
+        // HUD placement and desktop preferences round-trip cleanly.
+        let hud = WindowPlace {
+            x: 120,
+            y: 12,
+            width: 540,
+            height: 36,
+            maximized: false,
+        };
+        let rich = WindowState {
+            port: 4712,
+            hud: Some(hud),
+            always_on_top: true,
+            hud_mode: true,
+            tray_meter: true,
+            hotkey: "Ctrl+Shift+V".into(),
+            ..WindowState::default()
+        };
+        let back: WindowState =
+            serde_json::from_str(&serde_json::to_string(&rich).unwrap()).unwrap();
+        assert_eq!(back.hud, Some(hud));
+        assert!(back.always_on_top && back.hud_mode && back.tray_meter);
+        assert_eq!(back.hotkey, "Ctrl+Shift+V");
+
+        let with_bom =
+            super::parse_window_state("\u{feff}{\"port\":4712,\"hotkey\":\"Ctrl+Alt+V\"}")
+                .expect("BOM window.json parses");
+        assert_eq!(with_bom.port, 4712);
+        assert_eq!(with_bom.hotkey, "Ctrl+Alt+V");
     }
 
     #[test]
@@ -800,6 +1324,59 @@ mod tests {
         assert!(bad(|s| s.usage_thresholds.gpu.critical = 100.1).contains("GPU warning threshold"));
         assert!(
             bad(|s| s.usage_thresholds.memory.warning = 0.0).contains("memory warning threshold")
+        );
+        assert!(bad(|s| s.temp_thresholds.cpu.warning = 95.0).contains("CPU temperature warning"));
+        assert!(bad(|s| s.temp_thresholds.disk.critical = 200.0).contains("disk temperature"));
+        assert!(bad(|s| s.alerts.sustain_seconds = 0).contains("sustain"));
+        assert!(bad(|s| s.alerts.cooldown_seconds = 90_000).contains("cooldown"));
+        assert!(bad(|s| s.alerts.webhook_url = "ftp://example.com".into()).contains("webhook"));
+        assert!(bad(|s| s.alerts.webhook_format = "pagerduty".into()).contains("webhook format"));
+    }
+
+    #[test]
+    fn temp_thresholds_and_alerts_merge_partially_and_sanitise_manual_files() {
+        let manual = parse_settings(
+            r#"{
+                "temp_thresholds": {"cpu": {"warning": 70}, "disk": {"warning": 80, "critical": 60}},
+                "alerts": {"sustain_seconds": 0, "cooldown_seconds": 999999, "webhook_format": "BAD", "webhook_url": "  https://ntfy.sh/test  "}
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(manual.temp_thresholds.cpu.warning, 70.0);
+        assert_eq!(manual.temp_thresholds.cpu.critical, 90.0);
+        assert_eq!(manual.temp_thresholds.disk.warning, 55.0);
+        assert_eq!(manual.alerts.sustain_seconds, super::MIN_ALERT_SUSTAIN_SECS);
+        assert_eq!(
+            manual.alerts.cooldown_seconds,
+            super::MAX_ALERT_COOLDOWN_SECS
+        );
+        assert_eq!(manual.alerts.webhook_format, "auto");
+        assert_eq!(manual.alerts.webhook_url, "https://ntfy.sh/test");
+
+        let merged = manual
+            .merged(&serde_json::json!({
+                "temp_thresholds": { "gpu": { "warning": 78.0 } },
+                "alerts": { "webhook_format": "NTFY", "sustain_seconds": 15 }
+            }))
+            .unwrap();
+        assert_eq!(merged.temp_thresholds.cpu.warning, 70.0);
+        assert_eq!(merged.temp_thresholds.gpu.warning, 78.0);
+        assert_eq!(merged.temp_thresholds.gpu.critical, 92.0);
+        assert_eq!(merged.alerts.webhook_url, "https://ntfy.sh/test");
+        assert_eq!(merged.alerts.webhook_format, "ntfy");
+        assert_eq!(merged.alerts.sustain_seconds, 15);
+        assert!(merged.validate().is_ok());
+
+        // Unknown nested keys are rejected on API updates.
+        assert!(
+            manual
+                .merged(&serde_json::json!({ "alerts": { "unknown_key": true } }))
+                .is_err()
+        );
+        assert!(
+            manual
+                .merged(&serde_json::json!({ "temp_thresholds": { "cpu": { "warn": 70 } } }))
+                .is_err()
         );
     }
 
@@ -872,6 +1449,56 @@ mod tests {
             assert!(with_url(url).is_err(), "{url} should be refused");
         }
         assert!(is_web_address("HTTP://x") && !is_web_address("about:blank"));
+        assert!(super::is_probe_address("tcp://127.0.0.1:5432"));
+        assert!(super::is_probe_address("TCP://[::1]:6379"));
+        assert!(!super::is_probe_address("tcp://localhost:0"));
+        assert!(!super::is_probe_address("tcp://localhost"));
+        assert!(!super::is_probe_address("tcp://localhost:5432/path"));
+        assert_eq!(
+            super::parse_tcp_target("tcp://db.internal:5432"),
+            Some(("db.internal".into(), 5432))
+        );
+        assert_eq!(
+            super::parse_tcp_target("tcp://[::1]:6379"),
+            Some(("::1".into(), 6379))
+        );
+
+        let mut token_settings = Settings {
+            api_token: "secret-token-123".into(),
+            ..Settings::default()
+        };
+        assert!(token_settings.validate().is_ok());
+        token_settings.api_token = "bad token".into();
+        assert!(token_settings.validate().is_err());
+        token_settings.api_token = "bad;token".into();
+        assert!(token_settings.validate().is_err());
+        token_settings.api_token = "a".repeat(super::MAX_API_TOKEN_LEN + 1);
+        assert!(token_settings.validate().is_err());
+
+        // RFC 6265 cookie-unsafe characters are rejected by validate() and sanitised on load.
+        for bad in ["has\"quote", "has,comma", "has\\slash", "has;semi"] {
+            token_settings.api_token = bad.into();
+            assert!(token_settings.validate().is_err(), "{bad}");
+            let parsed = super::parse_settings(&format!(
+                r#"{{"api_token":"{}"}}"#,
+                bad.replace('\\', "\\\\").replace('"', "\\\"")
+            ))
+            .unwrap();
+            assert_eq!(parsed.api_token, "");
+        }
+        let trimmed = super::parse_settings(r#"{"api_token":"  valid-token_99  "}"#).unwrap();
+        assert_eq!(trimmed.api_token, "valid-token_99");
+        // Debug redacts secrets.
+        let dbg = format!("{trimmed:?}");
+        assert!(!dbg.contains("valid-token_99"));
+        assert!(dbg.contains("<redacted>"));
+
+        // Malformed bracketed IPv6 TCP targets are rejected.
+        assert_eq!(super::parse_tcp_target("tcp://[foo[bar]:80"), None);
+        assert_eq!(
+            super::parse_tcp_target("tcp://[::1]:5432"),
+            Some(("::1".into(), 5432))
+        );
     }
 
     /// A folder of its own under the system's temporary one, empty.

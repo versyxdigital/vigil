@@ -1,14 +1,28 @@
 <script setup lang="ts">
+import { computed } from "vue";
 import type { UsageBand } from "@/utilities/usage";
-import type { UsageInformation } from "@/interfaces/SystemInformation";
+import type { MemoryInformation } from "@/interfaces/SystemInformation";
 import { formatSize } from "@/utilities/format-size";
 
-defineProps<{
-  detail: UsageInformation;
+const props = defineProps<{
+  detail: MemoryInformation;
   band?: UsageBand;
   /** What is fitted, where that is known: "DDR4 · Corsair" for memory. */
   hardware?: string;
 }>();
+
+const swap = computed(() => {
+  const totalGib = props.detail.swap_total;
+  if (typeof totalGib !== "number" || !Number.isFinite(totalGib) || totalGib <= 0) return null;
+  const total = formatSize(totalGib, "GiB", 1);
+  const scale = { MiB: 1 / 1024, GiB: 1, TiB: 1024 }[total.unit];
+  const usedGib = props.detail.swap_used;
+  const used = typeof usedGib === "number" && Number.isFinite(usedGib) ? (usedGib / scale).toFixed(1) : "0.0";
+  const pct = typeof props.detail.swap_percent === "number" && Number.isFinite(props.detail.swap_percent)
+    ? `${props.detail.swap_percent.toFixed(1)}%`
+    : undefined;
+  return { used, total: total.value, unit: total.unit, pct };
+});
 </script>
 
 <template>
@@ -38,6 +52,10 @@ defineProps<{
     <div class="metric-row">
       <span class="row-label">TOTAL</span>
       <span class="row-value mono">{{ formatSize(detail.total).value }} <span class="row-unit">{{ formatSize(detail.total).unit }}</span></span>
+    </div>
+    <div v-if="swap" class="metric-row" :title="swap.pct ? `Swap utilisation: ${swap.pct}` : undefined">
+      <span class="row-label">SWAP</span>
+      <span class="row-value mono">{{ swap.used }} / {{ swap.total }} <span class="row-unit">{{ swap.unit }}</span></span>
     </div>
   </div>
 </template>

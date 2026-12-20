@@ -45,6 +45,18 @@ pub fn part_at(x: f32, y: f32, width: f32, bar: f32, controls: f32) -> Part {
     }
 }
 
+/// Hit-testing for the fixed-height horizontal HUD strip: everything left of
+/// ``controls`` drags the strip (no top vertical resize edge), while controls
+/// remain interactive.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn hud_part_at(x: f32, controls: f32) -> Part {
+    if x < controls {
+        Part::Bar
+    } else {
+        Part::Inside
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Part, part_at};
@@ -68,5 +80,13 @@ mod tests {
         assert_eq!(at(3.0, 2.0), Part::TopLeft);
         assert_eq!(at(415.0, 2.0), Part::TopRight);
         assert_eq!(at(400.0, 4.0), Part::Inside);
+    }
+
+    #[test]
+    fn hud_strip_drags_left_of_controls_and_keeps_buttons_interactive() {
+        assert_eq!(super::hud_part_at(0.0, 456.0), Part::Bar);
+        assert_eq!(super::hud_part_at(455.9, 456.0), Part::Bar);
+        assert_eq!(super::hud_part_at(456.0, 456.0), Part::Inside);
+        assert_eq!(super::hud_part_at(530.0, 456.0), Part::Inside);
     }
 }

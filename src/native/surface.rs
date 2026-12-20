@@ -214,7 +214,7 @@ impl Platform for Headless {
     // What a text field's Copy, Cut and Paste use.
     fn set_clipboard_text(&self, text: &str, clipboard: Clipboard) {
         if clipboard == Clipboard::DefaultClipboard {
-            clipboard::set(text);
+            let _ = clipboard::set(text);
         }
     }
 

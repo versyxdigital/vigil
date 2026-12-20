@@ -25,6 +25,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use super::view::{Job, Outcome, Request, Section, View, Work};
 use crate::config::{self, WindowKind, WindowLook, WindowPlace};
+use crate::desktop;
 use crate::frame;
 use crate::native::shell::{self, FIRST_OWN_TIMER, Make, Shell};
 use crate::native::surface;
@@ -154,6 +155,13 @@ fn raise(
         }
     });
     view.show_live(look.live);
+    let live = crate::tray::live_desktop_state();
+    view.show_desktop(
+        desktop::is_startup_enabled(),
+        live.tray_meter,
+        &live.hotkey,
+        live.hotkey_registered,
+    );
     let (report, finished) = std_mpsc::channel();
     let open = Rc::new(Open {
         shell: Shell::new(hwnd, surface),
@@ -218,6 +226,46 @@ impl Open {
                 unsafe { PostMessageW(self.shell.hwnd, WM_CLOSE, 0, 0) };
             }
             Request::Live(live) => crate::compact::set_live(live),
+            Request::StartWithWindows(on) => {
+                let result = desktop::set_startup_enabled(on).map(|()| {
+                    if on {
+                        "Vigil will start when you sign in."
+                    } else {
+                        "Removed from Windows startup."
+                    }
+                });
+                self.sync_desktop();
+                self.view.desktop_result(result, Instant::now());
+            }
+            Request::TrayMeter(on) => {
+                crate::tray::set_tray_meter(on);
+                self.sync_desktop();
+                self.view.desktop_result(
+                    Ok(if on {
+                        "Tray meter enabled."
+                    } else {
+                        "Tray logo restored."
+                    }),
+                    Instant::now(),
+                );
+            }
+            Request::Hotkey(chord) => {
+                let result = crate::tray::set_hotkey(&chord).map(|saved| {
+                    if saved.is_empty() {
+                        "Global hotkey disabled."
+                    } else {
+                        "Global hotkey updated."
+                    }
+                });
+                self.sync_desktop();
+                self.view.desktop_result(result, Instant::now());
+            }
+            Request::CopyDiagnostics => {
+                let markdown = self.panel.diagnostics_markdown();
+                let result = crate::native::clipboard::set(&markdown)
+                    .map(|()| "Diagnostics copied to clipboard.");
+                self.view.diagnostics_result(result, Instant::now());
+            }
             // The addresses are the layout's own; only web addresses go
             // to the browser all the same.
             Request::Link(address) => {
@@ -227,6 +275,18 @@ impl Open {
             }
             Request::Job(job) => self.start(job),
         }
+    }
+
+    /// Reflects the authoritative Windows startup and live tray desktop state
+    /// back into Settings.
+    fn sync_desktop(&self) {
+        let live = crate::tray::live_desktop_state();
+        self.view.show_desktop(
+            desktop::is_startup_enabled(),
+            live.tray_meter,
+            &live.hotkey,
+            live.hotkey_registered,
+        );
     }
 
     /// Starts a job. What only shows something is done here and now; what
@@ -264,6 +324,15 @@ impl Open {
                     let status = panel.server(action).await;
                     status
                         .map(|status| (Outcome::Status(Box::new(status)), false))
+                        .map_err(|refusal| refusal.message)
+                });
+                return;
+            }
+            Work::TestAlert(request) => {
+                self.wait(section, done, async move {
+                    let message = panel.test_alert(Some(request)).await;
+                    message
+                        .map(|message| (Outcome::Message(message), false))
                         .map_err(|refusal| refusal.message)
                 });
                 return;
@@ -472,14 +541,21 @@ mod tests {
             status,
             active_ws: Arc::new(AtomicUsize::new(2)),
             max_ws: Arc::new(AtomicUsize::new(20)),
+            sampler_json: Arc::new(crate::sampler::CachedJson::default()),
+            stats: Arc::new(crate::sampler::SamplerStats::default()),
+            alerts: Arc::new(crate::alerts::AlertEngine::new(
+                Default::default(),
+                Default::default(),
+                Default::default(),
+            )),
+            probes: Arc::new(crate::server::probes::ProbeRunner::new(
+                crate::server::probes_client().expect("probes client"),
+            )),
             started: Instant::now(),
         };
         let runtime = handle_rx.recv().expect("the runtime's handle");
 
-        let look = WindowLook {
-            dark: true,
-            live: true,
-        };
+        let look = WindowLook::default();
         let open_now = raise(&panel, &runtime, look, None, settings()).expect("the window opens");
         let hwnd = open_now.shell.hwnd;
         let scale = open_now.shell.scale();

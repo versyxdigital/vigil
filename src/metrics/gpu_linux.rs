@@ -1,19 +1,22 @@
-//! The graphics card on Linux, from what the kernel's graphics drivers
-//! publish about each card under ``/sys/class/drm/card*/device``:
+//! Graphics cards on Linux: DRM sysfs (``/sys/class/drm/card*/device``)
+//! merged with the optional NVIDIA NVML reader (``gpu_nvidia_linux.rs``).
 //!
-//! - ``gpu_busy_percent``: how busy it is
+//! DRM sysfs reads:
+//! - ``gpu_busy_percent``: how busy the card is
 //! - ``mem_info_vram_total`` and ``mem_info_vram_used``: its memory, bytes
 //! - ``hwmon/hwmon*/temp1_input``: its temperature, thousandths of a °C
 //!
-//! Today that is the ``amdgpu`` driver. Intel's drivers publish no figure
-//! for how busy the card is, and NVIDIA's own driver publishes nothing
-//! here at all (it has a library of its own instead), so machines with
-//! only those have no reading. Plain files, read each tick; no root.
+//! Today that covers AMD (``amdgpu``) cards directly via plain sysfs files
+//! (no root), while NVIDIA cards are polled on a dedicated background thread
+//! via ``dlopen("libnvidia-ml.so.1")`` (respecting kernel runtime suspend).
+//! Intel's kernel drivers publish no utilisation percentage here yet.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::gpu::memory;
+use super::gpu_nvidia_linux;
 use crate::snapshot::Gpu;
 
 const CARDS: &str = "/sys/class/drm";
@@ -22,73 +25,98 @@ const PCI_IDS: [&str; 2] = ["/usr/share/hwdata/pci.ids", "/usr/share/misc/pci.id
 
 pub struct Reader {
     cards: PathBuf,
-    /// The card last read and what it is called, so the name is looked
-    /// up once.
-    named: Option<(PathBuf, String)>,
+    /// Cached device names keyed by sysfs device path so ``pci.ids`` is
+    /// searched at most once per card.
+    named: HashMap<PathBuf, String>,
+    /// Optional NVIDIA NVML background reader (dormant on non-NVIDIA hosts).
+    nvidia: Option<gpu_nvidia_linux::Reader>,
 }
 
 impl Reader {
     pub fn new() -> Self {
-        Self::over(Path::new(CARDS))
+        Self {
+            cards: PathBuf::from(CARDS),
+            named: HashMap::new(),
+            nvidia: Some(gpu_nvidia_linux::Reader::start()),
+        }
     }
 
+    #[cfg(test)]
     fn over(cards: &Path) -> Self {
         Self {
             cards: cards.to_path_buf(),
-            named: None,
+            named: HashMap::new(),
+            nvidia: None,
         }
     }
 
-    /// The card with the most memory, of those that say how busy they
-    /// are.
-    pub fn read(&mut self) -> Option<Gpu> {
-        let (_, device, total) = fs::read_dir(&self.cards)
-            .ok()?
-            .flatten()
-            .filter_map(|entry| {
+    /// Every readable graphics card on Linux (DRM sysfs + optional NVML),
+    /// ordered by total video memory descending, then card number ascending.
+    pub fn read_all(&mut self) -> Vec<Gpu> {
+        let mut entries: Vec<(u64, u32, Gpu)> = Vec::new();
+
+        if let Ok(rd) = fs::read_dir(&self.cards) {
+            let drm_cards = rd.flatten().filter_map(|entry| {
                 let card = card_number(&entry.file_name().to_string_lossy())?;
-                Some((card, entry.path().join("device")))
-            })
-            .filter(|(_, device)| device.join("gpu_busy_percent").exists())
-            .map(|(card, device)| {
+                let device = entry.path().join("device");
+                if !device.join("gpu_busy_percent").exists() {
+                    return None;
+                }
                 let total = number(&device.join("mem_info_vram_total")).unwrap_or(0);
-                (card, device, total)
-            })
-            // The lowest-numbered card wins a tie (card2 before card10),
-            // whatever order the directory lists them in.
-            .min_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)))?;
-
-        let name = match &self.named {
-            Some((named, name)) if *named == device => name.clone(),
-            _ => {
-                let name = name_of(&device);
-                self.named = Some((device.clone(), name.clone()));
-                name
-            }
-        };
-
-        // A card the kernel has powered down (a laptop's second one) is
-        // left asleep: reading its figures would wake it.
-        let asleep = fs::read_to_string(device.join("power/runtime_status"))
-            .is_ok_and(|status| status.trim() == "suspended");
-        if asleep {
-            return Some(Gpu {
-                name,
-                usage: 0.0,
-                temp: 0.0,
-                mem: memory(total, 0),
+                Some((card, device, total))
             });
+
+            for (card, device, total) in drm_cards {
+                let name = self
+                    .named
+                    .entry(device.clone())
+                    .or_insert_with(|| name_of(&device))
+                    .clone();
+
+                // A card the kernel has powered down (a laptop's second one) is
+                // left asleep: reading its figures would wake it.
+                let asleep = fs::read_to_string(device.join("power/runtime_status"))
+                    .is_ok_and(|status| status.trim() == "suspended");
+                let gpu = if asleep {
+                    Gpu {
+                        name,
+                        usage: 0.0,
+                        temp: 0.0,
+                        mem: memory(total, 0),
+                    }
+                } else {
+                    let Some(busy) = number(&device.join("gpu_busy_percent")) else {
+                        continue;
+                    };
+                    Gpu {
+                        name,
+                        usage: busy.min(100) as f64,
+                        temp: temperature(&device).unwrap_or(0.0),
+                        mem: memory(
+                            total,
+                            number(&device.join("mem_info_vram_used")).unwrap_or(0),
+                        ),
+                    }
+                };
+                entries.push((total, card, gpu));
+            }
         }
 
-        Some(Gpu {
-            name,
-            usage: number(&device.join("gpu_busy_percent"))?.min(100) as f64,
-            temp: temperature(&device).unwrap_or(0.0),
-            mem: memory(
-                total,
-                number(&device.join("mem_info_vram_used")).unwrap_or(0),
-            ),
-        })
+        if let Some(nvidia) = &self.nvidia {
+            for (idx, gpu) in nvidia.read_all().into_iter().enumerate() {
+                let approx_bytes = (gpu.mem.total * (1024.0_f64.powi(3))) as u64;
+                entries.push((approx_bytes, u32::MAX / 2 + idx as u32, gpu));
+            }
+        }
+
+        entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        entries.into_iter().map(|(_, _, gpu)| gpu).collect()
+    }
+
+    /// The card with the most memory, of those that say how busy they are.
+    #[cfg(test)]
+    pub fn read(&mut self) -> Option<Gpu> {
+        self.read_all().into_iter().next()
     }
 }
 
@@ -269,6 +297,10 @@ mod tests {
         let cards = Cards::new("most");
         cards.card("card0", 5, 2, 1);
         cards.card("card1", 80, 12, 6);
+        let all = Reader::over(cards.path()).read_all();
+        assert_eq!(all.len(), 2);
+        assert_eq!((all[0].usage, all[0].mem.total), (80.0, 12.0));
+        assert_eq!((all[1].usage, all[1].mem.total), (5.0, 2.0));
         let gpu = Reader::over(cards.path()).read().expect("a card");
         assert_eq!((gpu.usage, gpu.mem.total), (80.0, 12.0));
     }

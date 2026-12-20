@@ -3,7 +3,8 @@ import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } 
 import { useControlStore } from "@/stores/control";
 import { useDocumentTitle } from "@/composables/useDocumentTitle";
 import SectionHeader from "@/components/SectionHeader.vue";
-import type { Probe, Settings } from "@/interfaces/Control";
+import type { AlertSettings, Probe, Settings, TempThresholds } from "@/interfaces/Control";
+import type { UsageMetric, WarningThresholds } from "@/utilities/usage";
 
 useDocumentTitle("Settings");
 
@@ -16,8 +17,35 @@ const POLL_MS = 2000;
 const LOOPBACK = ["localhost", "127.0.0.1", "::1"];
 const EVERYWHERE = "0.0.0.0";
 const LOG_LEVELS = ["DEBUG", "INFO", "WARNING", "ERROR"];
+const WEBHOOK_FORMATS = [
+  { id: "auto", label: "Auto" },
+  { id: "generic", label: "Generic JSON" },
+  { id: "ntfy", label: "ntfy" },
+  { id: "discord", label: "Discord" },
+  { id: "slack", label: "Slack" },
+] as const;
 
-type Section = "server" | "connections" | "logs" | "checks" | "about";
+const DEFAULT_USAGE_THRESHOLDS: Record<UsageMetric, WarningThresholds> = {
+  cpu: { warning: 80, critical: 95 },
+  gpu: { warning: 85, critical: 95 },
+  memory: { warning: 80, critical: 95 },
+  disk: { warning: 80, critical: 95 },
+};
+const DEFAULT_TEMP_THRESHOLDS: TempThresholds = {
+  cpu: { warning: 75, critical: 90 },
+  gpu: { warning: 80, critical: 92 },
+  disk: { warning: 55, critical: 65 },
+};
+const DEFAULT_ALERTS: AlertSettings = {
+  enabled: true,
+  desktop_notifications: true,
+  sustain_seconds: 10,
+  cooldown_seconds: 300,
+  webhook_url: "",
+  webhook_format: "auto",
+};
+
+type Section = "server" | "auth" | "connections" | "logs" | "checks" | "thresholds" | "alerts" | "about";
 type Note = { kind: "ok" | "error"; text: string };
 
 const notes = reactive<Partial<Record<Section, Note>>>({});
@@ -132,6 +160,66 @@ function serverAction(action: "start" | "stop" | "restart") {
 
 function openInBrowser() {
   return run("server", "", () => control.open("browser"));
+}
+
+/* ---------- Public API token ---------- */
+
+const MAX_API_TOKEN_LEN = 256;
+const authForm = reactive({ token: "", reveal: false });
+
+function fillAuthForm() {
+  authForm.token = control.settings?.api_token ?? "";
+}
+
+const apiTokenSet = computed(() => (control.settings?.api_token ?? "").length > 0);
+
+const authChanges = computed<Partial<Settings>>(() => {
+  const saved = control.settings?.api_token ?? "";
+  const trimmed = authForm.token.trim();
+  return trimmed !== saved ? { api_token: trimmed } : {};
+});
+
+const authProblem = computed(() => {
+  const trimmed = authForm.token.trim();
+  if (trimmed.length > MAX_API_TOKEN_LEN) {
+    return "The API token can't be longer than 256 characters.";
+  }
+  // RFC 6265 cookie-octet: printable ASCII 0x21..=0x7E excluding ", comma, ;, \.
+  if (trimmed.length > 0 && !/^[\x21\x23-\x2B\x2D-\x3A\x3C-\x5B\x5D-\x7E]+$/.test(trimmed)) {
+    return "Use printable ASCII without spaces, quotes, commas, semicolons or backslashes.";
+  }
+  return "";
+});
+
+const authDirty = computed(() => Object.keys(authChanges.value).length > 0);
+
+function generateApiToken() {
+  const bytes = new Uint8Array(24);
+  crypto.getRandomValues(bytes);
+  const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+  let out = "";
+  for (const b of bytes) out += chars[b % chars.length];
+  authForm.token = out;
+  authForm.reveal = true;
+}
+
+function saveAuth() {
+  const cleared = (authChanges.value.api_token ?? "") === "";
+  return run(
+    "auth",
+    cleared ? "Token cleared. Public endpoints are now open." : "Token saved and active.",
+    async () => {
+      await control.save(authChanges.value);
+      fillAuthForm();
+    },
+  );
+}
+
+function clearAuth() {
+  return run("auth", "Token cleared. Public endpoints are now open.", async () => {
+    await control.save({ api_token: "" });
+    fillAuthForm();
+  });
 }
 
 /* ---------- Connections ---------- */
@@ -255,11 +343,28 @@ const checksChanges = computed<Partial<Settings>>(() => {
   if (checksForm.timeout !== saved.probe_timeout) changes.probe_timeout = checksForm.timeout;
   return changes;
 });
+function isProbeAddress(url: string): boolean {
+  const trimmed = url.trim();
+  if (/^https?:\/\//i.test(trimmed)) return true;
+  if (!/^tcp:\/\//i.test(trimmed)) return false;
+  const rest = trimmed.slice(6);
+  if (!rest || /[/?#@\s]/.test(rest)) return false;
+  const v6 = /^\[([0-9a-fA-F:.]+)\]:(\d+)$/.exec(rest);
+  if (v6) {
+    const port = Number(v6[2]);
+    return v6[1].includes(":") && Number.isInteger(port) && port >= 1 && port <= 65535;
+  }
+  const hostPort = /^([^:[\]]+):(\d+)$/.exec(rest);
+  if (!hostPort) return false;
+  const port = Number(hostPort[2]);
+  return Number.isInteger(port) && port >= 1 && port <= 65535;
+}
+
 const checksProblem = computed(() => {
   for (const probe of checksForm.probes) {
     if (!probe.name.trim()) return "Every check needs a name.";
-    if (!/^https?:\/\//i.test(probe.url.trim()))
-      return "Every address must start with http:// or https://.";
+    if (!isProbeAddress(probe.url))
+      return "Every address must start with http://, https:// or tcp://host:port.";
   }
   if (!(checksForm.timeout >= 0.1 && checksForm.timeout <= 120))
     return "The timeout must be between 0.1 and 120 seconds.";
@@ -278,6 +383,216 @@ function saveChecks() {
   });
 }
 
+/* ---------- Thresholds ---------- */
+
+const thresholdsForm = reactive({
+  usage: {
+    cpu: { ...DEFAULT_USAGE_THRESHOLDS.cpu },
+    gpu: { ...DEFAULT_USAGE_THRESHOLDS.gpu },
+    memory: { ...DEFAULT_USAGE_THRESHOLDS.memory },
+    disk: { ...DEFAULT_USAGE_THRESHOLDS.disk },
+  },
+  temp: {
+    cpu: { ...DEFAULT_TEMP_THRESHOLDS.cpu },
+    gpu: { ...DEFAULT_TEMP_THRESHOLDS.gpu },
+    disk: { ...DEFAULT_TEMP_THRESHOLDS.disk },
+  },
+});
+
+function savedUsage(): Record<UsageMetric, WarningThresholds> {
+  const src = control.settings?.usage_thresholds;
+  return {
+    cpu: { ...(src?.cpu ?? DEFAULT_USAGE_THRESHOLDS.cpu) },
+    gpu: { ...(src?.gpu ?? DEFAULT_USAGE_THRESHOLDS.gpu) },
+    memory: { ...(src?.memory ?? DEFAULT_USAGE_THRESHOLDS.memory) },
+    disk: { ...(src?.disk ?? DEFAULT_USAGE_THRESHOLDS.disk) },
+  };
+}
+
+function savedTemp(): TempThresholds {
+  const src = control.settings?.temp_thresholds;
+  return {
+    cpu: { ...(src?.cpu ?? DEFAULT_TEMP_THRESHOLDS.cpu) },
+    gpu: { ...(src?.gpu ?? DEFAULT_TEMP_THRESHOLDS.gpu) },
+    disk: { ...(src?.disk ?? DEFAULT_TEMP_THRESHOLDS.disk) },
+  };
+}
+
+function fillThresholdsForm() {
+  const u = savedUsage();
+  const t = savedTemp();
+  thresholdsForm.usage.cpu = u.cpu;
+  thresholdsForm.usage.gpu = u.gpu;
+  thresholdsForm.usage.memory = u.memory;
+  thresholdsForm.usage.disk = u.disk;
+  thresholdsForm.temp.cpu = t.cpu;
+  thresholdsForm.temp.gpu = t.gpu;
+  thresholdsForm.temp.disk = t.disk;
+}
+
+function resetThresholdsToDefaults() {
+  thresholdsForm.usage.cpu = { ...DEFAULT_USAGE_THRESHOLDS.cpu };
+  thresholdsForm.usage.gpu = { ...DEFAULT_USAGE_THRESHOLDS.gpu };
+  thresholdsForm.usage.memory = { ...DEFAULT_USAGE_THRESHOLDS.memory };
+  thresholdsForm.usage.disk = { ...DEFAULT_USAGE_THRESHOLDS.disk };
+  thresholdsForm.temp.cpu = { ...DEFAULT_TEMP_THRESHOLDS.cpu };
+  thresholdsForm.temp.gpu = { ...DEFAULT_TEMP_THRESHOLDS.gpu };
+  thresholdsForm.temp.disk = { ...DEFAULT_TEMP_THRESHOLDS.disk };
+}
+
+function validPair(pair: WarningThresholds, max: number) {
+  return (
+    Number.isFinite(pair.warning) &&
+    Number.isFinite(pair.critical) &&
+    pair.warning > 0 &&
+    pair.warning < pair.critical &&
+    pair.critical <= max
+  );
+}
+
+function samePair(a: WarningThresholds, b: WarningThresholds) {
+  return a.warning === b.warning && a.critical === b.critical;
+}
+
+const thresholdsChanges = computed<Partial<Settings>>(() => {
+  const changes: Partial<Settings> = {};
+  if (!control.settings) return changes;
+  const su = savedUsage();
+  if (
+    !samePair(thresholdsForm.usage.cpu, su.cpu) ||
+    !samePair(thresholdsForm.usage.gpu, su.gpu) ||
+    !samePair(thresholdsForm.usage.memory, su.memory) ||
+    !samePair(thresholdsForm.usage.disk, su.disk)
+  ) {
+    changes.usage_thresholds = {
+      cpu: { ...thresholdsForm.usage.cpu },
+      gpu: { ...thresholdsForm.usage.gpu },
+      memory: { ...thresholdsForm.usage.memory },
+      disk: { ...thresholdsForm.usage.disk },
+    };
+  }
+  const st = savedTemp();
+  if (
+    !samePair(thresholdsForm.temp.cpu, st.cpu) ||
+    !samePair(thresholdsForm.temp.gpu, st.gpu) ||
+    !samePair(thresholdsForm.temp.disk, st.disk)
+  ) {
+    changes.temp_thresholds = {
+      cpu: { ...thresholdsForm.temp.cpu },
+      gpu: { ...thresholdsForm.temp.gpu },
+      disk: { ...thresholdsForm.temp.disk },
+    };
+  }
+  return changes;
+});
+
+const thresholdsProblem = computed(() => {
+  const u = thresholdsForm.usage;
+  if (
+    !validPair(u.cpu, 100) ||
+    !validPair(u.gpu, 100) ||
+    !validPair(u.memory, 100) ||
+    !validPair(u.disk, 100)
+  ) {
+    return "Utilisation warning must be above 0%, below critical, and at most 100%.";
+  }
+  const t = thresholdsForm.temp;
+  if (!validPair(t.cpu, 150) || !validPair(t.gpu, 150) || !validPair(t.disk, 150)) {
+    return "Temperature warning must be above 0 °C, below critical, and at most 150 °C.";
+  }
+  return "";
+});
+
+const thresholdsDirty = computed(() => Object.keys(thresholdsChanges.value).length > 0);
+
+function saveThresholds() {
+  return run("thresholds", "Saved.", async () => {
+    await control.save(thresholdsChanges.value);
+    fillThresholdsForm();
+  });
+}
+
+/* ---------- Alerts ---------- */
+
+const alertsForm = reactive<AlertSettings>({ ...DEFAULT_ALERTS });
+
+function savedAlerts(): AlertSettings {
+  return { ...DEFAULT_ALERTS, ...(control.settings?.alerts ?? {}) };
+}
+
+function fillAlertsForm() {
+  Object.assign(alertsForm, savedAlerts());
+}
+
+const alertsChanges = computed<Partial<Settings>>(() => {
+  const saved = savedAlerts();
+  const diff: Partial<AlertSettings> = {};
+  if (alertsForm.enabled !== saved.enabled) diff.enabled = alertsForm.enabled;
+  if (alertsForm.desktop_notifications !== saved.desktop_notifications) {
+    diff.desktop_notifications = alertsForm.desktop_notifications;
+  }
+  if (alertsForm.sustain_seconds !== saved.sustain_seconds) {
+    diff.sustain_seconds = alertsForm.sustain_seconds;
+  }
+  if (alertsForm.cooldown_seconds !== saved.cooldown_seconds) {
+    diff.cooldown_seconds = alertsForm.cooldown_seconds;
+  }
+  const url = alertsForm.webhook_url.trim();
+  if (url !== saved.webhook_url) diff.webhook_url = url;
+  if (alertsForm.webhook_format !== saved.webhook_format) {
+    diff.webhook_format = alertsForm.webhook_format;
+  }
+  return Object.keys(diff).length > 0 ? { alerts: diff as AlertSettings } : {};
+});
+
+const alertsProblem = computed(() => {
+  if (
+    !Number.isInteger(alertsForm.sustain_seconds) ||
+    alertsForm.sustain_seconds < 1 ||
+    alertsForm.sustain_seconds > 3600
+  ) {
+    return "The sustain window must be between 1 and 3600 seconds.";
+  }
+  if (
+    !Number.isInteger(alertsForm.cooldown_seconds) ||
+    alertsForm.cooldown_seconds < 0 ||
+    alertsForm.cooldown_seconds > 86400
+  ) {
+    return "The cooldown must be between 0 and 86400 seconds.";
+  }
+  const url = alertsForm.webhook_url.trim();
+  if (url !== "" && !/^https?:\/\//i.test(url)) {
+    return "The webhook address must start with http:// or https://.";
+  }
+  return "";
+});
+
+const alertsDirty = computed(() => Object.keys(alertsChanges.value).length > 0);
+
+function saveAlerts() {
+  return run("alerts", "Saved.", async () => {
+    await control.save(alertsChanges.value);
+    fillAlertsForm();
+  });
+}
+
+async function sendTestAlert() {
+  if (busy.alerts || alertsProblem.value) return;
+  busy.alerts = true;
+  try {
+    const message = await control.testAlert({
+      desktop_notifications: alertsForm.desktop_notifications,
+      webhook_url: alertsForm.webhook_url.trim(),
+      webhook_format: alertsForm.webhook_format,
+    });
+    if (!unmounted) say("alerts", "ok", message);
+  } catch (error) {
+    if (!unmounted) say("alerts", "error", error instanceof Error ? error.message : String(error));
+  } finally {
+    if (!unmounted) busy.alerts = false;
+  }
+}
+
 /* ---------- About ---------- */
 
 const confirmingQuit = ref(false);
@@ -291,6 +606,24 @@ const uptime = computed(() => {
   if (hours > 0) return `${hours}h ${minutes}m`;
   if (minutes > 0) return `${minutes}m`;
   return "Less than a minute";
+});
+
+const footprintText = computed(() => {
+  const fp = status.value?.footprint;
+  if (!fp) return "—";
+  const avg =
+    Number.isFinite(fp.avg_tick_ms) && fp.avg_tick_ms > 0
+      ? fp.avg_tick_ms
+      : Number.isFinite(fp.last_tick_ms) && fp.last_tick_ms > 0
+        ? fp.last_tick_ms
+        : 0;
+  const rss = Number.isFinite(fp.rss_mib) && fp.rss_mib > 0 ? fp.rss_mib : 0;
+  const cpu = Number.isFinite(fp.cpu_percent) && fp.cpu_percent >= 0 ? fp.cpu_percent : 0;
+  if (avg === 0 && rss === 0) return "—";
+  if (rss > 0) {
+    return `${avg.toFixed(1)} ms tick · ${rss.toFixed(1)} MiB RAM · ${cpu.toFixed(2)}% CPU`;
+  }
+  return `${avg.toFixed(1)} ms tick`;
 });
 
 function openSettingsFile() {
@@ -313,8 +646,11 @@ async function loadInitial() {
   await Promise.all([control.refreshStatus(), control.loadSettings(), control.pollLogs()]);
   if (unmounted) return;
   fillServerForm();
+  fillAuthForm();
   fillConnectionsForm();
   fillChecksForm();
+  fillThresholdsForm();
+  fillAlertsForm();
   ready.value = true;
   lost.value = false;
   nextTick(scrollToEnd);
@@ -550,6 +886,100 @@ watch(
                     a different one here.
                   </div>
                 </form>
+
+                <hr class="s-rule" />
+
+                <form class="s-form" novalidate @submit.prevent="!authProblem && authDirty && saveAuth()">
+                  <div class="s-field">
+                    <div class="d-flex align-items-center justify-content-between gap-2 mb-1">
+                      <label class="s-label mb-0" for="settings-api-token">
+                        Public API token
+                      </label>
+                      <span
+                        class="state-pill state-pill-compact"
+                        :class="apiTokenSet ? 'state-on' : 'state-off'"
+                      >
+                        <span class="state-dot"></span>
+                        {{ apiTokenSet ? "Protected" : "Open" }}
+                      </span>
+                    </div>
+                    <div class="token-row">
+                      <input
+                        id="settings-api-token"
+                        v-model="authForm.token"
+                        :type="authForm.reveal ? 'text' : 'password'"
+                        class="s-input mono"
+                        placeholder="Leave blank for open access"
+                        spellcheck="false"
+                        autocomplete="new-password"
+                        :aria-invalid="!!authProblem"
+                      />
+                      <button
+                        type="button"
+                        class="s-btn s-btn-quiet"
+                        :title="authForm.reveal ? 'Hide token' : 'Show token'"
+                        @click="authForm.reveal = !authForm.reveal"
+                      >
+                        <font-awesome-icon
+                          :icon="authForm.reveal ? 'fa-solid fa-eye-slash' : 'fa-solid fa-eye'"
+                        />
+                      </button>
+                      <button
+                        type="button"
+                        class="s-btn"
+                        :disabled="busy.auth"
+                        title="Generate a random token"
+                        @click="generateApiToken"
+                      >
+                        <font-awesome-icon icon="fa-solid fa-key" /> Generate
+                      </button>
+                    </div>
+                    <div class="field-help">
+                      Optional read-only token for public endpoints (<code>/system</code>,
+                      <code>/metrics</code>, <code>/probes</code>, <code>/events</code> and
+                      WebSockets). Local windows stay unaffected.
+                    </div>
+                  </div>
+                  <div class="s-actions">
+                    <button
+                      type="submit"
+                      class="s-btn s-btn-primary"
+                      :disabled="!authDirty || !!authProblem || busy.auth"
+                    >
+                      Save
+                    </button>
+                    <button
+                      v-if="authDirty"
+                      type="button"
+                      class="s-btn s-btn-quiet"
+                      :disabled="busy.auth"
+                      @click="fillAuthForm"
+                    >
+                      Discard
+                    </button>
+                    <button
+                      v-if="apiTokenSet"
+                      type="button"
+                      class="s-btn s-btn-danger"
+                      :disabled="busy.auth"
+                      @click="clearAuth"
+                    >
+                      Clear
+                    </button>
+                    <span
+                      v-if="notes.auth"
+                      class="s-note"
+                      :class="`s-note-${notes.auth.kind}`"
+                      role="status"
+                    >
+                      {{ notes.auth.text }}
+                    </span>
+                    <span v-else-if="authProblem" class="s-note s-note-error">
+                      {{ authProblem }}
+                    </span>
+                    <span v-else class="s-note">Applied live without restarting the server.</span>
+                  </div>
+                </form>
               </div>
             </div>
           </div>
@@ -745,6 +1175,378 @@ watch(
         </div>
       </section>
 
+      <!-- Thresholds & Alerts -->
+      <section class="page-section">
+        <div class="row g-2">
+          <!-- Thresholds -->
+          <div class="col-sm-12 col-lg-6 d-flex">
+            <div class="card panel-card flex-fill">
+              <SectionHeader
+                title="Thresholds"
+                subtitle="Warning and critical bands for gauges and alerts"
+                icon="fa-solid fa-sliders"
+              />
+              <div class="panel-body">
+                <form
+                  class="s-form"
+                  novalidate
+                  @submit.prevent="!thresholdsProblem && thresholdsDirty && saveThresholds()"
+                >
+                  <div class="threshold-grid">
+                    <div class="eyebrow">Utilisation (%)</div>
+                    <div class="eyebrow">Warning</div>
+                    <div class="eyebrow">Critical</div>
+
+                    <label class="threshold-label" for="u-cpu-w">CPU</label>
+                    <input
+                      id="u-cpu-w"
+                      v-model.number="thresholdsForm.usage.cpu.warning"
+                      type="number"
+                      class="s-input mono"
+                      min="0.1"
+                      max="100"
+                      step="any"
+                    />
+                    <input
+                      id="u-cpu-c"
+                      v-model.number="thresholdsForm.usage.cpu.critical"
+                      type="number"
+                      class="s-input mono"
+                      min="0.1"
+                      max="100"
+                      step="any"
+                    />
+
+                    <label class="threshold-label" for="u-gpu-w">GPU</label>
+                    <input
+                      id="u-gpu-w"
+                      v-model.number="thresholdsForm.usage.gpu.warning"
+                      type="number"
+                      class="s-input mono"
+                      min="0.1"
+                      max="100"
+                      step="any"
+                    />
+                    <input
+                      id="u-gpu-c"
+                      v-model.number="thresholdsForm.usage.gpu.critical"
+                      type="number"
+                      class="s-input mono"
+                      min="0.1"
+                      max="100"
+                      step="any"
+                    />
+
+                    <label class="threshold-label" for="u-mem-w">Memory</label>
+                    <input
+                      id="u-mem-w"
+                      v-model.number="thresholdsForm.usage.memory.warning"
+                      type="number"
+                      class="s-input mono"
+                      min="0.1"
+                      max="100"
+                      step="any"
+                    />
+                    <input
+                      id="u-mem-c"
+                      v-model.number="thresholdsForm.usage.memory.critical"
+                      type="number"
+                      class="s-input mono"
+                      min="0.1"
+                      max="100"
+                      step="any"
+                    />
+
+                    <label class="threshold-label" for="u-disk-w">Disk</label>
+                    <input
+                      id="u-disk-w"
+                      v-model.number="thresholdsForm.usage.disk.warning"
+                      type="number"
+                      class="s-input mono"
+                      min="0.1"
+                      max="100"
+                      step="any"
+                    />
+                    <input
+                      id="u-disk-c"
+                      v-model.number="thresholdsForm.usage.disk.critical"
+                      type="number"
+                      class="s-input mono"
+                      min="0.1"
+                      max="100"
+                      step="any"
+                    />
+                  </div>
+
+                  <hr class="s-rule my-1" />
+
+                  <div class="threshold-grid">
+                    <div class="eyebrow">Temperature (°C)</div>
+                    <div class="eyebrow">Warning</div>
+                    <div class="eyebrow">Critical</div>
+
+                    <label class="threshold-label" for="t-cpu-w">CPU</label>
+                    <input
+                      id="t-cpu-w"
+                      v-model.number="thresholdsForm.temp.cpu.warning"
+                      type="number"
+                      class="s-input mono"
+                      min="0.1"
+                      max="150"
+                      step="any"
+                    />
+                    <input
+                      id="t-cpu-c"
+                      v-model.number="thresholdsForm.temp.cpu.critical"
+                      type="number"
+                      class="s-input mono"
+                      min="0.1"
+                      max="150"
+                      step="any"
+                    />
+
+                    <label class="threshold-label" for="t-gpu-w">GPU</label>
+                    <input
+                      id="t-gpu-w"
+                      v-model.number="thresholdsForm.temp.gpu.warning"
+                      type="number"
+                      class="s-input mono"
+                      min="0.1"
+                      max="150"
+                      step="any"
+                    />
+                    <input
+                      id="t-gpu-c"
+                      v-model.number="thresholdsForm.temp.gpu.critical"
+                      type="number"
+                      class="s-input mono"
+                      min="0.1"
+                      max="150"
+                      step="any"
+                    />
+
+                    <label class="threshold-label" for="t-disk-w">Drive</label>
+                    <input
+                      id="t-disk-w"
+                      v-model.number="thresholdsForm.temp.disk.warning"
+                      type="number"
+                      class="s-input mono"
+                      min="0.1"
+                      max="150"
+                      step="any"
+                    />
+                    <input
+                      id="t-disk-c"
+                      v-model.number="thresholdsForm.temp.disk.critical"
+                      type="number"
+                      class="s-input mono"
+                      min="0.1"
+                      max="150"
+                      step="any"
+                    />
+                  </div>
+
+                  <div class="s-actions">
+                    <button
+                      type="submit"
+                      class="s-btn s-btn-primary"
+                      :disabled="!thresholdsDirty || !!thresholdsProblem || busy.thresholds"
+                    >
+                      Save
+                    </button>
+                    <button
+                      v-if="thresholdsDirty"
+                      type="button"
+                      class="s-btn s-btn-quiet"
+                      :disabled="busy.thresholds"
+                      @click="fillThresholdsForm"
+                    >
+                      Discard
+                    </button>
+                    <button
+                      type="button"
+                      class="s-btn s-btn-quiet"
+                      :disabled="busy.thresholds"
+                      @click="resetThresholdsToDefaults"
+                    >
+                      Defaults
+                    </button>
+                    <span
+                      v-if="notes.thresholds"
+                      class="s-note"
+                      :class="`s-note-${notes.thresholds.kind}`"
+                      role="status"
+                    >
+                      {{ notes.thresholds.text }}
+                    </span>
+                    <span
+                      v-else-if="thresholdsProblem"
+                      class="s-note s-note-error"
+                    >
+                      {{ thresholdsProblem }}
+                    </span>
+                    <span v-else class="s-note">Shared by colours and alerts.</span>
+                  </div>
+                </form>
+              </div>
+            </div>
+          </div>
+
+          <!-- Alerts & Notifications -->
+          <div class="col-sm-12 col-lg-6 d-flex">
+            <div class="card panel-card flex-fill">
+              <SectionHeader
+                title="Alerts & Notifications"
+                subtitle="Sustained breach detection, tray alerts and webhooks"
+                icon="fa-solid fa-bell"
+              >
+                <template #right>
+                  <span
+                    class="state-pill"
+                    :class="alertsForm.enabled ? 'state-on' : 'state-off'"
+                  >
+                    <span class="state-dot"></span>
+                    {{ alertsForm.enabled ? "On" : "Off" }}
+                  </span>
+                </template>
+              </SectionHeader>
+              <div class="panel-body">
+                <form
+                  class="s-form"
+                  novalidate
+                  @submit.prevent="!alertsProblem && alertsDirty && saveAlerts()"
+                >
+                  <div class="alert-toggles">
+                    <label class="s-switch">
+                      <input
+                        v-model="alertsForm.enabled"
+                        type="checkbox"
+                        class="form-check-input"
+                      />
+                      <span>Enable sustained alerts</span>
+                    </label>
+                    <label class="s-switch">
+                      <input
+                        v-model="alertsForm.desktop_notifications"
+                        type="checkbox"
+                        class="form-check-input"
+                      />
+                      <span>Desktop alerts (Windows tray)</span>
+                    </label>
+                  </div>
+
+                  <div class="s-pair">
+                    <div class="s-field">
+                      <label class="s-label" for="alerts-sustain">Sustain for</label>
+                      <div class="s-suffixed">
+                        <input
+                          id="alerts-sustain"
+                          v-model.number="alertsForm.sustain_seconds"
+                          type="number"
+                          class="s-input mono"
+                          min="1"
+                          max="3600"
+                          step="1"
+                        />
+                        <span>seconds</span>
+                      </div>
+                      <div class="field-help">Continuous breach before alerting.</div>
+                    </div>
+                    <div class="s-field">
+                      <label class="s-label" for="alerts-cooldown">Cooldown</label>
+                      <div class="s-suffixed">
+                        <input
+                          id="alerts-cooldown"
+                          v-model.number="alertsForm.cooldown_seconds"
+                          type="number"
+                          class="s-input mono"
+                          min="0"
+                          max="86400"
+                          step="1"
+                        />
+                        <span>seconds</span>
+                      </div>
+                      <div class="field-help">Minimum gap between repeat alerts.</div>
+                    </div>
+                  </div>
+
+                  <div class="s-field">
+                    <label class="s-label" for="alerts-webhook">Webhook URL</label>
+                    <input
+                      id="alerts-webhook"
+                      v-model="alertsForm.webhook_url"
+                      type="url"
+                      class="s-input mono"
+                      placeholder="https://ntfy.sh/vigil-alerts (optional)"
+                      spellcheck="false"
+                      autocomplete="off"
+                    />
+                    <div class="field-help">
+                      Supports ntfy, Discord, Slack, or generic JSON POST.
+                    </div>
+                  </div>
+
+                  <div class="s-field s-field-narrow">
+                    <label class="s-label" for="alerts-format">Webhook format</label>
+                    <select
+                      id="alerts-format"
+                      v-model="alertsForm.webhook_format"
+                      class="s-input s-select"
+                    >
+                      <option
+                        v-for="fmt in WEBHOOK_FORMATS"
+                        :key="fmt.id"
+                        :value="fmt.id"
+                      >
+                        {{ fmt.label }}
+                      </option>
+                    </select>
+                  </div>
+
+                  <div class="s-actions">
+                    <button
+                      type="submit"
+                      class="s-btn s-btn-primary"
+                      :disabled="!alertsDirty || !!alertsProblem || busy.alerts"
+                    >
+                      Save
+                    </button>
+                    <button
+                      v-if="alertsDirty"
+                      type="button"
+                      class="s-btn s-btn-quiet"
+                      :disabled="busy.alerts"
+                      @click="fillAlertsForm"
+                    >
+                      Discard
+                    </button>
+                    <button
+                      type="button"
+                      class="s-btn"
+                      :disabled="busy.alerts || !!alertsProblem"
+                      @click="sendTestAlert"
+                    >
+                      <font-awesome-icon icon="fa-solid fa-bell" /> Send test
+                    </button>
+                    <span
+                      v-if="notes.alerts"
+                      class="s-note"
+                      :class="`s-note-${notes.alerts.kind}`"
+                      role="status"
+                    >
+                      {{ notes.alerts.text }}
+                    </span>
+                    <span v-else-if="alertsProblem" class="s-note s-note-error">
+                      {{ alertsProblem }}
+                    </span>
+                  </div>
+                </form>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
       <section class="page-section">
         <div class="row g-2">
           <!-- Service checks -->
@@ -775,9 +1577,9 @@ watch(
                     />
                     <input
                       v-model="probe.url"
-                      type="url"
+                      type="text"
                       class="s-input mono check-url"
-                      placeholder="https://example.com/health"
+                      placeholder="https://... or tcp://host:port"
                       :aria-label="`Address of check ${index + 1}`"
                       spellcheck="false"
                     />
@@ -861,6 +1663,8 @@ watch(
                   <dd class="mono">{{ status.version }}</dd>
                   <dt>Running for</dt>
                   <dd>{{ uptime }}</dd>
+                  <dt>Footprint</dt>
+                  <dd class="mono">{{ footprintText }}</dd>
                   <dt>Settings file</dt>
                   <dd>
                     <span class="mono path">{{ status.paths.settings }}</span>
@@ -998,6 +1802,19 @@ watch(
 .state-on { color: var(--status-ok); }
 .state-off { color: var(--text-muted); }
 .state-failed { color: var(--status-crit); }
+.state-pill-compact {
+  padding: 0.18rem 0.6rem;
+  font-size: 0.65rem;
+}
+.token-row {
+  display: flex;
+  gap: 0.45rem;
+  align-items: center;
+}
+.token-row .s-input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
 
 /* ---------- Text ---------- */
 .eyebrow,
@@ -1262,6 +2079,25 @@ code {
 .log-debug,
 .log-trace { color: var(--text-dim); }
 .log-empty { color: var(--text-dim); }
+
+/* ---------- Thresholds & Alerts ---------- */
+.threshold-grid {
+  display: grid;
+  grid-template-columns: 7.5rem minmax(4.5rem, 6.5rem) minmax(4.5rem, 6.5rem);
+  gap: 0.4rem 0.6rem;
+  align-items: center;
+}
+.threshold-label {
+  font-size: var(--fs-body);
+  font-weight: 500;
+  color: var(--s-text-2);
+  margin: 0;
+}
+.alert-toggles {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.9rem 1.25rem;
+}
 
 /* ---------- Service checks ---------- */
 .check-row {

@@ -4,12 +4,33 @@ import { ref, computed, onMounted, onUnmounted, watch } from "vue";
 import { useResizeObserver } from "@/utilities/resize-observer";
 import { formatRate } from "@/utilities/format-rate";
 import { easeToward, frameLoop, type FrameLoop } from "@/utilities/frame-loop";
+import {
+  decimatePoints,
+  pushOrUpdateSample,
+  renderMinStepMs,
+  sampleIntervalMs,
+  seedSeries,
+  tickFormatSpec,
+  tickStepMs,
+} from "@/utilities/chart-window";
 import type { RealtimeDataPoint } from "@/interfaces/ChartRegistry";
 
-const props = defineProps<{
-  rx: number;
-  tx: number;
-}>();
+const props = withDefaults(
+  defineProps<{
+    rx: number;
+    tx: number;
+    windowMs?: number;
+    initialRx?: RealtimeDataPoint[];
+    initialTx?: RealtimeDataPoint[];
+    getInitialRx?: () => RealtimeDataPoint[];
+    getInitialTx?: () => RealtimeDataPoint[];
+    seedVersion?: number;
+  }>(),
+  {
+    windowMs: 30_000,
+    seedVersion: 0,
+  },
+);
 
 const RX_TONE = "var(--accent-ink)";
 const TX_TONE = "var(--accent-compare)";
@@ -27,9 +48,6 @@ const svgRef = ref<SVGSVGElement | null>(null);
 const { resizeRef, resizeState } = useResizeObserver();
 
 const uid = `net-${Math.random().toString(36).slice(2, 9)}`;
-
-const SAMPLE_MS = 500;
-const WINDOW_MS = 30_000;
 
 let sampleTimerId: number | null = null;
 let mountFrameId: number | null = null;
@@ -54,8 +72,11 @@ const draw = () => {
   if (unmounted || !svgRef.value) return;
   const svg = d3.select(svgRef.value);
   svg.selectAll("*").remove();
-  rxData = [];
-  txData = [];
+  const windowMs = Math.max(5_000, props.windowMs ?? 30_000);
+  const sampleMs = sampleIntervalMs(windowMs);
+  const seededAt = Date.now();
+  rxData = seedSeries(props.getInitialRx?.() ?? props.initialRx, seededAt, windowMs, sampleMs);
+  txData = seedSeries(props.getInitialTx?.() ?? props.initialTx, seededAt, windowMs, sampleMs);
 
   const margin = { top: 48, bottom: 28, left: 54, right: 10 };
   const width = resizeState.dimensions.width - margin.left - margin.right;
@@ -128,12 +149,12 @@ const draw = () => {
     .attr("transform", `translate(0, ${height})`)
     .attr("class", "x axis rt-axis");
 
-  const TICK_STEP_MS = width < 320 ? 10_000 : 5_000;
+  const TICK_STEP_MS = tickStepMs(windowMs, width);
   const TICK_FADE_PX = 32;
-  const fmtTick = d3.timeFormat("%H:%M:%S");
+  const fmtTick = d3.timeFormat(tickFormatSpec(windowMs));
 
   const renderXAxis = (now: number) => {
-    const startBound = now - WINDOW_MS - TICK_STEP_MS;
+    const startBound = now - windowMs - TICK_STEP_MS;
     const endBound = now + TICK_STEP_MS;
     const ticks: number[] = [];
     let t = Math.ceil(startBound / TICK_STEP_MS) * TICK_STEP_MS;
@@ -188,15 +209,19 @@ const draw = () => {
     .attr("stroke-linecap", "round")
     .attr("stroke-linejoin", "round");
 
+  const minStepMs = renderMinStepMs(windowMs, width);
+  const maxVertices = Math.max(120, Math.ceil(width * 1.5));
+  let dirty = true;
+  let lastDrawAt = -Infinity;
+
   const sample = () => {
     const now = Date.now();
-    rxData.push({ time: now, value: props.rx });
-    txData.push({ time: now, value: props.tx });
+    const cutoff = now - (windowMs + sampleMs * 4);
+    pushOrUpdateSample(rxData, now, props.rx, cutoff);
+    pushOrUpdateSample(txData, now, props.tx, cutoff);
     liveRx.value = props.rx;
     liveTx.value = props.tx;
-    const cutoff = now - (WINDOW_MS + SAMPLE_MS * 4);
-    while (rxData.length > 0 && rxData[0].time < cutoff) rxData.shift();
-    while (txData.length > 0 && txData[0].time < cutoff) txData.shift();
+    dirty = true;
   };
 
   let lastDomainMax = MIN_Y;
@@ -204,20 +229,22 @@ const draw = () => {
 
   const render = () => {
     const now = Date.now();
-    timeScale.domain([now - WINDOW_MS, now]);
+    if (minStepMs > 0 && !dirty && now - lastDrawAt < minStepMs) return;
+    dirty = false;
+    lastDrawAt = now;
+    timeScale.domain([now - windowMs, now]);
 
-    let rxd = rxData;
-    let txd = txData;
-    if (rxd.length > 0 && rxd[rxd.length - 1].time < now - 8) {
-      rxd = rxd.concat({ time: now, value: props.rx });
-      txd = txd.concat({ time: now, value: props.tx });
+    const appended = rxData.length > 0 && rxData[rxData.length - 1].time < now - 8;
+    if (appended) {
+      rxData.push({ time: now, value: props.rx });
+      txData.push({ time: now, value: props.tx });
     }
 
     // Auto-scale Y to the observed window max with a sensible floor.
-    const visibleStart = now - WINDOW_MS;
+    const visibleStart = now - windowMs;
     let observedMax = MIN_Y;
-    for (const d of rxd) if (d.time >= visibleStart && d.value > observedMax) observedMax = d.value;
-    for (const d of txd) if (d.time >= visibleStart && d.value > observedMax) observedMax = d.value;
+    for (const d of rxData) if (d.time >= visibleStart && d.value > observedMax) observedMax = d.value;
+    for (const d of txData) if (d.time >= visibleStart && d.value > observedMax) observedMax = d.value;
     const targetMax = observedMax * 1.2;
     // Smooth transitions so the axis doesn't jitter on every sample.
     const newMax = easeToward(lastDomainMax, targetMax, now - renderedAt);
@@ -228,19 +255,27 @@ const draw = () => {
       renderYAxis();
     }
 
-    if (rxd.length >= 2) {
-      rxLine.attr("d", line(rxd));
-      rxArea.attr("d", area(rxd));
+    if (rxData.length >= 2) {
+      const plottedRx = decimatePoints(rxData, maxVertices);
+      rxLine.attr("d", line(plottedRx));
+      rxArea.attr("d", area(plottedRx));
     }
-    if (txd.length >= 2) {
-      txLine.attr("d", line(txd));
-      }
+    if (txData.length >= 2) {
+      const plottedTx = decimatePoints(txData, maxVertices);
+      txLine.attr("d", line(plottedTx));
+    }
+
+    if (appended) {
+      rxData.pop();
+      txData.pop();
+    }
 
     renderXAxis(now);
   };
 
   sample();
-  sampleTimerId = window.setInterval(sample, SAMPLE_MS);
+  render();
+  sampleTimerId = window.setInterval(sample, sampleMs);
   loop = frameLoop(svgRef.value!, render);
 };
 
@@ -252,7 +287,7 @@ onMounted(() => {
 });
 
 watch(
-  () => [resizeState.dimensions.width, resizeState.dimensions.height],
+  () => [resizeState.dimensions.width, resizeState.dimensions.height, props.windowMs, props.seedVersion],
   () => draw(),
 );
 

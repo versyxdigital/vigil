@@ -240,6 +240,7 @@ pub fn collect(sys: &System, sensors: &Sensors, cores: u32, name: &str) -> Cpu {
     };
 
     let load = read_load_avg();
+    let per_core = per_core_usage(sys.cpus().iter().map(|c| c.usage()));
 
     Cpu {
         name: name.to_string(),
@@ -248,12 +249,26 @@ pub fn collect(sys: &System, sensors: &Sensors, cores: u32, name: &str) -> Cpu {
         freq,
         cores,
         load,
+        per_core,
     }
+}
+
+fn per_core_usage(values: impl IntoIterator<Item = f32>) -> Vec<f32> {
+    values
+        .into_iter()
+        .map(|u| {
+            if u.is_finite() {
+                (u.clamp(0.0, 100.0) * 10.0).round() / 10.0
+            } else {
+                0.0
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_thermal_zone_temp, pick_component_temp, tidy};
+    use super::{parse_thermal_zone_temp, per_core_usage, pick_component_temp, tidy};
 
     #[test]
     fn unix_component_sensors_skip_implausible_readings() {
@@ -319,5 +334,13 @@ mod tests {
         ] {
             assert_eq!(tidy(brand), model, "{brand}");
         }
+    }
+
+    #[test]
+    fn per_core_usage_rounds_and_sanitises_non_finite_values() {
+        assert_eq!(
+            per_core_usage([0.0, 12.34, 99.96, 120.0, -5.0, f32::NAN, f32::INFINITY]),
+            vec![0.0, 12.3, 100.0, 100.0, 0.0, 0.0, 0.0]
+        );
     }
 }

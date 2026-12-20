@@ -1,9 +1,15 @@
+mod alerts;
 mod cli;
 #[cfg(any(windows, test))]
 mod compact;
 mod config;
+#[cfg(any(windows, test))]
+mod desktop;
+#[cfg(any(windows, test))]
+mod diagnostics;
 #[cfg(windows)]
 mod frame;
+mod history;
 #[cfg(any(windows, test))]
 mod ico;
 mod log;
@@ -132,6 +138,10 @@ async fn main() -> anyhow::Result<()> {
         status: supervisor.status(),
         active_ws: active_ws.clone(),
         max_ws: supervisor.max_ws(),
+        sampler_json: supervisor.sampler_json(),
+        stats: supervisor.sampler_stats(),
+        alerts: supervisor.sampler_alerts(),
+        probes: supervisor.probes(),
         started: Instant::now(),
     };
 
@@ -146,6 +156,12 @@ async fn main() -> anyhow::Result<()> {
             window_endpoint = Some((format!("http://127.0.0.1:{port}"), token.clone()));
             let serve = server::Serve {
                 sampler_json: supervisor.sampler_json(),
+                stats: supervisor.sampler_stats(),
+                history: supervisor.sampler_history(),
+                alerts: supervisor.sampler_alerts(),
+                probes: supervisor.probes(),
+                api_token: supervisor.api_token(),
+                auth_epoch: None,
                 push_interval_ms: supervisor.push_interval_ms(),
                 max_ws: Arc::new(AtomicUsize::new(WINDOW_MAX_WS)),
                 active_ws: Arc::new(AtomicUsize::new(0)),
@@ -178,13 +194,12 @@ async fn main() -> anyhow::Result<()> {
             .take()
             .map(|(origin, token)| tray::WindowEndpoint { origin, token });
         // What the compact window shows: the readings as they are taken.
-        let feed = match compact::Feed::new(supervisor.readings()) {
-            Ok(feed) => Some(feed),
-            Err(e) => {
-                tracing::warn!("No compact window: {e}");
-                None
-            }
-        };
+        let feed = Some(compact::Feed::new(
+            supervisor.readings(),
+            supervisor.sampler_history(),
+            supervisor.sampler_alerts(),
+            supervisor.probes(),
+        ));
         let own = tray::Windows {
             feed,
             panel: panel.clone(),
@@ -214,8 +229,8 @@ async fn main() -> anyhow::Result<()> {
 
     supervisor.serve_on(listener)?;
 
-    // Keep the tray's tooltip, menu and window title on the address in
-    // use, which Settings can change.
+    // Keep the tray's tooltip, menu, badge and notifications in sync with the
+    // server address and sustained alert engine.
     #[cfg(windows)]
     if let Some(tray) = &tray {
         let handle = tray.handle();
@@ -226,12 +241,83 @@ async fn main() -> anyhow::Result<()> {
                 handle.set_url(url);
             }
         });
+
+        let notify_handle = tray.handle();
+        let alerts = supervisor.sampler_alerts();
+        alerts.set_desktop_sink(Arc::new(move |note| {
+            notify_handle.notify(note);
+        }));
+
+        let badge_handle = tray.handle();
+        let mut alert_state = alerts.state_watch();
+        tokio::spawn(async move {
+            while alert_state.changed().await.is_ok() {
+                let state = *alert_state.borrow_and_update();
+                badge_handle.set_alert_state(state.level, state.active_count);
+            }
+        });
+
+        // Throttled tray tooltip and opt-in meter icon forwarder: updates at
+        // most every 2 seconds (or after 1 second when a quantised meter
+        // bucket shifts) so Explorer IPC stays negligible even at fast tick
+        // intervals.
+        let telemetry_handle = tray.handle();
+        let mut readings = supervisor.readings();
+        tokio::spawn(async move {
+            let initial = desktop::TrayMetrics::from_snapshot(&readings.borrow_and_update());
+            let mut last_buckets = initial.buckets();
+            let mut last_sent = Instant::now();
+            telemetry_handle.set_telemetry(initial);
+            while readings.changed().await.is_ok() {
+                let metrics = desktop::TrayMetrics::from_snapshot(&readings.borrow_and_update());
+                let buckets = metrics.buckets();
+                let elapsed = last_sent.elapsed();
+                if elapsed >= Duration::from_millis(1_900)
+                    || (buckets != last_buckets && elapsed >= Duration::from_millis(900))
+                {
+                    last_buckets = buckets;
+                    last_sent = Instant::now();
+                    telemetry_handle.set_telemetry(metrics);
+                }
+            }
+        });
     }
+
+    // Background probe alert monitor: checks configured service probes every
+    // 30 s when alerts are enabled and no dashboard or compact window has
+    // polled /probes recently, so headless servers and closed-window tray
+    // copies still detect service outages and recoveries.
+    let probe_monitor_stop = Arc::new(Notify::new());
+    let probe_monitor = {
+        let alerts = supervisor.sampler_alerts();
+        let probes = supervisor.probes();
+        let stop = probe_monitor_stop.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval_at(
+                tokio::time::Instant::now() + Duration::from_secs(30),
+                Duration::from_secs(30),
+            );
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = stop.notified() => break,
+                    _ = ticker.tick() => {}
+                }
+                if !alerts.should_run_background_probes(Duration::from_secs(28)) {
+                    continue;
+                }
+                let result = probes.run().await;
+                alerts.evaluate_probes_and_dispatch(&result.probes);
+            }
+        })
+    };
 
     let result = supervisor.run(&mut requests, wait_for_signal()).await;
     // Nothing more is taken: a request still queued, or sent from now on
     // (by Settings, say), is told at once that Vigil is shutting down.
     drop(requests);
+    probe_monitor_stop.notify_one();
+    probe_monitor.abort();
 
     // The icon goes and the windows close straight away, so quitting
     // looks immediate while connections are closed properly behind it.

@@ -3,6 +3,15 @@ import * as d3 from "d3";
 import { ref, computed, onMounted, onUnmounted, watch } from "vue";
 import { useResizeObserver } from "@/utilities/resize-observer";
 import { frameLoop, type FrameLoop } from "@/utilities/frame-loop";
+import {
+  decimatePoints,
+  pushOrUpdateSample,
+  renderMinStepMs,
+  sampleIntervalMs,
+  seedSeries,
+  tickFormatSpec,
+  tickStepMs,
+} from "@/utilities/chart-window";
 import type { RealtimeDataPoint } from "@/interfaces/ChartRegistry";
 
 import type { UsageBand } from "@/utilities/usage";
@@ -14,11 +23,17 @@ const props = withDefaults(
     band?: UsageBand;
     unit?: string;
     decimals?: number;
+    windowMs?: number;
+    initialPoints?: RealtimeDataPoint[];
+    getInitialPoints?: () => RealtimeDataPoint[];
+    seedVersion?: number;
   }>(),
   {
     band: "normal",
     unit: "",
     decimals: 1,
+    windowMs: 30_000,
+    seedVersion: 0,
   },
 );
 
@@ -31,9 +46,6 @@ const liveValue = ref(0);
 const formattedLive = computed(() => liveValue.value.toFixed(props.decimals));
 
 const uid = `rt-${Math.random().toString(36).slice(2, 9)}`;
-
-const SAMPLE_MS = 500;
-const WINDOW_MS = 30_000;
 
 let sampleTimerId: number | null = null;
 let mountFrameId: number | null = null;
@@ -57,7 +69,14 @@ const draw = () => {
   if (unmounted || !svgRef.value) return;
   const svg = d3.select(svgRef.value);
   svg.selectAll("*").remove();
-  data = [];
+  const windowMs = Math.max(5_000, props.windowMs ?? 30_000);
+  const sampleMs = sampleIntervalMs(windowMs);
+  data = seedSeries(
+    props.getInitialPoints?.() ?? props.initialPoints,
+    Date.now(),
+    windowMs,
+    sampleMs,
+  );
 
   const margin = { top: 34, bottom: 28, left: 34, right: 10 };
   const width = resizeState.dimensions.width - margin.left - margin.right;
@@ -135,12 +154,12 @@ const draw = () => {
     .attr("transform", `translate(0, ${height})`)
     .attr("class", "x axis rt-axis");
 
-  const TICK_STEP_MS = width < 320 ? 10_000 : 5_000;
+  const TICK_STEP_MS = tickStepMs(windowMs, width);
   const TICK_FADE_PX = 32;
-  const fmtTick = d3.timeFormat("%H:%M:%S");
+  const fmtTick = d3.timeFormat(tickFormatSpec(windowMs));
 
   const renderXAxis = (now: number) => {
-    const startBound = now - WINDOW_MS - TICK_STEP_MS;
+    const startBound = now - windowMs - TICK_STEP_MS;
     const endBound = now + TICK_STEP_MS;
     const ticks: number[] = [];
     let t = Math.ceil(startBound / TICK_STEP_MS) * TICK_STEP_MS;
@@ -208,41 +227,50 @@ const draw = () => {
     .attr("stroke-width", 1.5)
     .style("display", "none");
 
+  const minStepMs = renderMinStepMs(windowMs, width);
+  const maxVertices = Math.max(120, Math.ceil(width * 1.5));
+  let dirty = true;
+  let lastDrawAt = -Infinity;
+
   const sample = () => {
     const now = Date.now();
-    data.push({ time: now, value: props.dataPoint });
+    const cutoff = now - (windowMs + sampleMs * 4);
+    pushOrUpdateSample(data, now, props.dataPoint, cutoff);
     liveValue.value = props.dataPoint;
-    const cutoff = now - (WINDOW_MS + SAMPLE_MS * 4);
-    while (data.length > 0 && data[0].time < cutoff) data.shift();
+    dirty = true;
   };
 
   const render = () => {
     const now = Date.now();
-    timeScale.domain([now - WINDOW_MS, now]);
+    if (minStepMs > 0 && !dirty && now - lastDrawAt < minStepMs) return;
+    dirty = false;
+    lastDrawAt = now;
+    timeScale.domain([now - windowMs, now]);
 
-    // Append a synthetic point at "now" so the line always reaches the right
-    // edge between samples — eliminates the per-tick snap when a new sample lands.
-    let rd: RealtimeDataPoint[] = data;
-    if (data.length > 0 && data[data.length - 1].time < now - 8) {
-      rd = data.concat({ time: now, value: props.dataPoint });
-    }
+    // Temporarily push a synthetic point at "now" so the line reaches the
+    // right edge between samples without copying the whole array each frame.
+    const appended = data.length > 0 && data[data.length - 1].time < now - 8;
+    if (appended) data.push({ time: now, value: props.dataPoint });
 
-    if (rd.length >= 2) {
-      linePath.attr("d", line(rd));
-      areaPath.attr("d", area(rd));
+    if (data.length >= 2) {
+      const plotted = decimatePoints(data, maxVertices);
+      linePath.attr("d", line(plotted));
+      areaPath.attr("d", area(plotted));
 
-      const last = rd[rd.length - 1];
+      const last = plotted[plotted.length - 1];
       const lx = timeScale(last.time);
       const ly = valueScale(last.value);
       head.style("display", null).attr("cx", lx).attr("cy", ly);
       headHalo.style("display", null).attr("cx", lx).attr("cy", ly);
     }
 
+    if (appended) data.pop();
     renderXAxis(now);
   };
 
   sample();
-  sampleTimerId = window.setInterval(sample, SAMPLE_MS);
+  render();
+  sampleTimerId = window.setInterval(sample, sampleMs);
   loop = frameLoop(svgRef.value!, render);
 };
 
@@ -253,15 +281,15 @@ onMounted(() => {
   });
 });
 
+// Redraw on resize, memory range discovery, timeframe switch, or history seed.
 watch(
-  () => [resizeState.dimensions.width, resizeState.dimensions.height],
-  () => draw(),
-);
-
-// The memory chart's range follows the host's total, known only once the
-// first sample arrives.
-watch(
-  () => props.yAxisRange.join(","),
+  () => [
+    resizeState.dimensions.width,
+    resizeState.dimensions.height,
+    props.yAxisRange.join(","),
+    props.windowMs,
+    props.seedVersion,
+  ],
   () => draw(),
 );
 

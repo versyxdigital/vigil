@@ -15,6 +15,7 @@ use slint::{
 
 use super::spark::{self, HISTORY, Scale};
 use crate::config::UsageBand;
+use crate::history::HistoryPoints;
 use crate::native::ui::{Charts, CompactWindow, DiskRow, ProcessRow, ReadingBand, ServiceRow};
 use crate::server::probes::ProbeResult;
 use crate::snapshot::{DiskInfo, Snapshot};
@@ -89,6 +90,62 @@ pub struct History {
 }
 
 impl History {
+    /// Hydrate the sparkline series from the sampler's shared history ring
+    /// when the compact window opens. Returns ``true`` if at least one sample
+    /// was loaded.
+    pub fn seed(&mut self, points: &HistoryPoints, snapshot: &Snapshot) -> bool {
+        if points.ts_ms.is_empty() {
+            return false;
+        }
+        let take_f32 = |src: &[f32]| -> Vec<f64> {
+            let skip = src.len().saturating_sub(HISTORY);
+            src[skip..]
+                .iter()
+                .map(|&v| if v.is_finite() { f64::from(v) } else { 0.0 })
+                .collect()
+        };
+        let take_u64 = |src: &[u64]| -> Vec<f64> {
+            let skip = src.len().saturating_sub(HISTORY);
+            src[skip..].iter().map(|&v| v as f64).collect()
+        };
+
+        self.cpu = take_f32(&points.cpu);
+        self.memory = take_f32(&points.mem_percent);
+        let io_len = points
+            .disk_read
+            .len()
+            .min(points.disk_write.len())
+            .min(HISTORY);
+        let read_tail = &points.disk_read[points.disk_read.len() - io_len..];
+        let write_tail = &points.disk_write[points.disk_write.len() - io_len..];
+        self.disk_io = read_tail
+            .iter()
+            .zip(write_tail.iter())
+            .map(|(&r, &w)| r.saturating_add(w) as f64)
+            .collect();
+        self.sent = take_u64(&points.tx);
+        self.received = take_u64(&points.rx);
+        let gpu_skip = points.gpu.len().saturating_sub(HISTORY);
+        self.gpu = points.gpu[gpu_skip..]
+            .iter()
+            .map(|g| g.filter(|v| v.is_finite()).map_or(0.0, f64::from))
+            .collect();
+
+        let shown = shown_disks(snapshot);
+        self.disks = shown
+            .iter()
+            .map(|disk| {
+                let series = points
+                    .disks
+                    .get(&disk.mountpoint)
+                    .map(|s| take_u64(s))
+                    .unwrap_or_default();
+                (disk.mountpoint.clone(), series)
+            })
+            .collect();
+        true
+    }
+
     pub fn remember(&mut self, snapshot: &Snapshot) {
         let keep = |series: &mut Vec<f64>, value: f64| {
             series.push(if value.is_finite() { value } else { 0.0 });
@@ -224,11 +281,13 @@ pub fn show(ui: &CompactWindow, snapshot: &Snapshot) {
     ui.set_cpu_band(reading_band(thresholds.cpu.band(snapshot.cpu.usage)));
     ui.set_cpu_name(snapshot.cpu.name.as_str().into());
     ui.set_cpu_detail(cpu_detail(snapshot.cpu.freq, snapshot.cpu.cores).into());
-    if snapshot.cpu.temp > 0.0 {
+    if snapshot.cpu.temp > 0.0 && snapshot.cpu.temp.is_finite() {
         ui.set_cpu_temperature(format!("{:.0} °C", snapshot.cpu.temp).into());
+        ui.set_hud_cpu_temp(format!("{:.0}°C", snapshot.cpu.temp).into());
         ui.set_cpu_temperature_band(temperature_band(snapshot.cpu.temp));
     } else {
         ui.set_cpu_temperature(SharedString::new());
+        ui.set_hud_cpu_temp(SharedString::new());
     }
 
     ui.set_gpu_shown(snapshot.gpu.is_some());
@@ -238,12 +297,16 @@ pub fn show(ui: &CompactWindow, snapshot: &Snapshot) {
         ui.set_gpu_band(reading_band(thresholds.gpu.band(gpu.usage)));
         ui.set_gpu_name(gpu_model(&gpu.name).into());
         ui.set_gpu_detail(format!("{} / {} {}", memory.used, memory.total, memory.unit).into());
-        if gpu.temp > 0.0 {
+        if gpu.temp > 0.0 && gpu.temp.is_finite() {
             ui.set_gpu_temperature(format!("{:.0} °C", gpu.temp).into());
+            ui.set_hud_gpu_temp(format!("{:.0}°C", gpu.temp).into());
             ui.set_gpu_temperature_band(temperature_band(gpu.temp));
         } else {
             ui.set_gpu_temperature(SharedString::new());
+            ui.set_hud_gpu_temp(SharedString::new());
         }
+    } else {
+        ui.set_hud_gpu_temp(SharedString::new());
     }
 
     let memory = Usage::of(snapshot.mem.used, snapshot.mem.total, snapshot.mem.free);
@@ -251,13 +314,8 @@ pub fn show(ui: &CompactWindow, snapshot: &Snapshot) {
     ui.set_memory_band(reading_band(thresholds.memory.band(snapshot.mem.percent)));
     ui.set_memory_name(memory_name(&snapshot.mem.kind, &snapshot.mem.manufacturer).into());
     ui.set_memory_share(snapshot.mem.percent as f32);
-    ui.set_memory_detail(
-        format!(
-            "{} / {} {} · {} free",
-            memory.used, memory.total, memory.unit, memory.free
-        )
-        .into(),
-    );
+    let mem_detail = memory_detail(&memory, snapshot.mem.swap_total, snapshot.mem.swap_used);
+    ui.set_memory_detail(mem_detail.into());
 
     show_rows(&ui.get_disks(), disk_rows(snapshot), |rows| {
         ui.set_disks(rows)
@@ -265,6 +323,22 @@ pub fn show(ui: &CompactWindow, snapshot: &Snapshot) {
 
     ui.set_network_down(format!("↓ {}", rate(snapshot.network.rx_bytes_per_sec as f64)).into());
     ui.set_network_up(format!("↑ {}", rate(snapshot.network.tx_bytes_per_sec as f64)).into());
+    ui.set_hud_net_down(
+        format!("↓{}", short_rate(snapshot.network.rx_bytes_per_sec as f64)).into(),
+    );
+    ui.set_hud_net_up(format!("↑{}", short_rate(snapshot.network.tx_bytes_per_sec as f64)).into());
+
+    ui.set_battery_shown(snapshot.battery.is_some());
+    if let Some(battery) = &snapshot.battery {
+        let pct = battery_percent(battery.percent);
+        ui.set_battery_value(
+            pct.map_or_else(|| "–".to_string(), |v| format!("{v:.0}"))
+                .into(),
+        );
+        ui.set_battery_band(battery_band(battery));
+        ui.set_battery_detail(battery_detail(battery).into());
+        ui.set_battery_share(pct.unwrap_or(0.0) as f32);
+    }
 
     let had_gpu_column = ui.get_processes_gpu();
     let had_gpu_list = ui.get_processes_by_gpu().row_count() > 0;
@@ -373,17 +447,30 @@ fn disk_name(disk: &DiskInfo) -> String {
 /// The Disk cards: one for each shown disk, or one for the primary disk
 /// alone from a collector that lists none.
 fn disk_rows(snapshot: &Snapshot) -> Vec<DiskRow> {
-    let row = |name: String, used, total, free, share: f64, io: Option<f64>, series: Series| {
+    let row = |name: String,
+               used,
+               total,
+               free,
+               share: f64,
+               io: Option<f64>,
+               temp: Option<f64>,
+               series: Series| {
         let usage = Usage::of(used, total, free);
         let mut detail = format!("{} / {} {}", usage.used, usage.total, usage.unit);
         if let Some(io) = io {
             detail.push_str(" · ");
             detail.push_str(&rate(io));
         }
+        let (temp_text, temp_band) = match temp.filter(|t| t.is_finite() && *t > 0.0) {
+            Some(c) => (format!("{c:.0} °C"), drive_temperature_band(c)),
+            None => (String::new(), ReadingBand::Normal),
+        };
         DiskRow {
             name: name.into(),
             value: percent(share).into(),
             detail: detail.into(),
+            temp: temp_text.into(),
+            temp_band,
             share: share as f32,
             band: reading_band(snapshot.usage_thresholds.disk.band(share)),
             // Nothing to draw for a disk whose reads and writes aren't
@@ -402,6 +489,7 @@ fn disk_rows(snapshot: &Snapshot) -> Vec<DiskRow> {
             disk.free,
             disk.percent,
             Some(io as f64),
+            None,
             Series::DiskIo,
         )];
     }
@@ -416,6 +504,7 @@ fn disk_rows(snapshot: &Snapshot) -> Vec<DiskRow> {
                 disk.free,
                 disk.percent,
                 disk_throughput(disk, &shown, snapshot),
+                disk.temp,
                 Series::Disk(index),
             )
         })
@@ -465,15 +554,17 @@ fn service_row(probe: &ProbeResult) -> ServiceRow {
     } else {
         probe.latency_ms.to_string()
     };
+    let code = match probe.status_code {
+        Some(code) => code.to_string(),
+        None if crate::config::parse_tcp_target(&probe.url).is_some() => "TCP".to_string(),
+        None => String::new(),
+    };
     ServiceRow {
         name: probe.name.as_str().into(),
         url: probe.url.as_str().into(),
+        clickable: crate::config::is_web_address(&probe.url),
         status,
-        code: probe
-            .status_code
-            .map(|code| code.to_string())
-            .unwrap_or_default()
-            .into(),
+        code: code.into(),
         detail: detail.into(),
     }
 }
@@ -580,6 +671,25 @@ fn or_dash(text: &str) -> String {
     }
 }
 
+/// Compact rate for the 36 px horizontal HUD strip (e.g. ``1.2M``, ``420K``).
+fn short_rate(bytes_per_sec: f64) -> String {
+    if !bytes_per_sec.is_finite() || bytes_per_sec < 0.0 {
+        return "0B".into();
+    }
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = KIB * 1024.0;
+    const GIB: f64 = MIB * 1024.0;
+    if bytes_per_sec < KIB {
+        format!("{bytes_per_sec:.0}B")
+    } else if bytes_per_sec < MIB {
+        format!("{:.0}K", bytes_per_sec / KIB)
+    } else if bytes_per_sec < GIB {
+        format!("{:.1}M", bytes_per_sec / MIB)
+    } else {
+        format!("{:.1}G", bytes_per_sec / GIB)
+    }
+}
+
 /// A percent to one decimal, or a dash for a reading that isn't one.
 fn percent(value: f64) -> String {
     if value.is_finite() {
@@ -637,6 +747,84 @@ fn temperature_band(celsius: f64) -> ReadingBand {
         ReadingBand::Warning
     } else {
         ReadingBand::Normal
+    }
+}
+
+/// Drive temperature bands: green to 45 °C, amber to 60, red beyond
+/// (the web dashboard's ``mapDriveTemperatureColor``).
+fn drive_temperature_band(celsius: f64) -> ReadingBand {
+    if celsius > 60.0 {
+        ReadingBand::Critical
+    } else if celsius > 45.0 {
+        ReadingBand::Warning
+    } else {
+        ReadingBand::Normal
+    }
+}
+
+/// Memory subtitle: swaps ``X free`` for ``swap Y GiB`` while swap is active
+/// so the line stays unclipped alongside the sparkline at 420 px.
+fn memory_detail(memory: &Usage, swap_total: f64, swap_used: f64) -> String {
+    if swap_total.is_finite() && swap_total > 0.0 && swap_used.is_finite() && swap_used >= 0.05 {
+        let (swap_val, swap_unit) = size(swap_used, Unit::GiB);
+        format!(
+            "{} / {} {} · swap {swap_val:.1} {}",
+            memory.used,
+            memory.total,
+            memory.unit,
+            swap_unit.name()
+        )
+    } else {
+        format!(
+            "{} / {} {} · {} free",
+            memory.used, memory.total, memory.unit, memory.free
+        )
+    }
+}
+
+fn battery_percent(raw: f64) -> Option<f64> {
+    raw.is_finite().then(|| raw.clamp(0.0, 100.0))
+}
+
+fn battery_band(battery: &crate::snapshot::Battery) -> ReadingBand {
+    let Some(pct) = battery_percent(battery.percent) else {
+        return ReadingBand::Normal;
+    };
+    if battery.ac_plugged {
+        ReadingBand::Normal
+    } else if pct <= 10.0 {
+        ReadingBand::Critical
+    } else if pct <= 20.0 {
+        ReadingBand::Warning
+    } else {
+        ReadingBand::Normal
+    }
+}
+
+fn format_mins(mins: u32) -> String {
+    let h = mins / 60;
+    let m = mins % 60;
+    if h == 0 {
+        format!("{m}m")
+    } else if m == 0 {
+        format!("{h}h")
+    } else {
+        format!("{h}h {m}m")
+    }
+}
+
+fn battery_detail(battery: &crate::snapshot::Battery) -> String {
+    let label = match battery.state.as_str() {
+        "charging" => "Charging",
+        "discharging" => "On battery",
+        "full" => "Full · AC",
+        "plugged" => "Plugged in",
+        _ if battery.ac_plugged => "AC power",
+        _ => "Battery",
+    };
+    match battery.time_remaining_mins {
+        Some(mins) if mins > 0 => format!("{label} · {}", format_mins(mins)),
+        _ => label.to_string(),
     }
 }
 
@@ -964,6 +1152,7 @@ mod tests {
                 write_bytes_per_sec: bytes - bytes / 4,
                 ..DiskIo::default()
             }),
+            temp: None,
         }
     }
 
@@ -1093,6 +1282,9 @@ mod tests {
             status_code: ok.then_some(200),
             latency_ms,
             error: None,
+            tls_expiry_days: None,
+            uptime_percent: None,
+            history_ms: Vec::new(),
         }
     }
 
@@ -1181,5 +1373,119 @@ mod tests {
         assert_eq!(by_cpu[0].share, 2.0);
         assert_eq!(by_gpu[0].cpu, "10.0");
         assert_eq!(by_gpu[0].gpu, "64.2");
+    }
+
+    #[test]
+    fn history_seeds_from_shared_ring_and_caps_at_one_minute() {
+        use super::HISTORY;
+        let store = crate::history::HistoryStore::with_capacity(90);
+        let mut snapshot = Snapshot::default();
+        snapshot.disks.push(DiskInfo {
+            device: "C:\\".into(),
+            mountpoint: "C:\\".into(),
+            total: 500.0,
+            io: Some(DiskIo {
+                read_bytes_per_sec: 1000,
+                write_bytes_per_sec: 500,
+                read_iops: 1,
+                write_iops: 1,
+            }),
+            ..DiskInfo::default()
+        });
+        for i in 1..=75u64 {
+            snapshot.cpu.usage = i as f64;
+            snapshot.mem.percent = 40.0;
+            snapshot.network.rx_bytes_per_sec = i * 100;
+            snapshot.network.tx_bytes_per_sec = i * 50;
+            store.record_at(i * 1000, &snapshot);
+        }
+
+        let mut history = History::default();
+        assert!(history.seed(&store.tail(HISTORY), &snapshot));
+        assert_eq!(history.of(Series::Cpu).len(), HISTORY);
+        assert_eq!(history.of(Series::Cpu)[0], 16.0);
+        assert_eq!(history.of(Series::Cpu)[HISTORY - 1], 75.0);
+        assert_eq!(history.of(Series::Disk(0)).len(), HISTORY);
+        assert_eq!(history.of(Series::Disk(0))[0], 1500.0);
+
+        let empty = crate::history::HistoryStore::default();
+        let mut fresh = History::default();
+        assert!(!fresh.seed(&empty.tail(HISTORY), &snapshot));
+    }
+
+    #[test]
+    fn battery_drive_temp_and_swap_helpers_handle_bands_and_non_finite_values() {
+        use super::{
+            battery_band, battery_detail, battery_percent, drive_temperature_band, format_mins,
+            memory_detail,
+        };
+        use crate::native::ui::ReadingBand;
+        use crate::snapshot::Battery;
+
+        assert_eq!(format_mins(45), "45m");
+        assert_eq!(format_mins(120), "2h");
+        assert_eq!(format_mins(135), "2h 15m");
+
+        assert_eq!(drive_temperature_band(45.0), ReadingBand::Normal);
+        assert_eq!(drive_temperature_band(46.0), ReadingBand::Warning);
+        assert_eq!(drive_temperature_band(60.0), ReadingBand::Warning);
+        assert_eq!(drive_temperature_band(61.0), ReadingBand::Critical);
+
+        let discharging_low = Battery {
+            percent: 9.0,
+            state: "discharging".into(),
+            ac_plugged: false,
+            time_remaining_mins: Some(25),
+        };
+        assert_eq!(battery_band(&discharging_low), ReadingBand::Critical);
+        assert_eq!(battery_detail(&discharging_low), "On battery · 25m");
+
+        let discharging_warn = Battery {
+            percent: 18.0,
+            state: "discharging".into(),
+            ac_plugged: false,
+            time_remaining_mins: None,
+        };
+        assert_eq!(battery_band(&discharging_warn), ReadingBand::Warning);
+        assert_eq!(battery_detail(&discharging_warn), "On battery");
+
+        let charging_low = Battery {
+            percent: 5.0,
+            state: "charging".into(),
+            ac_plugged: true,
+            time_remaining_mins: Some(90),
+        };
+        assert_eq!(battery_band(&charging_low), ReadingBand::Normal);
+        assert_eq!(battery_detail(&charging_low), "Charging · 1h 30m");
+
+        assert_eq!(super::short_rate(-1.0), "0B");
+        assert_eq!(super::short_rate(f64::NAN), "0B");
+        assert_eq!(super::short_rate(512.0), "512B");
+        assert_eq!(super::short_rate(2048.0), "2K");
+        assert_eq!(super::short_rate(1.5 * 1024.0 * 1024.0), "1.5M");
+        assert_eq!(super::short_rate(2.25 * 1024.0 * 1024.0 * 1024.0), "2.2G");
+
+        let nan_battery = Battery {
+            percent: f64::NAN,
+            state: "unknown".into(),
+            ac_plugged: false,
+            time_remaining_mins: None,
+        };
+        assert_eq!(battery_percent(nan_battery.percent), None);
+        assert_eq!(battery_band(&nan_battery), ReadingBand::Normal);
+
+        let usage = Usage::of(14.2, 31.9, 17.7);
+        assert_eq!(
+            memory_detail(&usage, 0.0, 0.0),
+            "14.2 / 31.9 GiB · 17.7 free"
+        );
+        assert_eq!(
+            memory_detail(&usage, 8.0, 1.4),
+            "14.2 / 31.9 GiB · swap 1.4 GiB"
+        );
+        assert_eq!(
+            memory_detail(&usage, f64::NAN, f64::INFINITY),
+            "14.2 / 31.9 GiB · 17.7 free"
+        );
     }
 }

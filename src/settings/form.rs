@@ -7,7 +7,11 @@
 
 use serde_json::{Map, Value, json};
 
-use crate::config::{Probe, Settings, is_web_address};
+use crate::config::{
+    MAX_ALERT_COOLDOWN_SECS, MAX_ALERT_SUSTAIN_SECS, MAX_API_TOKEN_LEN, MIN_ALERT_SUSTAIN_SECS,
+    Probe, Settings, TempThreshold, TempThresholds, UsageThreshold, UsageThresholds,
+    WEBHOOK_FORMATS, is_api_token_chars_valid, is_probe_address, is_web_address,
+};
 use crate::supervisor::Status;
 
 /// The names for "this computer only"; the first is the default.
@@ -120,6 +124,27 @@ pub struct Form {
     pub problem: &'static str,
 }
 
+/// Optional public API token validation, matching ``Settings::validate``.
+pub fn auth(token_text: &str, saved: &Settings) -> Form {
+    let token = token_text.trim();
+    let mut changes = Map::new();
+    if token != saved.api_token {
+        changes.insert("api_token".into(), json!(token));
+    }
+    let problem = if token.len() > MAX_API_TOKEN_LEN {
+        "The API token can't be longer than 256 characters."
+    } else if !is_api_token_chars_valid(token) {
+        "Use printable ASCII without spaces, quotes, commas, semicolons or backslashes."
+    } else {
+        ""
+    };
+    Form {
+        dirty: !changes.is_empty(),
+        changes,
+        problem,
+    }
+}
+
 pub fn connections(limit_text: &str, interval_text: &str, saved: &Settings) -> Form {
     let limit = whole(limit_text);
     let interval = number(interval_text);
@@ -168,8 +193,8 @@ pub fn checks(rows: &[(String, String)], timeout_text: &str, saved: &Settings) -
     }
     let problem = if probes.iter().any(|probe| probe.name.is_empty()) {
         "Every check needs a name."
-    } else if probes.iter().any(|probe| !is_web_address(&probe.url)) {
-        "Every address must start with http:// or https://."
+    } else if probes.iter().any(|probe| !is_probe_address(&probe.url)) {
+        "Every address must start with http://, https:// or tcp://host:port."
     } else if !timeout.is_some_and(|timeout| (0.1..=120.0).contains(&timeout)) {
         "The timeout must be between 0.1 and 120 seconds."
     } else {
@@ -177,6 +202,156 @@ pub fn checks(rows: &[(String, String)], timeout_text: &str, saved: &Settings) -
     };
     Form {
         dirty: !changes.is_empty() || timeout.is_none(),
+        changes,
+        problem,
+    }
+}
+
+/// Raw text values currently typed into the Thresholds panel.
+pub struct ThresholdFields {
+    pub u_cpu: (String, String),
+    pub u_gpu: (String, String),
+    pub u_mem: (String, String),
+    pub u_disk: (String, String),
+    pub t_cpu: (String, String),
+    pub t_gpu: (String, String),
+    pub t_disk: (String, String),
+}
+
+pub fn thresholds(fields: &ThresholdFields, saved: &Settings) -> Form {
+    let parse_usage = |(w, c): &(String, String)| -> Option<UsageThreshold> {
+        Some(UsageThreshold {
+            warning: number(w)?,
+            critical: number(c)?,
+        })
+    };
+    let parse_temp = |(w, c): &(String, String)| -> Option<TempThreshold> {
+        Some(TempThreshold {
+            warning: number(w)?,
+            critical: number(c)?,
+        })
+    };
+
+    let u_cpu = parse_usage(&fields.u_cpu);
+    let u_gpu = parse_usage(&fields.u_gpu);
+    let u_mem = parse_usage(&fields.u_mem);
+    let u_disk = parse_usage(&fields.u_disk);
+    let t_cpu = parse_temp(&fields.t_cpu);
+    let t_gpu = parse_temp(&fields.t_gpu);
+    let t_disk = parse_temp(&fields.t_disk);
+
+    let all_usage = [u_cpu, u_gpu, u_mem, u_disk];
+    let all_temp = [t_cpu, t_gpu, t_disk];
+    let usage_ok = all_usage.iter().all(|pair| pair.is_some_and(|p| p.valid()));
+    let temp_ok = all_temp.iter().all(|pair| pair.is_some_and(|p| p.valid()));
+
+    let mut changes = Map::new();
+    let mut dirty = !usage_ok || !temp_ok;
+
+    if let (Some(cpu), Some(gpu), Some(memory), Some(disk)) = (u_cpu, u_gpu, u_mem, u_disk) {
+        let next = UsageThresholds {
+            cpu,
+            gpu,
+            memory,
+            disk,
+        };
+        if next != saved.usage_thresholds {
+            changes.insert("usage_thresholds".into(), json!(next));
+            dirty = true;
+        }
+    }
+    if let (Some(cpu), Some(gpu), Some(disk)) = (t_cpu, t_gpu, t_disk) {
+        let next = TempThresholds { cpu, gpu, disk };
+        if next != saved.temp_thresholds {
+            changes.insert("temp_thresholds".into(), json!(next));
+            dirty = true;
+        }
+    }
+
+    let problem = if !usage_ok {
+        "Utilisation warning must be above 0%, below critical, and at most 100%."
+    } else if !temp_ok {
+        "Temperature warning must be above 0 °C, below critical, and at most 150 °C."
+    } else {
+        ""
+    };
+
+    Form {
+        dirty,
+        changes,
+        problem,
+    }
+}
+
+/// Raw values currently typed into the Alerts & Notifications panel.
+pub struct AlertFields {
+    pub enabled: bool,
+    pub desktop_notifications: bool,
+    pub sustain: String,
+    pub cooldown: String,
+    pub webhook_url: String,
+    pub webhook_format: String,
+}
+
+pub fn alerts(fields: &AlertFields, saved: &Settings) -> Form {
+    let sustain = whole(&fields.sustain);
+    let cooldown = whole(&fields.cooldown);
+    let url = fields.webhook_url.trim().to_string();
+    let format = fields.webhook_format.trim().to_ascii_lowercase();
+
+    let sustain_ok =
+        sustain.is_some_and(|s| (MIN_ALERT_SUSTAIN_SECS..=MAX_ALERT_SUSTAIN_SECS).contains(&s));
+    let cooldown_ok = cooldown.is_some_and(|c| c <= MAX_ALERT_COOLDOWN_SECS);
+    let url_ok = url.is_empty() || is_web_address(&url);
+    let format_ok = WEBHOOK_FORMATS.contains(&format.as_str());
+
+    let mut diff = Map::new();
+    if fields.enabled != saved.alerts.enabled {
+        diff.insert("enabled".into(), json!(fields.enabled));
+    }
+    if fields.desktop_notifications != saved.alerts.desktop_notifications {
+        diff.insert(
+            "desktop_notifications".into(),
+            json!(fields.desktop_notifications),
+        );
+    }
+    if let Some(s) = sustain
+        && s != saved.alerts.sustain_seconds
+    {
+        diff.insert("sustain_seconds".into(), json!(s));
+    }
+    if let Some(c) = cooldown
+        && c != saved.alerts.cooldown_seconds
+    {
+        diff.insert("cooldown_seconds".into(), json!(c));
+    }
+    if url != saved.alerts.webhook_url {
+        diff.insert("webhook_url".into(), json!(url));
+    }
+    if format != saved.alerts.webhook_format {
+        diff.insert("webhook_format".into(), json!(format));
+    }
+
+    let mut changes = Map::new();
+    let dirty = !diff.is_empty() || sustain.is_none() || cooldown.is_none();
+    if !diff.is_empty() {
+        changes.insert("alerts".into(), Value::Object(diff));
+    }
+
+    let problem = if !sustain_ok {
+        "The sustain window must be between 1 and 3600 seconds."
+    } else if !cooldown_ok {
+        "The cooldown must be between 0 and 86400 seconds."
+    } else if !url_ok {
+        "The webhook address must start with http:// or https://."
+    } else if !format_ok {
+        "The webhook format must be auto, generic, ntfy, discord or slack."
+    } else {
+        ""
+    };
+
+    Form {
+        dirty,
         changes,
         problem,
     }
@@ -206,6 +381,36 @@ pub fn uptime(seconds: u64) -> String {
         format!("{minutes}m")
     } else {
         "Less than a minute".into()
+    }
+}
+
+/// Formats Vigil's own sampler tick duration, memory and CPU share for
+/// the About tab, matching the web Settings page.
+pub fn footprint(fp: &crate::sampler::Footprint) -> String {
+    let avg = if fp.avg_tick_ms.is_finite() && fp.avg_tick_ms > 0.0 {
+        fp.avg_tick_ms
+    } else if fp.last_tick_ms.is_finite() && fp.last_tick_ms > 0.0 {
+        fp.last_tick_ms
+    } else {
+        0.0
+    };
+    let rss = if fp.rss_mib.is_finite() && fp.rss_mib > 0.0 {
+        fp.rss_mib
+    } else {
+        0.0
+    };
+    let cpu = if fp.cpu_percent.is_finite() && fp.cpu_percent >= 0.0 {
+        fp.cpu_percent
+    } else {
+        0.0
+    };
+    if avg == 0.0 && rss == 0.0 {
+        return "—".into();
+    }
+    if rss > 0.0 {
+        format!("{avg:.1} ms tick · {rss:.1} MiB RAM · {cpu:.2}% CPU")
+    } else {
+        format!("{avg:.1} ms tick")
     }
 }
 
@@ -360,8 +565,10 @@ mod tests {
         typed.last_mut().expect("a row").1 = "192.168.1.1".into();
         assert_eq!(
             checks(&typed, "5", &saved).problem,
-            "Every address must start with http:// or https://."
+            "Every address must start with http://, https:// or tcp://host:port."
         );
+        typed.last_mut().expect("a row").1 = "tcp://192.168.1.1:445".into();
+        assert_eq!(checks(&typed, "5", &saved).problem, "");
         typed.last_mut().expect("a row").1 = "HTTP://192.168.1.1".into();
         assert_eq!(checks(&typed, "5", &saved).problem, "");
         for timeout in ["0", "121", "", "soon"] {
@@ -388,5 +595,100 @@ mod tests {
         assert_eq!(uptime(60 * 7 + 3), "7m");
         assert_eq!(uptime(3600 * 2 + 60 * 5), "2h 5m");
         assert_eq!(uptime(86_400 * 3 + 3600 * 4 + 60), "3d 4h 1m");
+    }
+
+    #[test]
+    fn footprint_formats_tick_memory_and_cpu() {
+        use super::footprint;
+        use crate::sampler::Footprint;
+
+        assert_eq!(footprint(&Footprint::default()), "—");
+        assert_eq!(
+            footprint(&Footprint {
+                last_tick_ms: 2.4,
+                avg_tick_ms: 0.0,
+                rss_mib: 0.0,
+                cpu_percent: 0.0,
+            }),
+            "2.4 ms tick"
+        );
+        assert_eq!(
+            footprint(&Footprint {
+                last_tick_ms: 2.1,
+                avg_tick_ms: 1.8,
+                rss_mib: 18.4,
+                cpu_percent: 0.23,
+            }),
+            "1.8 ms tick · 18.4 MiB RAM · 0.23% CPU"
+        );
+    }
+
+    #[test]
+    fn thresholds_and_alerts_forms_check_ranges_and_diff_changes() {
+        use super::{AlertFields, ThresholdFields, alerts, thresholds};
+        let saved = Settings::default();
+        let default_t = ThresholdFields {
+            u_cpu: ("80".into(), "95".into()),
+            u_gpu: ("85".into(), "95".into()),
+            u_mem: ("80".into(), "95".into()),
+            u_disk: ("80".into(), "95".into()),
+            t_cpu: ("75".into(), "90".into()),
+            t_gpu: ("80".into(), "92".into()),
+            t_disk: ("55".into(), "65".into()),
+        };
+        assert!(!thresholds(&default_t, &saved).dirty);
+
+        let mut edited_t = default_t;
+        edited_t.u_cpu = ("70".into(), "90".into());
+        let verdict = thresholds(&edited_t, &saved);
+        assert!(verdict.dirty && verdict.problem.is_empty());
+        assert!(verdict.changes.contains_key("usage_thresholds"));
+        assert!(!verdict.changes.contains_key("temp_thresholds"));
+
+        edited_t.t_cpu = ("95".into(), "90".into());
+        assert!(thresholds(&edited_t, &saved).problem.contains("150 °C"));
+
+        let default_a = AlertFields {
+            enabled: true,
+            desktop_notifications: true,
+            sustain: "10".into(),
+            cooldown: "300".into(),
+            webhook_url: String::new(),
+            webhook_format: "auto".into(),
+        };
+        assert!(!alerts(&default_a, &saved).dirty);
+
+        let mut edited_a = default_a;
+        edited_a.sustain = "15".into();
+        edited_a.webhook_url = " https://ntfy.sh/vigil ".into();
+        let verdict = alerts(&edited_a, &saved);
+        assert!(verdict.dirty && verdict.problem.is_empty());
+        assert_eq!(verdict.changes["alerts"]["sustain_seconds"], json!(15));
+        assert_eq!(
+            verdict.changes["alerts"]["webhook_url"],
+            json!("https://ntfy.sh/vigil")
+        );
+
+        edited_a.webhook_url = "ftp://bad".into();
+        assert!(alerts(&edited_a, &saved).problem.contains("http://"));
+    }
+
+    #[test]
+    fn auth_form_validates_and_diffs_api_token() {
+        use super::auth;
+        let saved = Settings::default();
+        assert!(!auth("", &saved).dirty);
+        assert!(!auth("   ", &saved).dirty);
+
+        let set = auth("  my-secret_token!  ", &saved);
+        assert!(set.dirty && set.problem.is_empty());
+        assert_eq!(set.changes["api_token"], json!("my-secret_token!"));
+
+        assert!(!auth("has space", &saved).problem.is_empty());
+        assert!(!auth("semi;colon", &saved).problem.is_empty());
+        assert!(!auth("with\"quote", &saved).problem.is_empty());
+        assert!(!auth("with,comma", &saved).problem.is_empty());
+        assert!(!auth("with\\slash", &saved).problem.is_empty());
+        assert!(!auth(&"x".repeat(257), &saved).problem.is_empty());
     }
 }

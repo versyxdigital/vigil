@@ -47,8 +47,21 @@ The tasks on it:
   upgrade.
 - **Worker expiry tasks** — one per `POST /worker`; each sleeps 5 s and
   removes its id ([worker.rs](../src/server/worker.rs)).
-- **The status forwarder** (Windows tray) — spawned in `main`. It waits on
-  the supervisor's `Status` and passes each new address to the tray.
+- **The status, alert, and tray telemetry forwarders** (Windows tray) —
+  spawned in `main`. One waits on the supervisor's `Status` and passes each new
+  address to the tray; the second watches `AlertEngine::state_watch()` and
+  updates the tray icon badge and tooltip count when active alert state
+  changes; the third watches `supervisor.readings()` and forwards a compact
+  CPU/RAM/GPU summary at most every 2 seconds (or after 1 second when an 8-step
+  meter bucket shifts) for the live hover tooltip and opt-in tray meter icon.
+- **The background probe monitor** — spawned in `main`; wakes every 30 s
+  and runs `probes::run` only when alerts are enabled and no dashboard or
+  compact window has polled `/probes` in the last 28 s, so headless hosts
+  and closed-window tray copies still detect outages and recoveries.
+- **Async alert webhook tasks** — bounded by an 8-permit `Semaphore` and
+  spawned on demand by `AlertEngine` when an incident opens, escalates, or
+  resolves and `alerts.webhook_url` is set; each sends a single HTTP POST
+  (redirects disabled, 10 s timeout) without blocking the sampler tick.
 - **Work the tray thread hands over** (Windows tray) — spawned through the
   runtime `Handle` that `compact::Feed` carries: the compact window's
   readings forwarder and its service checks
@@ -92,8 +105,12 @@ Some slower work still runs on the runtime thread:
   `disks[].io`) read zero: a rate needs an earlier reading, which the
   first tick has. This happens once, at startup. A change of tick
   interval only retimes the running loop, which keeps its state.
-- `CachedJson::publish` serialises the three JSON views on the runtime
-  thread after each tick.
+- `CachedJson::publish` stores the newest `Arc<Snapshot>` and bumps its
+  generation without serialising; whichever HTTP or WebSocket handler first
+  reads a given view in that generation serialises it once on the runtime
+  thread and caches the `Bytes` buffer for every other reader in that
+  generation. `HistoryStore::record` appends the tick's scalar metrics under
+  a brief `std::sync::Mutex` that is never held across an `.await`.
 - `config::read_settings`, the settings read that may write (it can move
   a `~/.psmonitor` folder into place and create the file), is plain
   blocking file I/O, used by `Supervisor::restart` and by `Panel::change`
@@ -133,12 +150,14 @@ Some slower work still runs on the runtime thread:
 | tokio blocking pool | all | `spawn_blocking`, on demand | each tick's `SamplerState::refresh`, and the rebuild after a failed tick; the settings reads of `peek_settings_off_thread`; host name lookups (`lookup_host`, and reqwest's for the service checks) | after 10 s idle; the rest are joined when the runtime drops |
 | `tray` | Windows, tray mode | `Tray::start` ([tray.rs](../src/tray.rs)) | the Win32 message loop, the hidden window, the notification-area icon and every window Vigil shows | after the `WM_CLOSE` that `Tray::close` posts; `Tray`'s `Drop` joins it |
 | `cpu-temp` | Windows | `CpuTemp::start` ([temp_windows.rs](../src/metrics/temp_windows.rs)) | polls the CPU temperature sources once a second | at its next poll after its owner is dropped |
-| `gpu` | Windows | `gpu::Reader::start` ([gpu_windows.rs](../src/metrics/gpu_windows.rs)) | reads the GPU counters once a second | the same |
+| `gpu` | Windows | `gpu::Reader::start` ([gpu_windows.rs](../src/metrics/gpu_windows.rs)) | reads the GPU counters for every adapter once a second | the same |
+| `gpu-nvml` | Linux (NVIDIA display PCI present) | `gpu_nvidia_linux::Reader::start` ([gpu_nvidia_linux.rs](../src/metrics/gpu_nvidia_linux.rs)) | polls NVIDIA GPUs via `dlopen("libnvidia-ml.so.1")` once a second while awake | the same |
 
-`cpu-temp` and `gpu` belong to `SamplerState`: each `SamplerState::new`
-starts a new pair. The state is built when the sampler starts and again
-only after a failed tick, so only that rebuild replaces them; a change of
-tick interval keeps them. Nothing joins them (see
+`cpu-temp`, `gpu` (Windows) and `gpu-nvml` (Linux) belong to `SamplerState`:
+each `SamplerState::new` starts whichever threads apply to its platform. The
+state is built when the sampler starts and again only after a failed tick, so
+only that rebuild replaces them; a change of tick interval keeps them. Nothing
+joins them (see
 [Threads that stop when their owner goes](#threads-that-stop-when-their-owner-goes)).
 
 On Windows the process a user starts is often only the launcher, which
@@ -201,12 +220,12 @@ The other way round, the runtime reaches the tray with
 | Primitive | Where |
 |---|---|
 | `Arc<T>` | wherever state is shared |
-| `ArcSwap<Bytes>` | the three buffers in `CachedJson` |
-| `tokio::sync::watch` | `closing` (per server run), the supervisor's `Status`, the sampler's `readings` and `period` |
-| `tokio::sync::Notify` | `Running.shutdown` (per public-server run), `window_stop`, the sampler's `stop` |
+| `ArcSwap<T>` | the snapshot and three lazy JSON buffers in `CachedJson`; the hot-reloadable public `api_token` in `PublicAuth` |
+| `tokio::sync::watch` | `closing` (per server run), `auth_epoch` (public WS eviction on `api_token` change), the supervisor's `Status`, the sampler's `readings` and `period`, `AlertEngine`'s `AlertStateSummary` |
+| `tokio::sync::Notify` | `Running.shutdown` (per public-server run), `window_stop`, the sampler's `stop`, `ProbeRunner`'s single-flight wakeup |
 | `tokio::sync::mpsc` (unbounded) and `oneshot` | `Command`s to the supervisor and their `Reply` |
 | `std::sync::mpsc` | answers from runtime tasks to the windows; the tray thread's ready signal |
-| `std::sync::Mutex` | `WorkerRegistry`, the log buffer and log file, the GPU reader's latest value, `PEEK_PROBLEM`, the tray's `PendingUrl` and `ShutDown` |
+| `std::sync::Mutex` | `WorkerRegistry`, `HistoryStore`, `AlertEngine` (rules/ring & desktop sink), `ProbeRunner` (cache, 60-sample rolling history & hourly TLS expiry cache), the log buffer and log file, the Windows `gpu` and Linux `gpu-nvml` readers' latest values, `PEEK_PROBLEM`, the tray's `PendingUrl`, `PendingAlerts`, `PendingTelemetry` and `ShutDown` |
 | `std::sync::Condvar` | the tray's `ShutDown`, which holds a sign-out until `main` has shut down |
 | atomics | `active_ws`, `max_ws`, `push_interval_ms`, the CPU temperature as `f64` bits |
 | `thread_local!` | tray and window state on the tray thread, Slint's platform |
@@ -223,16 +242,22 @@ call `.load()` (a cheap guard) to get the current value; a writer calls
 `.store(Arc::new(new_value))` to replace it. No locks, and no change
 notification: a reader sees the newest value whenever it next loads.
 
-[`CachedJson`](../src/sampler.rs) is the one use: three `ArcSwap<Bytes>`
-fields (`http_system`, `ws_system`, `network`) behind one
-`Arc<CachedJson>` that both listeners share. The sampler is the only
-writer (`Sampler::start` for the first reading, then the tick task);
-`/system`, `/network` and every WebSocket push loop read. The
-buffers are `bytes::Bytes`, itself a refcounted buffer, so a reader clones
-the `Bytes` out of the guard and hands it to the HTTP body or WebSocket
-frame without copying the JSON. After `store`, readers in flight keep their
-old `Bytes` until they drop it; the buffer is freed when the last
-reference goes.
+Two types use `ArcSwap`:
+
+- [`CachedJson`](../src/sampler.rs) holds an `ArcSwap<VersionedSnapshot>`
+  (latest `Arc<Snapshot>` + generation counter) plus three lazy
+  `ArcSwap<CachedSlot>` fields (`http_system`, `ws_system`, `network`) behind
+  one `Arc<CachedJson>` shared by both listeners. The sampler publishes new
+  generations (`Sampler::start`, then the tick task) without eager
+  serialisation; whichever reader first asks for a view in a new generation
+  serialises it once into `bytes::Bytes` and swaps the slot. Every subsequent
+  reader in the same generation clones the refcounted `Bytes` out of the guard
+  without copying. After `store`, readers in flight keep their old `Bytes`
+  until they drop it; the buffer is freed when the last reference goes.
+- [`PublicAuth`](../src/server/auth.rs) holds an `ArcSwap<String>` for the
+  hot-reloadable public `api_token`. When empty, `auth::guard` returns on a
+  single atomic load; `Supervisor::adopt` swaps in a new token without
+  restarting the listener.
 
 In C# terms: an immutable object behind a reference that the writer swaps
 with `Interlocked.Exchange`. Readers that took the old one keep using it.
@@ -242,7 +267,7 @@ with `Interlocked.Exchange`. Readers that took the old one keep using it.
 A `watch` channel holds one value. The sender replaces it; each receiver
 can read the newest value (`borrow()`) or wait until it changes
 (`changed().await`). Values in between are not queued, so a slow receiver
-skips straight to the newest. In TS terms, a `BehaviorSubject`. Four are
+skips straight to the newest. In TS terms, a `BehaviorSubject`. Six are
 in use:
 
 - **`closing`** ([server/mod.rs](../src/server/mod.rs)) — a
@@ -255,6 +280,12 @@ in use:
   Close `1001` "server shutting down". Unlike `Notify`, the value is
   sticky: a session that wasn't waiting at the moment it flipped still sees
   it.
+- **`auth_epoch`** ([supervisor.rs](../src/supervisor.rs)) — a
+  `watch::channel(0u64)` owned by `Supervisor` and passed to the public
+  server's `AppState` (`None` on the private listener). `Supervisor::adopt`
+  increments it whenever `api_token` changes to a new non-empty value; open
+  public WebSocket push loops select on `changed()` and close with Close
+  `1008` ("authentication required").
 - **`Status`** ([supervisor.rs](../src/supervisor.rs)) — the supervisor's
   `watch::Sender<Status>`, replaced with `send_replace` by
   `Supervisor::publish` after every change. `Panel` holds a receiver and
@@ -264,9 +295,10 @@ in use:
 - **`readings`** ([sampler.rs](../src/sampler.rs)) — the sampler's
   `watch::Sender<Arc<Snapshot>>`, replaced every tick on every platform.
   It shares the newest `Snapshot` without copying it or turning it into
-  JSON. Its only receiver is the compact window's `Feed` on Windows: a
-  runtime task awaits `changed()` and posts `WM_READINGS`, and the window
-  then clones the `Arc` out with `borrow()`.
+  JSON. On Windows it feeds two receivers: the compact window's `Feed`
+  (a runtime task awaits `changed()` and posts `WM_READINGS`, and the window
+  clones the `Arc` out with `borrow()`) and the throttled tray telemetry
+  forwarder in `main` (for the live hover tooltip and opt-in meter icon).
 - **`period`** ([sampler.rs](../src/sampler.rs)) — the sampler's
   `watch::Sender<Duration>`, the tick period. `Sampler::set_interval`
   changes it with `send_if_modified`, so only a real change wakes the
@@ -279,6 +311,11 @@ in use:
   included, carry on as they are. A period set while the loop isn't
   running is the one `start` uses. When the `Sampler` is dropped the
   sender goes with it, `changed()` returns an error, and the loop ends.
+- **`AlertStateSummary`** ([alerts.rs](../src/alerts.rs)) — `AlertEngine`'s
+  `watch::Sender<AlertStateSummary>`, updated with `send_if_modified`
+  whenever the worst active severity or active alert count changes. On
+  Windows, the alert forwarder in `main` awaits `changed()` and updates
+  the tray badge and tooltip via `TrayHandle::set_alert_state`.
 
 ### `tokio::sync::Notify`
 
@@ -286,7 +323,7 @@ in use:
 wakes tasks without carrying a value. `notify_one()` wakes one waiter or,
 if none is waiting, stores a permit so the *next* `notified()` returns at
 once. `notify_waiters()` wakes every task waiting right now and stores
-nothing. Three are in use:
+nothing. Four are in use:
 
 - **`Running.shutdown`** ([supervisor.rs](../src/supervisor.rs)) — one per
   public-server run, made in `Supervisor::serve_on`; the server's shutdown
@@ -300,6 +337,12 @@ nothing. Three are in use:
   so a missed wake-up doesn't matter. It must not store a permit: the
   `Notify` belongs to the `Sampler`, so a `start` after a `stop` would
   reuse it, and a leftover permit would end the new loop at once.
+- **`ProbeRunner`'s single-flight `notify`** ([probes.rs](../src/server/probes.rs)) —
+  wakes concurrent callers awaiting an in-flight probe sweep via
+  `notify_waiters()`. Waiters pin `notified()` and call `.enable()` before
+  dropping the state mutex so a leader finishing immediately after unlock can
+  never miss a waiter, and an RAII `InFlightGuard` clears `in_flight` and
+  wakes waiters even if the leader is cancelled.
 
 In Python: closer to `asyncio.Event`, except `Notify` re-arms
 automatically.
@@ -355,12 +398,25 @@ The tray thread isn't async, so the channels it reads from are std ones:
 
 ### `std::sync::Mutex`
 
-In six places, none of them held across an `.await`:
+None of these are held across an `.await`:
 
 - [`WorkerRegistry`](../src/server/worker.rs) wraps the `HashSet<String>`
   of unclaimed worker ids. The critical sections (insert, remove) are O(1)
   hash operations. A poisoned lock is recovered (`into_inner`) because an
   insert or remove can't leave the set half-updated.
+- [`HistoryStore`](../src/history.rs) guards the fixed-capacity 900-sample
+  in-memory history ring (`Mutex<HistoryRing>`), locked briefly once per
+  sampler tick and on `GET /history` / compact window open. Recovers from
+  poison.
+- [`AlertEngine`](../src/alerts.rs) holds two short-lived std mutexes:
+  `inner` (alert config, per-rule monotonic timers, and the 100-entry
+  incident ring) and `desktop_sink` (the optional Windows tray callback).
+  Neither is held across `.await`; both recover from poison.
+- [`ProbeRunner`](../src/server/probes.rs) guards its `RunnerState`
+  (single-flight flag, 15 s TTL cached sweep, 60-sample per-probe outcome
+  history, and bounded 128-entry hourly/2-minute TLS expiry cache) in a
+  short-lived std mutex that is never held across `.await` and recovers from
+  poison.
 - [log.rs](../src/log.rs) keeps the in-memory log (`BUFFER`) and the log
   file (`FILE`) in static mutexes, locked briefly per line by whichever
   thread logs. `FILE` also holds the `logging_enabled` switch
@@ -368,10 +424,12 @@ In six places, none of them held across an `.await`:
   `RUST_LOG` lets lines through to the console and the buffer. They also
   recover from poison (`log::lock`).
 - The Windows GPU reader ([gpu_windows.rs](../src/metrics/gpu_windows.rs))
-  shares an `Arc<Mutex<Latest>>` with the `gpu` thread. The thread replaces
-  the value whenever it has a new reading; the sampler clones out the
-  card's reading every tick and the per-process figures on every process
-  scan. A poisoned lock makes reads return `None` and writes skip.
+  shares an `Arc<Mutex<Latest>>` with the `gpu` thread, and the Linux NVML
+  reader ([gpu_nvidia_linux.rs](../src/metrics/gpu_nvidia_linux.rs)) shares
+  an `Arc<Mutex<Vec<Gpu>>>` with the `gpu-nvml` thread. Each thread replaces
+  its latest snapshot once per second; the sampler clones out the newest
+  readings each tick (and Windows per-process figures on every process scan).
+  A poisoned lock makes reads return empty/`None` and writes skip.
 - `PEEK_PROBLEM` in [config.rs](../src/config.rs) is the last problem
   `peek_settings` logged, so a settings file that can't be read or parsed
   is logged once rather than on every `/probes` call or service check. It
@@ -384,6 +442,13 @@ In six places, none of them held across an `.await`:
   `WM_SERVER_CHANGED` wake-up; `window_proc` takes it out with `take()`. An
   outside process posting `WM_SERVER_CHANGED` is therefore harmless, and an
   unread address drops cleanly when the tray exits. It recovers from poison.
+- `PendingAlerts` in [tray.rs](../src/tray.rs) is a bounded (8-item)
+  `Arc<Mutex<VecDeque<TrayAlert>>>` for native `NIF_INFO` alert balloons,
+  drained on `WM_ALERT_NOTIFY`. Recovers from poison.
+- `PendingTelemetry` in [tray.rs](../src/tray.rs) is an
+  `Arc<Mutex<Option<TrayMetrics>>>` holding the latest coalesced CPU/RAM/GPU
+  summary for the live tray tooltip and opt-in 8-step meter icon, consumed on
+  `WM_TRAY_TELEMETRY`. Recovers from poison.
 - `ShutDown` in [tray.rs](../src/tray.rs) is a `Mutex<bool>` with a
   `Condvar`. At sign-out the tray thread waits on it with
   `wait_timeout_while`, for `END_SESSION_WAIT` at most; `Tray`'s `Drop`
@@ -406,6 +471,8 @@ runs clippy with `-D warnings`.
 | `max_ws`, private listener | `Arc<AtomicUsize>` | `main`, fixed at `WINDOW_MAX_WS` (8) | nothing | `ws::connect` |
 | `push_interval_ms` | `Arc<AtomicU64>` | `Supervisor::new` | `Supervisor::adopt` | every push loop on both listeners, before each frame |
 | CPU temperature | `Arc<AtomicU64>` in `CpuTemp` | `CpuTemp::start` | the `cpu-temp` thread | `SamplerState::refresh` |
+| Alert level | `AtomicU8` in `AlertEngine` | `AlertEngine::new` | `AlertEngine::publish_summary` | `AlertEngine::level` |
+| `PendingAlertState` | `Arc<AtomicU64>` in `tray.rs` | `Tray::start` | `TrayHandle::set_alert_state` | tray thread (`WM_ALERT_STATE`), packed level + active count |
 
 A WebSocket slot is reserved in `ws::connect` by `Slot::try_reserve`
 ([ws.rs](../src/server/ws.rs)), an explicit `compare_exchange_weak` loop,
@@ -432,9 +499,10 @@ Window state on the tray thread lives in `thread_local!`s, each a
   `ShutDown` to wait on at sign-out, and `ending`, set once the session is
   ending so the window procedure drops clicks, menu choices, a second
   copy's request to open the window and icon re-adds from then on.
-- `OPEN` in [compact/host.rs](../src/compact/host.rs) and in
-  [settings/host.rs](../src/settings/host.rs) — the open window, as an
-  `Rc<Open>`.
+- `OPEN` and `CREATING_HUD` in [compact/host.rs](../src/compact/host.rs), and
+  `OPEN` in [settings/host.rs](../src/settings/host.rs) — the open window, as
+  an `Rc<Open>`, plus a RAII-guarded flag telling synchronous `WM_GETMINMAXINFO`
+  during HUD window creation to apply HUD track bounds before `OPEN` is set.
 - `WINDOW` and `CREATING` in [window.rs](../src/window.rs) — the full
   dashboard's window, and a flag that stops a second one being made while
   WebView2 creation runs the message loop.
@@ -526,8 +594,10 @@ What's going on:
   `Result` tell the cases apart: the outer one is the task (a panic), the
   inner one the rebuild.
 - Publishing happens back on the runtime thread: `CachedJson::publish`
-  serialises the views, and `send_replace` hands the `Snapshot` to the
-  compact window.
+  swaps the newest `Arc<Snapshot>` and bumps the generation (views serialise
+  lazily on first read), `HistoryStore::record` appends the scalar sample,
+  `AlertEngine::evaluate_and_dispatch` updates sustained-breach state, and
+  `send_replace` hands the `Snapshot` to the compact window.
 
 If a tick panics (debug and test builds only), `await` returns
 `Err(JoinError)`, the `Box` went down with the failed task, and the next
@@ -548,20 +618,24 @@ return.
 
 Several types are made to be cloned per request, per task or per window:
 
-- [`AppState`](../src/server/mod.rs) — `Arc`s (the JSON cache, the worker
-  registry, the WebSocket count and cap, the push interval), a
-  `reqwest::Client` and the `closing` receiver. axum clones it for every
-  handler that takes `State`.
+- [`AppState`](../src/server/mod.rs) — `Arc`s (the JSON cache, the history
+  ring, the alert engine, the sampler's `SamplerStats`, the shared
+  `ProbeRunner`, the worker registry, the WebSocket count and cap,
+  the push interval) and the `closing` receiver. axum
+  clones it for every handler that takes `State`.
 - [`Panel`](../src/server/control.rs) — the command sender, a `Status`
-  receiver, the public server's `active_ws` and `max_ws`, and the start
-  time. Cloned into the tray, the Settings window and the private
+  receiver, the public server's `active_ws` and `max_ws`, the shared
+  `CachedJson`, `SamplerStats`, `AlertEngine`, `ProbeRunner`, and the
+  start time. Cloned into the tray, the Settings window and the private
   listener's `Control`.
 - [`compact::Feed`](../src/compact/host.rs) — the `readings` receiver, the
-  runtime `Handle` and a `reqwest::Client`.
+  shared `HistoryStore`, `AlertEngine` and `ProbeRunner`, and the runtime
+  `Handle`.
 - `reqwest::Client` — internally `Arc`'d, so cloning shares the connection
   pool.
 - `TrayHandle` ([tray.rs](../src/tray.rs)) — `Clone`; the hidden window's
-  handle as a `usize` plus an `Arc` to `PendingUrl`.
+  handle as a `usize` plus `Arc`s to `PendingUrl`, `PendingAlerts`,
+  `PendingAlertState` and `PendingTelemetry`.
 
 If you add a shared resource, follow the same pattern: hold an `Arc`, or a
 type that is already a cheap handle (a channel end, a `reqwest::Client`),
@@ -570,13 +644,14 @@ never a plain owned value that every clone would copy.
 ### Per-run server state
 
 `server::serve` builds a new `AppState` every time a listener starts: a new
-`WorkerRegistry`, a new `reqwest::Client` for the service checks and a new
-`closing` channel. Only what comes in through `Serve` — `sampler_json`,
-`push_interval_ms`, `max_ws`, `active_ws`, and `control` for the private
-listener — outlives a run. So Stop serving, Restart or a move drops
-unclaimed worker ids and the probe connection pool, and a worker id from
-one listener isn't valid on the other. Both listeners share the same
-`Arc<CachedJson>` and `push_interval_ms`.
+`WorkerRegistry` and a new `closing` channel. Only what comes in through
+`Serve` — `sampler_json`, `history`, `alerts`, `stats`, `probes`,
+`api_token`, `push_interval_ms`, `max_ws`, `active_ws`, and `control` for
+the private listener — outlives a run. So Stop serving, Restart or a move
+drops unclaimed worker ids while preserving probe history, TLS expiry cache
+and hot-reloaded `api_token`; a worker id from one listener isn't valid on
+the other. Both listeners share the same `Arc<CachedJson>`, `Arc<ProbeRunner>`
+and `push_interval_ms`.
 
 ### Borrowed views over `Snapshot`
 
@@ -585,8 +660,8 @@ three borrowed views do: `HttpSystemView<'a>`, `WsSystemView<'a>` and
 `NetworkView<'a>`. They're built by `Snapshot::http_view`, `ws_view` and
 `network_view` and serialised at once. The `'a` lifetime means they cannot
 outlive the snapshot they borrow from — which is fine because they are
-only built inside `CachedJson::publish`, each for one call to
-`serde_json::to_vec`.
+only built lazily inside `CachedJson::cached` on the first read of each
+generation, each for one call to `serde_json::to_vec`.
 
 This avoids cloning the snapshot's vectors and strings (`disks`, the three
 process lists, `interfaces`, `network_stats` and the rest) only to feed
@@ -594,13 +669,13 @@ them to serde.
 
 ### Threads that stop when their owner goes
 
-`CpuTemp` and the Windows `gpu::Reader` own an `Arc` to their latest value
-(`Arc<AtomicU64>`, `Arc<Mutex<Latest>>`) and give their thread only a
-`Weak`. On each poll the thread upgrades the `Weak`. Once the
-`SamplerState` that owns the reader is dropped, the upgrade fails and the
-thread returns. There is no stop flag and no join: dropping the owner is
-the stop signal, and the thread notices at its next poll, within about a
-second.
+`CpuTemp`, Windows `gpu::Reader`, and Linux `gpu_nvidia_linux::Reader` each
+own an `Arc` to their latest value (`Arc<AtomicU64>`, `Arc<Mutex<Latest>>`,
+`Arc<Mutex<Vec<Gpu>>>`) and give their thread only a `Weak`. On each poll the
+thread upgrades the `Weak`. Once the `SamplerState` that owns the reader is
+dropped, the upgrade fails and the thread returns. There is no stop flag and
+no join: dropping the owner is the stop signal, and the thread notices at its
+next poll, within about a second.
 
 ## Shutdown propagation
 
@@ -723,7 +798,8 @@ waits on `ShutDown` before it answers: until step 7, or for
 on before Vigil has finished stopping" and lets the session end. While
 `ending` is set, the window procedure lets go of what was queued behind
 `WM_ENDSESSION` or arrives later (`WM_TRAY`, `WM_COMMAND`,
-`WM_OPEN_DASHBOARD`, `WM_SERVER_CHANGED`, `WM_TIMER` and `TaskbarCreated`), so nothing reopens
+`WM_OPEN_DASHBOARD`, `WM_SERVER_CHANGED`, `WM_ALERT_NOTIFY`, `WM_ALERT_STATE`,
+`WM_TIMER` and `TaskbarCreated`), so nothing reopens
 and the icon doesn't come back. The `WM_CLOSE` from step 3 waits in the
 queue until the tray thread has answered. The closes it leads to do
 nothing the second time, unless `window::close` had to leave the full

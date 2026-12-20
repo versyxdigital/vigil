@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, type Ref } from "vue";
+import { ref, computed, watch, type Ref } from "vue";
 import { orderBy } from "lodash";
 import { sizeText } from "@/utilities/format-size";
 
@@ -12,18 +12,43 @@ const props = defineProps<{
   excludeColumns?: Array<string>;
 }>();
 
+// Resource columns sort largest first when switched to; identifiers and names
+// start ascending. Pressing the active column flips its direction.
+const DESC_FIRST_COLUMNS = new Set(["mem", "cpu", "gpu"]);
+
 // The column and direction the rows are sorted by: the caller's to begin
 // with, then the user's, from the headers. They stay as new data comes in,
 // so a live reading doesn't undo a sort the user chose.
 const tableSortKey = ref(props.sortKey ?? "mem");
 const tableSortOrder: Ref<"asc" | "desc"> = ref(props.sortOrder === "asc" ? "asc" : "desc");
 
+watch(
+  () => props.sortKey,
+  (next) => {
+    if (!next) return;
+    tableSortKey.value = next;
+    tableSortOrder.value = DESC_FIRST_COLUMNS.has(next) ? "desc" : "asc";
+  },
+);
+
+// Effective sort column: falls back to ``sortKey`` or the first column when
+// a previously selected optional column (such as ``gpu``) disappears.
+const effectiveSortKey = computed(() => {
+  if (headers.value.length === 0 || headers.value.includes(tableSortKey.value)) {
+    return tableSortKey.value;
+  }
+  if (props.sortKey && headers.value.includes(props.sortKey)) {
+    return props.sortKey;
+  }
+  return headers.value[0];
+});
+
 // The rows as shown: the data given, in that order. A nested table is a
 // single object, one row, with nothing to sort.
 const tableData = computed(() =>
   props.nested
     ? props.data
-    : orderBy(props.data ?? [], tableSortKey.value, tableSortOrder.value),
+    : orderBy(props.data ?? [], effectiveSortKey.value, tableSortOrder.value),
 );
 
 // Process memory (``mem``) arrives in MiB; show it in MiB / GiB / TiB.
@@ -64,10 +89,6 @@ const headers = computed(() => {
   }
   return getFilteredHeaders([...seen]);
 });
-
-// Resource columns sort largest first when switched to; identifiers and names
-// start ascending. Pressing the active column flips its direction.
-const DESC_FIRST_COLUMNS = new Set(["mem", "cpu", "gpu"]);
 
 const changeOrder = (key: string) => {
   if (tableSortKey.value === key) {
@@ -128,13 +149,13 @@ const verticalData = computed(() => {
         >
           <span class="me-1 indicators">
             <font-awesome-icon
-              v-if="tableSortOrder === 'asc' && tableSortKey === header"
-              :class="{ active: tableSortKey === header }"
+              v-if="tableSortOrder === 'asc' && effectiveSortKey === header"
+              :class="{ active: effectiveSortKey === header }"
               icon="fa-solid fa-caret-up"
             />
             <font-awesome-icon
               v-else
-              :class="{ active: tableSortKey === header }"
+              :class="{ active: effectiveSortKey === header }"
               icon="fa-solid fa-caret-down"
             />
           </span>

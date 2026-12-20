@@ -6,6 +6,7 @@ import type {
   OpenTarget,
   ServerAction,
   Settings,
+  TestAlertRequest,
 } from "@/interfaces/Control";
 
 /** How many log lines the page keeps, to match what the collector keeps. */
@@ -141,6 +142,10 @@ export const useControlStore = defineStore("control", {
     },
     open(target: OpenTarget) {
       return send<null>(`/open/${target}`, "POST");
+    },
+    async testAlert(payload?: TestAlertRequest): Promise<string> {
+      const result = await send<{ message: string }>("/alerts/test", "POST", payload);
+      return result?.message || "Test alert sent.";
     },
     quit() {
       return send<null>("/quit", "POST");

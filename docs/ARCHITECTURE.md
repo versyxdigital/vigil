@@ -19,9 +19,10 @@ For deeper dives, see:
 ## One-line description
 
 A single-process Tokio service that ticks every `ws_push_interval` (1 s by
-default), builds a `Snapshot`, and publishes it four ways: three
-pre-serialised JSON buffers that HTTP and WebSocket handlers read without
-further work, and the `Snapshot` itself, on a watch channel, for the native
+default), builds a `Snapshot`, appends scalar metrics to a bounded
+in-memory history ring, and publishes the snapshot through a lazily
+serialised per-generation JSON cache (zero JSON work while idle; shared
+lock-free `Bytes` buffers once read) plus a watch channel for the native
 compact window. On Windows that process normally lives in the tray and draws
 its own windows; on Linux and macOS it runs headless.
 
@@ -38,20 +39,36 @@ src/
 │                        listener (apply, move_to); publishes Status; run returns an
 │                        error when the server stops by itself and nothing can restart it
 ├── cli.rs               clap flags: --address, --port, --foreground
+├── alerts.rs            sustained-breach alert engine (hysteresis, escalation, cooldowns,
+│                        probe outages and HTTPS TLS expiry alerts), bounded 100-entry
+│                        in-memory incident ring (GET /events), top-3 process capture at
+│                        onset, desktop sink hook and async webhook dispatcher
 ├── config.rs            settings.json: load (first-run defaults, legacy directory migration,
 │                        BOM), peek_settings (a read that never writes), validate,
-│                        is_web_address, merged, atomic save; utilisation thresholds;
-│                        MIN_/MAX_PROBE_TIMEOUT;
-│                        window.json (private port, window places, theme, live)
+│                        is_web_address, is_probe_address, parse_tcp_target, merged,
+│                        atomic save; utilisation & temperature thresholds, alert settings,
+│                        optional api_token; MIN_/MAX_PROBE_TIMEOUT;
+│                        window.json (private port, Compact/HUD/Full/Settings places,
+│                        theme, live, always-on-top pin, HUD mode, tray meter, hotkey)
+├── desktop.rs           Windows desktop & tray helpers: global hotkey parser, HKCU Run
+│                        startup registry helper, live tray tooltip formatter, 8-step
+│                        quantised CPU/RAM tray meter icon & alert badge renderer
+├── diagnostics.rs       privacy-safe Markdown diagnostics summary builder (used by native
+│                        Settings → About → Copy Markdown; redacts tokens/webhooks)
 ├── log.rs               tracing: stdout, app.log (4 MiB cap; written only while logging
 │                        is on) and the last 2000 lines in memory; level and on/off
 │                        changed at run time; colour decisions
 ├── tray.rs              Windows: the launcher hand-off, the single-instance mutex, the
-│                        `tray` thread (icon, menu, message loop) that opens and owns
-│                        every window, and what each opener falls back to; retries an
-│                        icon the taskbar can't take; holds a sign-out until Vigil stops
+│                        `tray` thread (icon, opt-in 8-step meter icon, live tooltip,
+│                        alert badges & NIF_INFO notifications, global hotkey, menu,
+│                        message loop) that opens and owns every window, and what each
+│                        opener falls back to; retries an icon the taskbar can't take;
+│                        holds a sign-out until Vigil stops
 ├── frame.rs             Windows: what all the windows share (no title bar, remembered
-│                        place, smallest size, DPI changes, taskbar icons)
+│                        place, always-on-top pin, mode switching, track bounds, DPI
+│                        changes, taskbar icons)
+├── history.rs           bounded in-memory ring buffer (900 samples, columnar) feeding
+│                        GET /history and seeding the compact window's sparklines on open
 ├── window.rs            Windows: the full dashboard's window, a WebView2 control;
 │                        a quit while it is being made is no failure (not_made)
 ├── window_none.rs       its stand-in where it isn't built (MinGW without the feature)
@@ -83,43 +100,52 @@ src/
 ├── snapshot.rs          shared data model + per-endpoint projections (views)
 ├── sampler.rs           the tick loop and its Clock (the period on a watch channel, so
 │                        set_interval retimes the running loop), refresh tiers,
-│                        SamplerState, the ArcSwap JSON cache and the readings watch
-│                        channel
+│                        SamplerState, the lazy per-generation ArcSwap JSON cache,
+│                        SamplerStats (self-footprint) and the readings watch channel
 ├── metrics/             per-domain collectors, called from SamplerState::refresh
 │   ├── mod.rs           which collectors each platform compiles; bytes_to_gib, round1,
 │   │                    round2, without_marks (trademark signs out of CPU/GPU names)
-│   ├── cpu.rs           model, usage, freq, package temp, load average (Unix)
+│   ├── battery.rs       battery & AC power (Windows GetSystemPowerStatus, Linux sysfs,
+│   │                    macOS IOKit; omitted on desktops; 15-tick slow tier)
+│   ├── cpu.rs           model, usage, per_core, freq, package temp, load average (Unix)
 │   ├── temp_windows.rs  Windows: the `cpu-temp` reader thread (shared memory, WMI, PDH)
 │   ├── temp_parse.rs    parsers for those sources (tested on every platform)
-│   ├── gpu.rs           the graphics card: which reader this platform has
-│   ├── gpu_windows.rs   Windows: the `gpu` reader thread (PDH counters, D3DKMT)
-│   ├── gpu_counters.rs  adds those counters up (tested on every platform)
-│   ├── gpu_linux.rs     Linux: what amdgpu publishes under /sys/class/drm (the card
-│   │                    with the most memory, the lowest number on a tie; the first
-│   │                    hwmon temperature that is plausible, first_plausible)
+│   ├── gpu.rs           the graphics cards: primary + full list across platforms
+│   ├── gpu_windows.rs   Windows: the `gpu` reader thread (PDH counters, D3DKMT multi-GPU)
+│   ├── gpu_counters.rs  orders adapters and adds counters up (tested on every platform)
+│   ├── gpu_linux.rs     Linux: DRM sysfs (amdgpu) combined with optional NVML cards
+│   ├── gpu_nvidia_linux.rs Linux: optional `gpu-nvml` thread via `dlopen("libnvidia-ml.so.1")`
+│   │                    (dormant without NVIDIA PCI hardware; respects runtime_status)
 │   ├── pdh.rs           Windows: one performance counter over all its instances
+│   ├── pressure.rs      Linux Pressure Stall Information (/proc/pressure; 5-tick slow tier)
 │   ├── smbios.rs        kind and maker of the memory fitted, from the firmware
-│   ├── mem.rs           total/used/free/percent (psutil-compatible)
+│   ├── mem.rs           total/used/free/percent + swap/pagefile (zero extra syscalls)
 │   ├── disk.rs          root + all mounts (statvfs / GetDiskFreeSpaceExW)
 │   │                    + I/O deltas (/proc/diskstats / IOCTL_DISK_PERFORMANCE)
-│   ├── net.rs           throughput: each interface's own byte delta, added up (no
-│   │                    loopback; Windows NDIS filters hidden via GetIfTable2) +
-│   │                    per-iface stats + /proc/net/dev drops
+│   │                    + drive temperatures (hwmon / IOCTL_STORAGE_QUERY_PROPERTY, 30-tick)
+│   ├── net.rs           aggregate & per-iface live rates (no loopback; Windows NDIS filters,
+│   │                    discards & link speeds via one GetIfTable2 pass; Linux drops & speeds)
 │   ├── platform.rs      distro, kernel, uptime string, current user
 │   └── process.rs       top-N by memory, by CPU and by GPU share; PSS-or-RSS detection
 └── server/              axum HTTP + WS layer
-    ├── mod.rs           routes() both listeners serve, the public and private routers,
-    │                    AppState, serve(), bind (port search), resolve_addr (host
-    │                    names looked up on the blocking pool), browsable, the probes
-    │                    client
-    ├── control.rs       Panel (what Settings changes), guard, and the /control API
-    ├── http.rs          POST /worker, GET /system, /network, /probes; the dashboard's
-    │                    files; the public /control 404
+    ├── mod.rs           routes() both listeners serve, the public (with optional auth::guard)
+    │                    and private routers, AppState, serve(), bind (port search),
+    │                    resolve_addr (host names looked up on the blocking pool),
+    │                    browsable, the probes client
+    ├── auth.rs          optional public read-only auth middleware (Bearer, Basic, HttpOnly
+    │                    vigil_auth cookie) backed by hot-reloadable Arc<ArcSwap<String>>;
+    │                    GET /auth/status, POST /auth, DELETE /auth
+    ├── control.rs       Panel (what Settings changes, test alerts, diagnostics export),
+    │                    guard, and the /control API
+    ├── http.rs          POST /worker, GET /system, /network, /history, /events, /probes,
+    │                    /metrics; the dashboard's files; the public /control 404
+    ├── metrics_export.rs lazy Prometheus 0.0.4 exposition renderer for GET /metrics
     ├── ws.rs            WebSocket upgrade, connection cap and per-client push loop
     ├── worker.rs        single-use 5-second ids for the WS handshake; generate_id
     │                    (also the control API's token)
-    └── probes.rs        service checks (parallel reqwest: HEAD, then GET on 405); the
-                         timeout held to 0.1–120 s
+    └── probes.rs        shared single-flight ProbeRunner (15 s TTL cache, parallel HTTP/HTTPS
+                         HEAD->GET and tcp://host:port probes, hourly-cached TLS leaf DER
+                         expiry inspection, 60-sample rolling uptime/latency ring)
 
 ui/                      the native windows' layouts, in Slint's language
 ├── vigil.slint          the one file build.rs compiles; re-exports the others
@@ -163,15 +189,19 @@ payload (`skip_serializing_if`):
 | Disk usage | `statvfs` (psutil/df arithmetic) | `GetDiskFreeSpaceExW` | `statvfs` |
 | Disk I/O + IOPS | `/proc/diskstats`, every `/sys/block` device but `loop*` and `ram*` (whole disks, and stacked `dm-N` / `mdN` counted again on top of them) | `IOCTL_DISK_PERFORMANCE` on `\\.\PhysicalDriveN` | zeros |
 | Disk I/O per partition (`disks[].io`) | `/proc/diskstats`, the partition's row | `IOCTL_DISK_PERFORMANCE` on `\\.\C:` (drive letters only) | left out |
+| Drive temperature (`disks[].temp`) | `/sys/block/<dev>/device/hwmon` (unwrapping `dm-` slaves; 30-tick) | `IOCTL_STORAGE_QUERY_PROPERTY` (`StorageDeviceTemperatureProperty`, admin-free on NVMe; 30-tick) | left out |
 | CPU temperature | sysinfo components, then `/sys/class/thermal` | HWiNFO / Afterburner shared memory, LibreHardwareMonitor or OpenHardwareMonitor WMI, live ACPI thermal zone, else `0` | sysinfo components |
-| GPU | `/sys/class/drm` (`amdgpu`), else `null` | "GPU Engine" / "GPU Adapter Memory" PDH counters, `D3DKMT` for name, memory size and temperature | `null` |
+| GPU (`gpu`, `gpus[]`) | `/sys/class/drm` (`amdgpu`) + optional `gpu-nvml` thread via `dlopen("libnvidia-ml.so.1")`, multi-GPU | "GPU Engine" / "GPU Adapter Memory" PDH counters, `D3DKMT` for name, memory size and temperature, multi-GPU | `null` / left out |
 | GPU per process (`gpu`, `processes_by_gpu`) | left out | the same counters, by pid | left out |
 | Memory type and maker | SMBIOS table, root only, else `""` | SMBIOS table (`GetSystemFirmwareTable`) | `""` |
+| Swap / pagefile (`mem.swap_*`) | `sys.total_swap()` / `used_swap()` | `sys.total_swap()` / `used_swap()` | `sys.total_swap()` / `used_swap()` |
+| Pressure Stall (`pressure`) | `/proc/pressure/{cpu,memory,io}` (5-tick) | left out | left out |
+| Battery / AC power (`battery`) | `/sys/class/power_supply` (15-tick; left out on desktops) | `GetSystemPowerStatus` (15-tick; left out on desktops) | IOKit `IOPSCopyPowerSourcesInfo` (15-tick; left out on desktops) |
 | Load average | `getloadavg(3)` | `null` | `getloadavg(3)` |
 | Process memory | PSS when readable, else RSS | working set (`"rss"`) | RSS |
-| Network throughput | every interface but loopback | sysinfo's adapters (connected, with a hardware address), NDIS filter interfaces hidden | every interface but loopback |
+| Network throughput | every interface but loopback (per-adapter rates kept for all) | sysinfo's adapters (connected, with a hardware address), NDIS filter interfaces hidden | every interface but loopback |
 | `/network` interfaces | all, loopback included | the same as throughput | all, loopback included |
-| Net drop counters | `/proc/net/dev` | `0` | `0` |
+| Net drop counters & link speed | `/proc/net/dev` & `/sys/class/net/*/speed` (5-tick) | `GetIfTable2` (`InDiscards`/`OutDiscards`, active link speed) | `0` / left out |
 | Tray and own windows | none (headless) | tray icon, compact window, Settings, full dashboard's window | none (headless) |
 | Shutdown | Ctrl-C, SIGTERM | Tray copy: Quit (tray menu or Settings), sign-out or shutdown (`WM_ENDSESSION`). `--foreground`: Ctrl-C, Ctrl-Break, console close (sign-out and shutdown end it without a clean stop) | Ctrl-C, SIGTERM |
 
@@ -180,14 +210,15 @@ With no tray and no private listener, a public server that stops by itself
 also ends the process, with exit status 1 (see [Shutdown](#shutdown)).
 Restart is not a shutdown: it runs in the same process.
 
-Modules are gated in `main.rs`: `compact`, `native`, `settings` and `ico`
+Modules are gated in `main.rs`: `compact`, `desktop`, `native`, `settings` and `ico`
 compile on Windows and, on every platform, into test builds; `frame` and
 `tray` are Windows-only; `window` is `window.rs` on MSVC (or MinGW with the
 `window-on-mingw` feature) and `window_none.rs` in other Windows builds. Inside those,
 `compact/host.rs`, `settings/host.rs` and `native/shell.rs` are
 Windows-only. In `metrics/`, `temp_parse` and `gpu_counters` build on
-Windows and in tests everywhere, `gpu_linux` on Linux only, and
-`temp_windows`, `gpu_windows` and `pdh` on Windows only.
+Windows and in tests everywhere, `gpu_linux` on Linux only, `gpu_nvidia_linux`
+on Linux and in tests everywhere, and `temp_windows`, `gpu_windows` and `pdh`
+on Windows only.
 
 ## Data flow
 
@@ -195,8 +226,8 @@ The producer/consumer split is the single most important shape of this
 service. **One producer, many consumers, zero per-request work.**
 
 ```
-     sysinfo, /proc, /sys, Win32 (disk IOCTLs,          Windows only, own threads:
-     GetDiskFreeSpaceExW, GetIfTable2, SMBIOS)          `cpu-temp`, `gpu` (1 s polls)
+     sysinfo, /proc, /sys, IOKit, Win32 (disk IOCTLs,    Own reader threads (1 s polls):
+     GetDiskFreeSpaceExW, GetIfTable2, SMBIOS, power)    Windows `cpu-temp`/`gpu`, Linux `gpu-nvml`
                     |                                              |
                     v   spawn_blocking                             | newest reading,
                 +---+------------------+                           | read each tick
@@ -206,27 +237,32 @@ service. **One producer, many consumers, zero per-request work.**
                            | build
                            v
                 +----------+-----------+
-                |       Snapshot       |
+                |     Arc<Snapshot>    |
                 +----------+-----------+
-                           | project + serde_json (x3), and Arc::new
-         +-----------------+-----------------+-------------------+
-         v                 v                 v                   v
-    http_system        ws_system          network       watch<Arc<Snapshot>>
-   ArcSwap<Bytes>    ArcSwap<Bytes>    ArcSwap<Bytes>            |
-         |                 |                 |                   v
-    GET /system       WS /connect       GET /network      compact window
-         v                 v                 v           (Windows; reads the
-     load ->           load ->           load ->          Snapshot itself)
-   send bytes        send frame        send bytes
+                           | store generation + ring append (no eager serde_json)
+          +-----------------+-----------------+-------------------+-------------------+------------------+
+          v                 v                 v                   v                   v                  v
+     http_system        ws_system          network          HistoryStore         AlertEngine    watch<Arc<Snapshot>>
+    lazy ArcSwap       lazy ArcSwap       lazy ArcSwap      900-pt ring        100-item ring             |
+          |                 |                 |                   |                   |                  v
+     GET /system       WS /connect       GET /network       GET /history        GET /events       compact window
+          v                 v                 v                   v                   v           (Windows; seeds
+      hit -> clone      hit -> clone      hit -> clone       slice tail         newest first      sparklines, reads
+     send bytes        send frame        send bytes          send JSON         + tray/webhooks    Snapshot itself)
 ```
 
-Every read path — HTTP handler or WebSocket push — is one atomic pointer load
-and one refcount bump on the shared `Bytes` buffer. No serialisation, no
-copies, no metric reads, no locks. The WebSocket path also checks the bytes
-are UTF-8 as it wraps them in a text frame, a scan without a copy. The public
-listener and the window's private one read the same `Arc<CachedJson>`.
+Each sampler tick stores one `Arc<Snapshot>` and bumps a generation counter
+without running `serde_json`. On a cache hit (the same generation), every
+HTTP or WebSocket read is two atomic pointer loads and a `Bytes` refcount
+bump — no serialisation, no copies, no metric reads, no locks. Only the
+first reader of a given view in a new generation serialises that projection,
+so when Vigil sits idle in the tray or drives only its native compact
+window, zero JSON serialisation occurs per tick. The WebSocket path also
+checks the bytes are UTF-8 as it wraps them in a text frame, a scan without
+a copy. The public listener and the window's private one share the same
+`Arc<CachedJson>`, `Arc<HistoryStore>` and `Arc<AlertEngine>`.
 
-The three buffers exist because the wire formats differ:
+The three cached JSON slots exist because the wire formats differ:
 
 - `http_system` — full payload for `GET /system` ([HttpSystemView](../src/snapshot.rs)).
 - `ws_system` — slimmer WebSocket frame; `uptime` is top-level, no
@@ -234,19 +270,26 @@ The three buffers exist because the wire formats differ:
 - `network` — interface list + per-iface stats for `GET /network`
   ([NetworkView](../src/snapshot.rs)).
 
-The fourth output, the watch channel, keeps the newest `Snapshot` on every
+The history ring (`HistoryStore`) records scalar telemetry on each post-seed
+tick, and the watch channel keeps the newest `Arc<Snapshot>` on every
 platform, though only the compact window on Windows subscribes to it.
 
 WebSocket frames are not tied to sampler ticks: each session runs its own
 timer and re-reads `AppState::push_interval_ms` before every frame, so a
 frame carries whatever buffer is newest when it goes out.
 
-On the public API, `/probes` is the only handler that does real work per
-request: it reads the probe list from `settings.json` on the blocking pool
-and issues live HTTP HEAD/GET checks against those URLs. `POST /worker`
-makes a random id, stores it and starts a 5-second expiry task. On the
-private listener, the `/control` handlers read and write the settings file,
-wait on the supervisor and start programs.
+On the public API (guarded by `auth::guard` whenever `api_token` is non-empty),
+`/probes` deduplicates live HTTP/HTTPS (`HEAD` → `GET` on 405, plus hourly TLS
+leaf expiry) and `tcp://host:port` checks through a shared single-flight
+`ProbeRunner` (15 s TTL cache, 60-sample rolling history) and feeds results
+into `AlertEngine`, `/metrics` renders Prometheus 0.0.4 text exposition lazily
+from the cached snapshot, footprint, cached probes and active alert state,
+`/history` slices the in-memory ring buffer and serialises the requested tail,
+`/events` returns the newest sustained-breach, probe-outage and TLS-expiry
+incidents from `AlertEngine`, and `POST /worker` makes a random id, stores it
+and starts a 5-second expiry task. On the private listener, the `/control`
+handlers read and write the settings file, test alert delivery, wait on the
+supervisor and start programs.
 
 ## Process model
 
@@ -280,8 +323,14 @@ wait on the supervisor and start programs.
             |                          with the same kinds of task under it;
             |                          lives for the whole run
             |
-            +-- status forwarder ----- Windows tray only: each Status
-            |                          change -> TrayHandle::set_url(url)
+            +-- status, alert & ------ Windows tray only: forwards Status URLs,
+            |   telemetry forwarders   AlertEngine summaries, and throttled (<= 0.5 Hz)
+            |                          CPU/RAM/GPU metrics to tray tooltip & meter icon
+            +-- probe monitor -------- 30 s fallback task checking configured
+            |                          probes when alerts are on and no viewer
+            |                          has polled /probes recently
+            +-- webhook tasks -------- bounded (max 8) on-demand async POSTs
+            |                          spawned when alerts fire or recover
             |
             +-- tray-thread work ----- spawned from the tray thread through
                                        compact::Feed's runtime Handle: the
@@ -298,17 +347,17 @@ The OS threads:
 | blocking pool | every platform | each tick's `SamplerState::refresh` (and a new `SamplerState` after a failed tick); name lookups of the listen address (`resolve_addr`) and, through reqwest, of the service checks' hosts; the look-only reads of `settings.json` (`config::peek_settings_off_thread`). Tokio makes these threads as they are needed |
 | `tray` | Windows tray copy | the hidden tray window, the icon and menu, the compact window, Settings and the full dashboard's window, and the Win32 message loop they all share |
 | `cpu-temp` | Windows | the CPU temperature (shared memory, WMI, thermal zones) |
-| `gpu` | Windows | the GPU reading and each process's GPU share |
+| `gpu` | Windows | all GPU readings and each process's GPU share |
+| `gpu-nvml` | Linux (with NVIDIA display PCI hardware) | NVIDIA GPU readings via `dlopen("libnvidia-ml.so.1")`, deferring initialisation while all cards are runtime-suspended |
 
-`cpu-temp` and `gpu` are owned by `SamplerState`, so every Windows process
-that samples has them, the tray copy and a `--foreground` one alike. Each
-polls, publishes its newest reading for the tick to pick up (an `AtomicU64`,
-a `Mutex<Latest>`), and sleeps 1 s, whatever `ws_push_interval` is. Each
-holds only a `Weak` and returns at the top of its next loop once the state
-has been dropped, so a new `SamplerState` (at start, or after a failed
-tick) brings new threads and the old ones end after their current poll. If
-a thread can't be started, a warning is logged and that reading stays
-missing (temperature `0`, `gpu` null).
+`cpu-temp`, `gpu` (Windows) and `gpu-nvml` (Linux) are owned by `SamplerState`,
+so every process that samples on those platforms has them, tray or `--foreground`
+alike. Each polls, publishes its newest reading for the tick to pick up (an
+`AtomicU64`, a `Mutex<Latest>`, or a `Mutex<Vec<Gpu>>`), and sleeps 1 s,
+whatever `ws_push_interval` is. Each holds only a `Weak` and returns at the
+top of its next loop once the state has been dropped, so a new `SamplerState`
+(at start, or after a failed tick) brings new threads and the old ones end
+after their current poll.
 
 Single runtime thread for everything async. Each tick's refresh goes to the
 blocking pool so the runtime thread stays free; see invariant 2 for what
@@ -414,9 +463,10 @@ as a warning once per run):
 | Full dashboard (menu, the compact window's expand button) | the WebView2 window | the browser; nothing while the server is stopped |
 | Settings (menu, the gears) | the Settings window | `settings.json` in its usual program |
 
-The compact window and Settings both need `compact::Feed` (the readings and
-a runtime `Handle`). If it can't be made (its probe client fails), `main`
-logs "No compact window" and both fall back.
+The compact window and Settings both need `compact::Feed` (the readings,
+history, alert engine, shared `Arc<ProbeRunner>`, and a runtime `Handle`).
+Building `Feed` cannot fail; `main` shares the supervisor's `ProbeRunner`
+directly with both windows and the listeners.
 
 Restart does not start a new process: the supervisor stops the listener,
 re-reads the settings file and binds again.
@@ -499,10 +549,11 @@ a regression even if tests still pass.
    thread itself.
 
 3. **Per-tick allocation is bounded.** Each tick builds one `Snapshot`
-   (cloning the cached process lists into it), three JSON buffers and one
-   `Arc<Snapshot>` for the watch channel, regardless of client count. Old
-   buffers free as readers drop their `Bytes` clones. Steady-state heap does
-   not scale with concurrent clients.
+   (cloning the cached process lists into it), publishes it by generation into
+   `CachedJson` (whose three JSON buffers serialise lazily on first read per
+   generation) and sends one `Arc<Snapshot>` on the watch channel, regardless
+   of client count. Old buffers free as readers drop their `Bytes` clones.
+   Steady-state heap does not scale with concurrent clients.
 
 4. **CLI flags override the settings file until the user chooses
    otherwise.** `address` and `port` come from CLI if provided, else from
@@ -694,12 +745,13 @@ failing test.
 | Route | Does |
 |---|---|
 | `GET /control/session?token=&next=` | Starts the window's session (303 + cookie; 401 for a wrong token) |
-| `GET /control/status` | `version`; the supervisor's `Status` (`serving`, `listen`, `url`, `address`, `port`, `address_from_cli`, `port_from_cli`, `error`); the public server's `connections {active, max}`; `uptime_secs`; `paths {settings, log}`; `log_level_locked` |
+| `GET /control/status` | `version`; the supervisor's `Status` (`serving`, `listen`, `url`, `address`, `port`, `address_from_cli`, `port_from_cli`, `error`); the public server's `connections {active, max}`; `uptime_secs`; `paths {settings, log}`; `log_level_locked`; `footprint {last_tick_ms, avg_tick_ms, rss_mib, cpu_percent}` |
 | `GET /control/settings` | The settings file, read on the blocking pool with `config::peek_settings`, which never writes it: the defaults if it is missing, can't be read or doesn't parse |
 | `PUT /control/settings` | A JSON object of the keys to change, laid over the file (not the settings in use): validated, applied to the running server, then saved. 200 `{settings, status}` |
 | `POST /control/server/{start,stop,restart}` | Same as the tray menu; 200 with the status body |
 | `GET /control/logs?after=N` | `{lines: [{seq, text}], newest}`: lines numbered above `N` from the in-memory buffer (the last 2000) |
 | `POST /control/open/{logs,settings,browser}` | Opens the log folder, the settings file, or the public dashboard in the default browser (with `explorer.exe`, `open` or `xdg-open`); 204 |
+| `POST /control/alerts/test` | Sends a synthetic test alert through the Windows tray and/or configured webhook (optional JSON overrides for unsaved form fields); 200 `{message}`, 400 invalid/no channels, 502 upstream webhook failure |
 | `POST /control/quit` | 202, then Vigil stops |
 
 Errors are `{"error": "..."}`, a sentence fit to show:
@@ -714,6 +766,7 @@ Errors are `{"error": "..."}`, a sentence fit to show:
   shutting down." once `Supervisor::run` has returned), or `open/browser`
   while the server is stopped.
 - 500 — applied but not saved, or the system couldn't open the path.
+- 502 — upstream webhook delivery failed during `POST /control/alerts/test`.
 
 axum's own rejections are plain text, not JSON: a body that isn't
 `application/json` gets 415, malformed JSON or a bad query (`token`
@@ -768,16 +821,16 @@ renderer, with no WebView2, no GPU and no windowing library.
   `watch` channel beside the JSON cache. A task on the runtime thread,
   spawned through `compact::Feed` and aborted when the window closes, posts
   the window `WM_READINGS` per reading, and the window reads the snapshot
-  itself. Service checks run on the runtime thread (`probes::run`, with the
-  `Feed`'s own client, one run at a time, reading the settings file on the
-  blocking pool), at once on opening and then every 30 seconds, and come
-  back over a channel and `WM_SERVICES`. The layout's buttons post
+  itself. Service checks run on the runtime thread through the shared
+  `Arc<ProbeRunner>` (15 s TTL single-flight cache, reading the settings file
+  on the blocking pool), at once on opening and then every 30 seconds, and
+  come back over a channel and `WM_SERVICES`. The layout's buttons post
   `WM_ASKED` with an `Ask` (minimise, full dashboard, Settings, a link, the
   theme) rather than acting at once, because a press arrives while Slint is
-  handling the mouse. A pressed service link opens in the default browser
-  only if it starts with `http://` or `https://` in any letter case
-  (`link_to_open`, with `config::is_web_address`, the check
-  `Settings::validate` makes).
+  handling the mouse. Only `http://` and `https://` service rows are
+  clickable (rows for `tcp://` checks carry a `TCP` badge and ignore clicks);
+  a pressed link opens in the default browser only if it passes
+  `link_to_open` (`config::is_web_address`).
 - **A card per disk.** The Disk cards are a list (`DiskRow` in the
   layout), one for each disk `view.rs` picks from the snapshot's `disks`:
   everything listed except what has no size, Linux's loop devices and a
@@ -804,19 +857,34 @@ renderer, with no WebView2, no GPU and no windowing library.
   3 sent, 4 received, 5 GPU, 100 + n for the n-th Disk card, and -1 for
   none. A new series needs a number on both sides.
 - **Size.** The first time, it opens at 420×580 (pixels at 100% scaling),
-  52 taller with a GPU and 61 taller for each disk card after the first
-  (counting up to four), scaled for the display and centred on the primary
-  display's work area; after that, where `window.json`'s `place` says. It
+  52 taller with a GPU, 61 taller with a battery, and 61 taller for each disk
+  card after the first (counting up to four), scaled for the display and
+  centred on the primary display's work area; after that, where
+  `window.json`'s `place` says. It
   can't be made smaller than 360×300 and has no maximise box: where other
   windows have Maximise, its button opens the full dashboard. The wheel
   scrolls 48 layout pixels a notch.
 - **The frame** is shared with the other windows
-  ([frame.rs](../src/frame.rs)): `WM_NCCALCSIZE` removes the title bar.
-  `WM_NCHITTEST` is answered in `Shell::handle`: Windows answers first, so
-  the side and bottom borders stay its own, and where it says client area,
-  [bar.rs](../src/native/bar.rs) decides: the top 4 layout pixels resize
-  (the corners within 10 of either side), and the bare bar left of the
-  controls drags.
+  ([frame.rs](../src/frame.rs)): `WM_NCCALCSIZE` removes the title bar,
+  `set_topmost` toggles `HWND_TOPMOST`, `track_bounds` enforces minimum size
+  and fixed HUD client height (including native side/bottom border insets),
+  and `resize_for_mode` transitions cleanly between Compact and HUD placements
+  on the window's current monitor. `WM_NCHITTEST` is answered in
+  `Shell::handle_with_mode`: Windows answers first, so the side and bottom
+  borders stay its own, and where it says client area,
+  [bar.rs](../src/native/bar.rs) decides — the top 4 layout pixels resize in
+  compact mode while the bare bar drags, and in HUD strip mode (`hud_part_at`)
+  vertical edges are disabled while left/right edges resize horizontally and
+  everything left of the controls drags.
+- **Always-on-top pin and HUD strip.** The pin button in the title bar
+  (`Ask::Pin`) toggles `HWND_TOPMOST` and saves `always_on_top` in
+  `window.json`. The compress/expand buttons (`Ask::EnterHud` /
+  `Ask::LeaveHud`) persist the outgoing mode's `WindowPlace`, flip `hud_mode`,
+  and resize into the 36-logical-px horizontal HUD strip (live CPU, GPU, RAM,
+  and compact network rates) or back to the vertical card stack. While in HUD
+  mode, the 30 s service-check timer is paused (the background probe monitor
+  handles alerting if enabled). The tray's global hotkey (`WM_HOTKEY`) calls
+  `compact::toggle` to show/restore or hide the window.
 - **Shared with Settings.** Everything above that isn't about readings is
   in [src/native/](../src/native/mod.rs) and frame.rs: `surface.rs`,
   `bar.rs`, `keys.rs`, `clipboard.rs`, and `shell.rs`, the
@@ -847,8 +915,9 @@ renderer, with no WebView2, no GPU and no windowing library.
   Settings follow, and saves it even while this window is closed. Whether
   the window follows the readings live or is static is set from Settings'
   Connections tab (`compact::set_live`, which catches up at once when
-  switched to live). That tab shows the current mode. Both are
-  kept in `window.json` (`light`, `paused`).
+  switched to live). That tab shows the current mode. Theme, live state,
+  always-on-top pin and HUD mode are kept in `window.json` (`light`,
+  `paused`, `always_on_top`, `hud_mode`).
 - **Kept in step with the page.** `view.rs` words every figure as
   `web/src/components/compact/` does (units, uptime, the 800 ms "slow"
   threshold, the temperature colours), `spark.rs` draws `SparkLine.vue`'s
@@ -869,7 +938,7 @@ renderer, with no WebView2, no GPU and no windowing library.
 Settings ([src/settings/](../src/settings/mod.rs),
 [ui/settings.slint](../ui/settings.slint)) is the second window drawn
 this way: the web Settings page's sections as tabs (Server, Connections,
-Logs, Checks, About), as wide as the compact window and in its style. The
+Logs, Checks, Alerts, About), as wide as the compact window and in its style. The
 first time, it opens at 420×480 (pixels at 100% scaling), centred on the
 primary display's work area as the compact window is, then moved 40 pixels
 right and down so it doesn't sit squarely over it; it can't be made smaller
@@ -891,26 +960,32 @@ jobs; without one the tray opens the settings file instead.
 ```
 
 - **One way in.** `Panel` ([control.rs](../src/server/control.rs)) is what
-  Settings shows and changes: status, `change`, `server`, `open`, `quit`.
+  Settings shows and changes: status, `change`, `server`, `open`,
+  `test_alert`, `quit`.
   The window calls it directly; the `/control` routes are thin wrappers
   around the same calls. So a change is validated, applied and saved the
   same way whichever asked for it. As it opens, the window reads
   `settings.json` with `config::peek_settings`, which never creates, moves
   or rewrites the file (a missing one shows the defaults); a save goes
   through `Panel::change`, which reads it with `read_settings` and writes
-  it. Two things skip `Panel`: the "Live readings" switch on the
-  Connections tab goes straight to the compact window
-  (`compact::set_live`, kept in `window.json`), and the About tab's links
-  open in the browser, and only if they start with `https://`.
+  it. Three local desktop controls skip `Panel`: the "Live readings" switch on
+  the Connections tab goes straight to the compact window (`compact::set_live`,
+  kept in `window.json`), the Desktop & Tray controls on that tab update
+  Windows sign-in startup (`desktop::set_startup_enabled`, HKCU Run) and live
+  tray state (`tray::set_tray_meter` / `tray::set_hotkey`, kept in
+  `window.json`), and the About tab's links open in the browser only when they
+  start with `https://`.
 - **The rules are the page's.** `form.rs` works out, for each form, what
   differs, what is wrong, and the JSON to send, with the page's wording; a
-  check's address must pass `config::is_web_address`, as in
-  `Settings::validate`. The server form is compared with the address and
-  port a start would use (the supervisor's `Status`, so a `--address` or
-  `--port` counts); the others with the saved settings. An untouched
-  server form follows changes made elsewhere, from the tray or a Restart.
-  The layout asks for those verdicts through `pure` callbacks, so they are
-  worked out again exactly when a field or the saved state changes.
+  check's address must pass `config::is_probe_address` (`http://`, `https://`
+  or `tcp://host:port`), and an optional `api_token` must contain cookie-safe
+  printable ASCII up to 256 characters, as in `Settings::validate`. The server
+  form is compared with the address and port a start would use (the
+  supervisor's `Status`, so a `--address` or `--port` counts); the others with
+  the saved settings. An untouched server form follows changes made elsewhere,
+  from the tray or a Restart. The layout asks for those verdicts through `pure`
+  callbacks, so they are worked out again exactly when a field or the saved
+  state changes.
 - **Nothing blocks the tray thread.** A press becomes a `Request`, which
   the window is posted (a press arrives in the middle of Slint handling
   the mouse). Changes and server actions wait on the supervisor on the
@@ -960,7 +1035,7 @@ Windows; under systemd, the `HOME` of the unit's `User=`):
 | File | Holds |
 |---|---|
 | `~/.vigil/settings.json` | the settings below |
-| `~/.vigil/window.json` | Windows: where the windows were, the private listener's port, the compact window's theme and live mode |
+| `~/.vigil/window.json` | Windows: where the windows (including HUD strip) were, the private listener's port, the compact window's theme, live mode, always-on-top pin and HUD mode, plus tray meter and global hotkey preferences |
 | `~/.vigil-logs/app.log` | the log |
 | `%LOCALAPPDATA%\Vigil\WebView2` | Windows, builds with the full dashboard's window, once it has been opened: that window's WebView2 profile (its cache, and the page's `localStorage`, kept per origin: the theme and the live/static mode) |
 
@@ -973,8 +1048,11 @@ Windows; under systemd, the `HOME` of the unit's `User=`):
 | `max_ws_connections` | `20` | 0–10000 (0 turns every live dashboard away) | to new connections |
 | `ws_push_interval` | `1.0` | 0.1–3600 seconds | from the next tick: the running sampler is retimed |
 | `usage_thresholds` | CPU, memory, disk 80/95, GPU 85/95 | `cpu`, `gpu`, `memory` and `disk` pairs with `0 < warning < critical <= 100` | from the next sampler tick |
-| `probes` | two `{name, url}` checks, `edcs.app` and `api.edcs.app` | at most 50; each needs a name and an `http://` or `https://` URL, in any letter case (saved as typed) | at the next check |
-| `probe_timeout` | `5.0` | 0.1–120 seconds | at the next check |
+| `temp_thresholds` | CPU 75/90 °C, GPU 80/92 °C, disk 55/65 °C | `cpu`, `gpu` and `disk` pairs with `0 < warning < critical <= 150` | from the next sampler tick |
+| `alerts` | enabled, desktop on, sustain 10 s, cooldown 300 s, no webhook, format `"auto"` | `enabled`, `desktop_notifications`, `sustain_seconds` (`1..=3600`), `cooldown_seconds` (`0..=86400`), empty or `http(s)://` `webhook_url`, `webhook_format` (`auto`, `generic`, `ntfy`, `discord`, `slack`) | at once in `AlertEngine` (disabling resolves active incidents) |
+| `probes` | two `{name, url}` checks, `edcs.app` and `api.edcs.app` | at most 50; each needs a name and an `http://`, `https://` or `tcp://host:port` target, in any letter case (saved as typed) | invalidates `ProbeRunner` cache immediately |
+| `probe_timeout` | `5.0` | 0.1–120 seconds | invalidates `ProbeRunner` cache immediately |
+| `api_token` | `""` | empty or cookie-safe printable ASCII up to 256 chars (no spaces, `"`, `,`, `;` or `\`) | hot-reloaded at once; setting or rotating a non-empty token bumps `auth_epoch` and closes open public WebSockets with Close `1008` |
 | `logging_enabled` | `true` | `true` / `false` | at once (with `RUST_LOG` set, to `app.log` only) |
 | `log_level` | `"INFO"` | `DEBUG`, `INFO`, `WARNING`, `WARN` or `ERROR`, any case | at once, unless `RUST_LOG` is set |
 
@@ -1025,12 +1103,12 @@ tick, or at once if that time has already passed, never as a burst of
 catch-up ticks. `PROCESS_SCAN_EVERY` (5) and `DISK_LIST_REFRESH_EVERY` (60)
 count ticks, so they scale with the interval.
 
-`usage_thresholds` can be edited in the file and loaded at startup or
-through Restart. `PUT /control/settings` also accepts partial updates to
-the threshold pairs. The sampler publishes the effective pairs in the
-shared snapshot and both public data formats. The host uses them for
-display only, so a threshold change leaves the readings and sample rate
-alone.
+`usage_thresholds`, `temp_thresholds` and `alerts` can be edited in
+Settings' **Alerts** tab, via partial updates on `PUT /control/settings`,
+or directly in `settings.json`. The sampler publishes `usage_thresholds` in
+the shared snapshot for dashboard and compact window colour bands, and
+passes all three directly to `AlertEngine` for sustained-breach detection
+without disturbing the sampler's tick rate or state.
 
 ### window.json
 
@@ -1041,10 +1119,15 @@ can't read counts as empty.
 |---|---|
 | `port` | the private listener's port, used again if it is free |
 | `place` | the compact window's place (the name it had when it was the only window) |
+| `hud` | the horizontal HUD strip's place, kept independently of `place` |
 | `full` | the full dashboard's window's place |
 | `settings` | the Settings window's place |
 | `light` | `true` once the theme is light (written only while true) |
 | `paused` | `true` while the compact window is static (written only while true) |
+| `always_on_top` | `true` while the compact/HUD window is pinned above other windows (written only while true) |
+| `hud_mode` | `true` while the compact window is collapsed into the 36 px HUD strip (written only while true) |
+| `tray_meter` | `true` when the opt-in 8-step CPU/RAM tray meter icon is enabled (written only while true) |
+| `hotkey` | canonical global show/hide hotkey chord such as `"Ctrl+Shift+V"` (omitted when empty) |
 
 A place is `{x, y, width, height, maximized}`: the window's restored
 rectangle in the pixels of Win32's `WINDOWPLACEMENT`, given back with
@@ -1108,17 +1191,19 @@ collector.
 | Where | Runs on | Covers |
 |---|---|---|
 | `compact/tests.rs`, `settings/tests.rs` | every platform | draw the windows without a screen and check pixels; Settings' also type and press. `VIGIL_PREVIEW_DIR` saves the pictures |
-| `compact/view.rs`, `compact/spark.rs`, `settings/form.rs`, `settings/log.rs`, `native/{surface,bar,keys,clipboard}.rs`, `ico.rs` | every platform | the wording, non-finite process guards, disk and history rules, sparkline curves and HiDPI tint padding, form verdicts, log folding, pixel blending, hit-test parts, key mapping, bounded UTF-16 clipboard decoding, icon picking (including the real favicon.ico) |
+| `compact/view.rs`, `compact/spark.rs`, `desktop.rs`, `settings/form.rs`, `settings/log.rs`, `native/{surface,bar,keys,clipboard}.rs`, `ico.rs` | every platform | the wording, compact HUD rates, non-finite process guards, disk and history rules, sparkline curves and HiDPI tint padding, hotkey parsing, startup command quoting, live tray tooltips, 8-step meter icon and badge rendering, form verdicts, log folding, pixel blending, hit-test parts (compact and HUD), key mapping, bounded UTF-16 clipboard decoding, icon picking (including the real favicon.ico) |
 | `compact/host.rs`, `settings/host.rs` | Windows | the real windows: open, paint, mouse, keys (Settings, with a stand-in supervisor), close, and close again; which service links open (`link_to_open`) |
 | `tray.rs`, `window.rs`, `frame.rs`, `native/shell.rs` | Windows | the menu's status words, tooltip, colour-code stripping, the menu's dot, `PendingUrl` coalescing, the sign-out wait (`ShutDown`); the page's words and theme script, theme canvas colour (`canvas_colorref`), coordinate packing, which links leave, closing again or mid-borrow, a quit while the control is made (`not_made`); the place check; position decoding and lost mouse capture (`WM_CAPTURECHANGED`, `WM_CANCELMODE`) |
-| `sampler.rs` | every platform | the tick's range; the `Clock` taking on a new period (from the last tick, no burst, ending with its `Sampler`); `set_interval` passing on only real changes; the real sampler starting at an interval set while stopped, and retimed without starting again |
+| `sampler.rs`, `history.rs` | every platform | the tick's range; the `Clock` taking on a new period (from the last tick, no burst, ending with its `Sampler`); `set_interval` passing on only real changes; the real sampler starting at an interval set while stopped, and retimed without starting again; lazy `CachedJson` on-demand serialisation and generation reuse; `SamplerStats` EMA and self-footprint; `HistoryStore` ring capping, per-mount alignment/pruning, single-disk zero-rate fallback and `f32` overflow clamping |
 | `supervisor.rs` | every platform | binds real `127.0.0.1` ports: stop and start, moving ports, a taken port leaving the server as it was, a live cap change, a CLI port holding until one is chosen, `run` answering commands; a server that stops by itself ending a run nothing else can end, and not one that stays up; in a searching copy, choosing the configured port or the one in use, and a new address keeping the port found; the same address by another name. It never starts the sampler |
-| `server/mod.rs` (`bind_tests`), `server/control.rs`, `server/probes.rs` | every platform | `resolve_addr`, `browsable`, the port search; the `Host` and `Origin` allow-lists, token matching, finding the session cookie; the service checks' timeout held to its range |
-| `config.rs`, `log.rs` | every platform | `window.json` from older versions, partial settings, `validate` (web addresses in any case), `is_web_address`, `merged`, the BOM, `peek_settings` never writing, each settings problem logged once; the log file written only while logging is on, the log buffer's numbering, the level directive |
+| `alerts.rs` | every platform | sustained breach timing, recovery hysteresis, cooldowns, top-3 process capture, webhook payload formatting (`generic`, `ntfy`, `discord`, `slack`), probe outage & HTTPS TLS expiry rules (including keeping active TLS alerts open while an expired-cert HTTPS probe is down) |
+| `diagnostics.rs` | every platform | privacy-safe Markdown snapshot rendering (token/webhook redaction, disk filtering/deduplication, failed HTTP status formatting, CPU process fallback) |
+| `server/mod.rs` (`bind_tests` & router tests), `server/auth.rs`, `server/control.rs`, `server/metrics_export.rs`, `server/probes.rs` | every platform | `resolve_addr`, `browsable`, the port search, route-layered public auth and `DELETE /auth` cookie clearing; constant-time token matching, multiple `Cookie` headers, conditional `Secure` attribute, `Cache-Control: no-store`; the `Host` and `Origin` allow-lists; Prometheus 0.0.4 exposition (label escaping, byte formatting, orphan header prevention, duplicate label deduplication, `vigil_probe_latency_seconds`); `ProbeRunner` timeout clamping, single-flight coalescing & leader-cancellation wakeup, `tcp://` & IPv6 probing, and X.509 ASN.1 `Validity.notAfter` DER parsing |
+| `config.rs`, `log.rs` | every platform | `window.json` from older versions, partial settings, `validate` (HTTP/HTTPS/TCP/IPv6 addresses, cookie-safe `api_token`, thresholds and alerts), `is_web_address`, `is_probe_address`, `Debug` secret redaction, `merged`, the BOM, `peek_settings` never writing, each settings problem logged once; the log file written only while logging is on, the log buffer's numbering, the level directive |
 | `snapshot.rs` | every platform | the wire format: temperature 0, `gpu` null, `disks` and `io`, when `processes_by_gpu` and process `gpu` appear |
-| `metrics/` | every platform, except as noted | `temp_parse` (including corrupt-header overflow bounds), `gpu_counters`, `smbios`, `disk` (one volume-counter test on Windows only), CPU brand tidying and Unix temperature plausibility, uptime wording, `without_marks`, GPU memory, process list tie-breaking and GPU ordering, network throughput from each interface's own delta (an adapter that appears, goes or resets); `gpu_linux` over a made-up `/sys/class/drm` (the card chosen on a tie, `first_plausible`), on Linux only; on Windows, `gpu_windows` smoke, TDR recovery and memory-counter retry tests, and `temp_windows` WMI naming and empty-namespace fallback |
+| `metrics/` | every platform, except as noted | `temp_parse` (including corrupt-header overflow bounds), `gpu_counters` (multi-GPU ordering and counter sums), `gpu_nvidia_linux` (PCI display filter, bus ID normalisation, temperature plausibility), `smbios`, `mem` (swap conversions), `pressure` (`/proc/pressure` parser), `battery` (Windows status mapping and Linux sysfs/UPS/signed-current parsing), `disk` (block device stripping, hwmon & Windows temperature descriptor parsing; one volume-counter test on Windows only), CPU brand tidying, per-core sanitisation and Unix temperature plausibility, uptime wording, `without_marks`, GPU memory, process list tie-breaking and GPU ordering, network aggregate + per-adapter rates and link speeds; `gpu_linux` multi-GPU tests over a made-up `/sys/class/drm`, on Linux only; on Windows, `gpu_windows` smoke, TDR recovery and memory-counter retry tests, and `temp_windows` WMI naming and empty-namespace fallback |
 
-Nothing unit-tests `ws.rs`, `worker.rs`, `http.rs`, `mem.rs`, the process
+Nothing unit-tests `ws.rs`, `worker.rs`, `http.rs`, `pdh.rs`, the process
 collectors (`collect_top`, `collect_top_cpu`, `collect_top_gpu`,
 `detect_pss`) or the guard as middleware.
 
@@ -1150,11 +1235,11 @@ collectors (`collect_top`, `collect_top_cpu`, `collect_top_gpu`,
 
 1. Define the projection in [snapshot.rs](../src/snapshot.rs) if the response
    is a slice of the `Snapshot`.
-2. If you want the cache-then-serve pattern, add an `ArcSwap<Bytes>` slot
-   to [CachedJson](../src/sampler.rs) and publish it in
-   [CachedJson::publish](../src/sampler.rs).
-3. Add a handler in [server/http.rs](../src/server/http.rs) that does
-   `load()` and returns `raw_json(...)`.
+2. If you want the lazy cache-then-serve pattern, add an `ArcSwap<CachedSlot>`
+   slot and accessor method to [CachedJson](../src/sampler.rs) using
+   `CachedJson::cached`.
+3. Add a handler in [server/http.rs](../src/server/http.rs) that calls that
+   accessor and returns `raw_json(...)`.
 4. Register the route in `routes()` in [server/mod.rs](../src/server/mod.rs),
    so the public listener and the window's private one both serve it. Give
    it `.options(http::preflight)` like its neighbours: on the public

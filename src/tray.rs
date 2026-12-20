@@ -32,12 +32,13 @@
 //! output is redirected to a file or pipe.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -45,18 +46,24 @@ use std::time::Duration;
 
 use tokio::sync::mpsc::UnboundedSender;
 
+use crate::alerts::{AlertLevel, AlertNotification, NotificationKind};
 use crate::compact;
+use crate::config;
+use crate::desktop::{
+    DOT_CRIT_RGB, DOT_WARN_RGB, TrayMetrics, live_tooltip, meter_icon_pixels, overlay_badge,
+    parse_hotkey,
+};
 use crate::server::control::Panel;
 use crate::settings;
 use crate::supervisor::Command as Request;
 use crate::window;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM,
-    LRESULT, POINT, WPARAM,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_HOTKEY_ALREADY_REGISTERED,
+    GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDIBSection, DIB_RGB_COLORS, DeleteObject, GetDC,
-    GetDIBits, HBITMAP, ReleaseDC,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
+    DeleteObject, GetDC, GetDIBits, HBITMAP, ReleaseDC,
 };
 use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows_sys::Win32::System::Console::{
@@ -71,21 +78,23 @@ use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, GetSystemMetricsForDpi,
     SetThreadDpiAwarenessContext,
 };
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey};
 use windows_sys::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION,
-    NOTIFYICON_VERSION_4, NOTIFYICONDATAW, Shell_NotifyIconW, ShellExecuteW,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_ERROR, NIIF_INFO, NIIF_WARNING,
+    NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NIN_BALLOONUSERCLICK, NOTIFYICON_VERSION_4,
+    NOTIFYICONDATAW, Shell_NotifyIconW, ShellExecuteW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, ChangeWindowMessageFilterEx, CreateIconFromResourceEx, CreatePopupMenu,
-    CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW,
-    FindWindowW, GetCursorPos, GetIconInfo, GetMessageW, GetSystemMetrics, GetWindowTextW, HICON,
-    ICONINFO, KillTimer, LR_DEFAULTCOLOR, MB_ICONERROR, MB_OK, MENUITEMINFOW, MF_GRAYED,
-    MF_SEPARATOR, MF_STRING, MIIM_BITMAP, MSG, MSGFLT_ALLOW, MessageBoxW, PostMessageW,
-    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SW_HIDE, SW_SHOWNORMAL,
-    SetForegroundWindow, SetMenuDefaultItem, SetMenuItemInfoW, SetTimer, SetWindowTextW,
-    ShowWindow, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND,
-    WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION, WM_LBUTTONDBLCLK, WM_NULL, WM_RBUTTONUP, WM_TIMER,
-    WNDCLASSW,
+    AppendMenuW, ChangeWindowMessageFilterEx, CreateIconFromResourceEx, CreateIconIndirect,
+    CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow,
+    DispatchMessageW, FindWindowW, GetCursorPos, GetIconInfo, GetMessageW, GetSystemMetrics,
+    GetWindowTextW, HICON, ICONINFO, KillTimer, LR_DEFAULTCOLOR, MB_ICONERROR, MB_OK,
+    MENUITEMINFOW, MF_GRAYED, MF_SEPARATOR, MF_STRING, MIIM_BITMAP, MSG, MSGFLT_ALLOW, MessageBoxW,
+    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SW_HIDE,
+    SW_SHOWNORMAL, SetForegroundWindow, SetMenuDefaultItem, SetMenuItemInfoW, SetTimer,
+    SetWindowTextW, ShowWindow, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP,
+    WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONDBLCLK,
+    WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
 };
 
 /// Set on the tray process so it knows it is the copy, not the launcher.
@@ -121,6 +130,18 @@ const WM_OPEN_DASHBOARD: u32 = WM_APP + 2;
 /// Posted by ``TrayHandle::set_url`` once the server's latest address has
 /// been placed in ``PendingUrl``: the server moved, stopped or started.
 const WM_SERVER_CHANGED: u32 = WM_APP + 3;
+/// Posted by ``TrayHandle::notify`` once an alert balloon has been queued.
+const WM_ALERT_NOTIFY: u32 = WM_APP + 4;
+/// Posted by ``TrayHandle::set_alert_state`` when active alert severity or
+/// count changes.
+const WM_ALERT_STATE: u32 = WM_APP + 5;
+/// Posted by ``TrayHandle::set_telemetry`` when a throttled telemetry summary
+/// arrives for the hover tooltip and opt-in meter icon.
+const WM_TRAY_TELEMETRY: u32 = WM_APP + 6;
+/// Identifier registered with ``RegisterHotKey`` for toggling Vigil's window.
+const HOTKEY_ID: i32 = 1;
+/// Maximum queued desktop alert notifications waiting for the tray thread.
+const MAX_PENDING_ALERTS: usize = 8;
 /// Held by the running copy, whatever its mode. ``Global\`` makes it one
 /// per computer rather than one per signed-in user, so a ``SYSTEM`` task
 /// and a tray icon can't both run. Older Vigil versions claim the same mutex.
@@ -145,7 +166,7 @@ const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
 const ICON: &[u8] = include_bytes!("../web/public/favicon.ico");
 /// The dot beside the connection count: the dashboard's "success" green
-/// while serving, its muted grey while stopped.
+/// while serving, its muted grey while stopped, or amber/red during alerts.
 const DOT_RGB: [u8; 3] = [0x41, 0xb8, 0x83];
 const DOT_STOPPED_RGB: [u8; 3] = [0x94, 0xa3, 0xb8];
 
@@ -462,6 +483,12 @@ pub struct Tray {
     thread: Option<JoinHandle<()>>,
     /// The latest server URL waiting for the tray thread to pick up.
     pending_url: Arc<PendingUrl>,
+    /// Queued native toast/balloon alert notifications.
+    pending_alerts: Arc<PendingAlerts>,
+    /// Latest worst active alert level and active count.
+    alert_state: Arc<PendingAlertState>,
+    /// Latest throttled telemetry sample for the hover tooltip and meter icon.
+    pending_telemetry: Arc<PendingTelemetry>,
     /// Told when ``main`` has shut down.
     shut_down: Arc<ShutDown>,
     /// ``close`` has been asked for.
@@ -486,17 +513,39 @@ impl Tray {
         let (ready_tx, ready_rx) = std_mpsc::channel();
         let pending_url = Arc::new(PendingUrl::default());
         let queued = pending_url.clone();
+        let pending_alerts = Arc::new(PendingAlerts::default());
+        let queued_alerts = pending_alerts.clone();
+        let alert_state = Arc::new(PendingAlertState::default());
+        let shared_alert_state = alert_state.clone();
+        let pending_telemetry = Arc::new(PendingTelemetry::default());
+        let shared_telemetry = pending_telemetry.clone();
         let shut_down = Arc::new(ShutDown::default());
         let told = shut_down.clone();
         let thread = std::thread::Builder::new()
             .name("tray".into())
-            .spawn(move || run(url, requests, connections, windows, queued, told, ready_tx))
+            .spawn(move || {
+                run(
+                    url,
+                    requests,
+                    connections,
+                    windows,
+                    queued,
+                    queued_alerts,
+                    shared_alert_state,
+                    shared_telemetry,
+                    told,
+                    ready_tx,
+                )
+            })
             .map_err(|e| anyhow::anyhow!("couldn't start the tray's thread: {e}"))?;
         match ready_rx.recv() {
             Ok(Ok(hwnd)) => Ok(Self {
                 hwnd,
                 thread: Some(thread),
                 pending_url,
+                pending_alerts,
+                alert_state,
+                pending_telemetry,
                 shut_down,
                 closed: false,
             }),
@@ -508,11 +557,14 @@ impl Tray {
         }
     }
 
-    /// A way to tell the tray about the server from another thread.
+    /// A way to tell the tray about the server and alerts from another thread.
     pub fn handle(&self) -> TrayHandle {
         TrayHandle {
             hwnd: self.hwnd,
             pending_url: self.pending_url.clone(),
+            pending_alerts: self.pending_alerts.clone(),
+            alert_state: self.alert_state.clone(),
+            pending_telemetry: self.pending_telemetry.clone(),
         }
     }
 
@@ -572,6 +624,68 @@ impl PendingUrl {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TrayAlert {
+    title: String,
+    body: String,
+    info_flags: u32,
+}
+
+/// Bounded queue of native Windows alert balloons waiting for the tray thread.
+#[derive(Default)]
+struct PendingAlerts(Mutex<VecDeque<TrayAlert>>);
+
+impl PendingAlerts {
+    fn push(&self, alert: TrayAlert) {
+        let mut queue = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if queue.len() >= MAX_PENDING_ALERTS {
+            queue.pop_front();
+        }
+        queue.push_back(alert);
+    }
+
+    fn drain(&self) -> Vec<TrayAlert> {
+        let mut queue = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        queue.drain(..).collect()
+    }
+}
+
+/// Lock-free active alert severity and count packed into one ``AtomicU64``
+/// so the tray thread never observes a torn pair.
+#[derive(Default)]
+struct PendingAlertState(AtomicU64);
+
+impl PendingAlertState {
+    const COUNT_MASK: u64 = 0x00ff_ffff_ffff_ffff;
+
+    fn store(&self, level: AlertLevel, active_count: usize) {
+        let count = (active_count as u64).min(Self::COUNT_MASK);
+        let packed = (u64::from(level as u8) << 56) | count;
+        self.0.store(packed, Ordering::Release);
+    }
+
+    fn load(&self) -> (AlertLevel, usize) {
+        let packed = self.0.load(Ordering::Acquire);
+        let level = AlertLevel::from_u8((packed >> 56) as u8);
+        let count = (packed & Self::COUNT_MASK) as usize;
+        (level, count)
+    }
+}
+
+/// Newest coalesced telemetry summary waiting for the tray thread.
+#[derive(Default)]
+struct PendingTelemetry(Mutex<Option<TrayMetrics>>);
+
+impl PendingTelemetry {
+    fn store(&self, metrics: TrayMetrics) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(metrics);
+    }
+
+    fn take(&self) -> Option<TrayMetrics> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+}
+
 /// Releases single-threaded COM on the tray thread when it leaves ``run``,
 /// if ``CoInitializeEx`` succeeded (``S_OK`` or ``S_FALSE``).
 struct ComGuard;
@@ -593,13 +707,15 @@ impl Drop for ComGuard {
     }
 }
 
-/// Tells the tray thread when the server moves, stops or starts, so the
-/// tooltip, the menu and the hidden window's title (which a second copy
-/// reads) stay right.
+/// Tells the tray thread when the server moves, stops or starts, or when
+/// sustained alerts fire or change state.
 #[derive(Clone)]
 pub struct TrayHandle {
     hwnd: usize,
     pending_url: Arc<PendingUrl>,
+    pending_alerts: Arc<PendingAlerts>,
+    alert_state: Arc<PendingAlertState>,
+    pending_telemetry: Arc<PendingTelemetry>,
 }
 
 impl TrayHandle {
@@ -612,6 +728,43 @@ impl TrayHandle {
         // with the tray and handle.
         unsafe {
             PostMessageW(self.hwnd as HWND, WM_SERVER_CHANGED, 0, 0);
+        }
+    }
+
+    /// Shows a native Windows notification balloon/toast from the tray icon.
+    pub fn notify(&self, note: &AlertNotification) {
+        let info_flags = match note.kind {
+            NotificationKind::Critical => NIIF_ERROR,
+            NotificationKind::Warning => NIIF_WARNING,
+            NotificationKind::Resolved | NotificationKind::Test => NIIF_INFO,
+        };
+        self.pending_alerts.push(TrayAlert {
+            title: format!("Vigil — {}", note.title),
+            body: note.body.clone(),
+            info_flags,
+        });
+        // SAFETY: parameterless wake-up posted to the tray window.
+        unsafe {
+            PostMessageW(self.hwnd as HWND, WM_ALERT_NOTIFY, 0, 0);
+        }
+    }
+
+    /// Updates the tray badge, tooltip, and menu status dot for active alerts.
+    pub fn set_alert_state(&self, level: AlertLevel, active_count: usize) {
+        self.alert_state.store(level, active_count);
+        // SAFETY: parameterless wake-up posted to the tray window.
+        unsafe {
+            PostMessageW(self.hwnd as HWND, WM_ALERT_STATE, 0, 0);
+        }
+    }
+
+    /// Forwards a throttled telemetry summary for the live hover tooltip and
+    /// opt-in 8-step meter icon.
+    pub fn set_telemetry(&self, metrics: TrayMetrics) {
+        self.pending_telemetry.store(metrics);
+        // SAFETY: parameterless wake-up posted to the tray window.
+        unsafe {
+            PostMessageW(self.hwnd as HWND, WM_TRAY_TELEMETRY, 0, 0);
         }
     }
 }
@@ -629,14 +782,36 @@ impl Drop for Tray {
 }
 
 struct State {
+    hwnd: HWND,
     icon: NOTIFYICONDATAW,
+    icon_size: i32,
+    hicon_normal: HICON,
+    hicon_warn: HICON,
+    hicon_crit: HICON,
+    /// Active opt-in 8-step CPU/RAM meter icon, rebuilt only when its
+    /// quantised ``(cpu_bucket, mem_bucket, alert_level)`` changes.
+    hicon_meter: HICON,
+    meter_key: Option<(u8, u8, AlertLevel)>,
+    tray_meter: bool,
+    hotkey: String,
+    hotkey_registered: bool,
     requests: UnboundedSender<Request>,
     taskbar_created: u32,
     connections: Arc<AtomicUsize>,
     /// The dashboard's address, or ``None`` while the server is stopped.
     url: Option<String>,
+    /// Latest throttled telemetry sample for the tooltip and meter icon.
+    metrics: Option<TrayMetrics>,
     /// Pending address updates posted from the runtime thread.
     pending_url: Arc<PendingUrl>,
+    /// Queued alert balloon notifications posted from the runtime thread.
+    pending_alerts: Arc<PendingAlerts>,
+    /// Shared active alert severity and count.
+    alert_state: Arc<PendingAlertState>,
+    /// Pending telemetry sample posted from the runtime thread.
+    pending_telemetry: Arc<PendingTelemetry>,
+    alert_level: AlertLevel,
+    alert_count: usize,
     feed: Option<compact::Feed>,
     panel: Panel,
     window: Option<WindowEndpoint>,
@@ -666,19 +841,25 @@ fn send(request: Request) {
     });
 }
 
-/// The tooltip for the icon: the name, and the address while serving.
-fn tooltip(url: Option<&str>) -> String {
-    match url {
-        Some(url) => format!("Vigil\n{url}"),
-        None => "Vigil\nStopped".into(),
+/// Copies ``text`` into a fixed UTF-16 ``NOTIFYICONDATAW`` buffer without
+/// splitting a surrogate pair, leaving space for the trailing NUL.
+fn write_wide_buf<const N: usize>(buf: &mut [u16; N], text: &str) {
+    *buf = [0; N];
+    let mut pos = 0;
+    let mut pair = [0u16; 2];
+    for ch in text.chars() {
+        let encoded = ch.encode_utf16(&mut pair);
+        if pos + encoded.len() >= N {
+            break;
+        }
+        buf[pos..pos + encoded.len()].copy_from_slice(encoded);
+        pos += encoded.len();
     }
 }
 
 /// Writes ``text`` into the icon's tooltip field, cut to fit.
 fn set_tip(icon: &mut NOTIFYICONDATAW, text: &str) {
-    let tip: Vec<u16> = text.encode_utf16().take(icon.szTip.len() - 1).collect();
-    icon.szTip = [0; 128];
-    icon.szTip[..tip.len()].copy_from_slice(&tip);
+    write_wide_buf(&mut icon.szTip, text);
 }
 
 /// The hidden window's title: ``WINDOW_TITLE`` then the address, which
@@ -687,24 +868,288 @@ fn window_title(url: Option<&str>) -> Vec<u16> {
     wide(format!("{WINDOW_TITLE}{}", url.unwrap_or_default()))
 }
 
+/// Selects the desired tray ``HICON`` and updates ``state.icon``'s handle and
+/// hover tooltip. Returns ``None`` when neither the icon handle nor tooltip
+/// text changed (avoiding redundant Explorer IPC). When only the tooltip
+/// changed, returns a ``NOTIFYICONDATAW`` carrying ``NIF_TIP | NIF_SHOWTIP``
+/// without ``NIF_ICON`` (leaving ``state.icon.uFlags`` intact for ``NIM_ADD``
+/// and ``TaskbarCreated``). Any superseded meter ``HICON`` returned alongside
+/// it must be destroyed *after* ``Shell_NotifyIconW(NIM_MODIFY, ...)``.
+fn prepare_icon_update(state: &mut State) -> Option<(NOTIFYICONDATAW, HICON)> {
+    let prev_hicon = state.icon.hIcon;
+    let prev_tip = state.icon.szTip;
+    let mut replaced_meter = std::ptr::null_mut();
+    let hicon = if state.tray_meter
+        && let Some(metrics) = state.metrics
+    {
+        let (cpu_b, mem_b) = metrics.buckets();
+        let key = (cpu_b, mem_b, state.alert_level);
+        if state.meter_key != Some(key) || state.hicon_meter.is_null() {
+            let pixels = meter_icon_pixels(state.icon_size as usize, key.0, key.1, key.2);
+            let next = icon_from_pixels(state.icon_size, &pixels);
+            if !next.is_null() {
+                replaced_meter = std::mem::replace(&mut state.hicon_meter, next);
+                state.meter_key = Some(key);
+            }
+        }
+        if state.hicon_meter.is_null() {
+            logo_for_level(state)
+        } else {
+            state.hicon_meter
+        }
+    } else {
+        if !state.hicon_meter.is_null() {
+            replaced_meter = std::mem::replace(&mut state.hicon_meter, std::ptr::null_mut());
+            state.meter_key = None;
+        }
+        logo_for_level(state)
+    };
+    state.icon.hIcon = hicon;
+    set_tip(
+        &mut state.icon,
+        &live_tooltip(
+            state.url.as_deref(),
+            state.metrics.as_ref(),
+            state.alert_count,
+        ),
+    );
+    let icon_changed = state.icon.hIcon != prev_hicon;
+    let tip_changed = state.icon.szTip != prev_tip;
+    if !icon_changed && !tip_changed && replaced_meter.is_null() {
+        return None;
+    }
+    let mut modify = state.icon;
+    modify.uFlags = match (icon_changed, tip_changed) {
+        (true, true) => NIF_ICON | NIF_TIP | NIF_SHOWTIP,
+        (true, false) => NIF_ICON | NIF_SHOWTIP,
+        (false, _) => NIF_TIP | NIF_SHOWTIP,
+    };
+    Some((modify, replaced_meter))
+}
+
+fn logo_for_level(state: &mut State) -> HICON {
+    match state.alert_level {
+        AlertLevel::Ok => state.hicon_normal,
+        AlertLevel::Warning => {
+            if state.hicon_warn.is_null() {
+                state.hicon_warn = badged_icon(state.icon_size, DOT_WARN_RGB);
+            }
+            if state.hicon_warn.is_null() {
+                state.hicon_normal
+            } else {
+                state.hicon_warn
+            }
+        }
+        AlertLevel::Critical => {
+            if state.hicon_crit.is_null() {
+                state.hicon_crit = badged_icon(state.icon_size, DOT_CRIT_RGB);
+            }
+            if state.hicon_crit.is_null() {
+                state.hicon_normal
+            } else {
+                state.hicon_crit
+            }
+        }
+    }
+}
+
+/// Pushes an updated icon/tooltip to Explorer and destroys any replaced meter
+/// ``HICON`` once Explorer holds the new handle.
+fn commit_icon_update(icon: NOTIFYICONDATAW, replaced_meter: HICON) {
+    // SAFETY: ``icon`` is fully initialised for this thread's live tray icon;
+    // ``replaced_meter`` is no longer referenced once ``NIM_MODIFY`` finishes.
+    unsafe {
+        Shell_NotifyIconW(NIM_MODIFY, &icon);
+        if !replaced_meter.is_null() {
+            DestroyIcon(replaced_meter);
+        }
+    }
+}
+
 /// The server moved, stopped or started: bring the tooltip, the menu's
 /// address and the hidden window's title up to date.
 fn server_changed(hwnd: HWND, url: Option<String>) {
-    let icon = STATE.with_borrow_mut(|state| {
+    let update = STATE.with_borrow_mut(|state| {
         let state = state.as_mut()?;
-        set_tip(&mut state.icon, &tooltip(url.as_deref()));
         state.url = url.clone();
-        Some(state.icon)
+        prepare_icon_update(state)
     });
     let title = window_title(url.as_deref());
-    // SAFETY: the icon struct is fully initialised, the title is
-    // NUL-terminated and the window is this thread's own.
+    if let Some((icon, replaced)) = update {
+        commit_icon_update(icon, replaced);
+    }
+    // SAFETY: the title is NUL-terminated and the window is this thread's own.
     unsafe {
-        if let Some(icon) = icon {
-            Shell_NotifyIconW(NIM_MODIFY, &icon);
-        }
         SetWindowTextW(hwnd, title.as_ptr());
     }
+}
+
+/// Displays a native Windows notification balloon/toast without keeping
+/// ``NIF_INFO`` set on ``State::icon`` (so later tooltip or icon updates
+/// never re-trigger an old alert).
+fn show_alert_balloon(alert: TrayAlert) {
+    let Some(mut balloon) = STATE.with_borrow(|state| state.as_ref().map(|s| s.icon)) else {
+        return;
+    };
+    balloon.uFlags = NIF_INFO | NIF_SHOWTIP;
+    balloon.dwInfoFlags = alert.info_flags;
+    write_wide_buf(&mut balloon.szInfoTitle, &alert.title);
+    write_wide_buf(&mut balloon.szInfo, &alert.body);
+    // SAFETY: ``balloon`` is a fully initialised ``NOTIFYICONDATAW`` for this
+    // thread's own live tray icon.
+    unsafe {
+        Shell_NotifyIconW(NIM_MODIFY, &balloon);
+    }
+}
+
+/// Updates the tray icon badge and tooltip when the active alert state changes.
+fn alert_state_changed() {
+    let update = STATE.with_borrow_mut(|state| {
+        let state = state.as_mut()?;
+        let (level, count) = state.alert_state.load();
+        if state.alert_level == level && state.alert_count == count {
+            return None;
+        }
+        state.alert_level = level;
+        state.alert_count = count;
+        prepare_icon_update(state)
+    });
+    if let Some((icon, replaced)) = update {
+        commit_icon_update(icon, replaced);
+    }
+}
+
+/// Applies the newest throttled telemetry summary to the live tooltip and
+/// opt-in 8-step tray meter icon.
+fn telemetry_changed() {
+    let update = STATE.with_borrow_mut(|state| {
+        let state = state.as_mut()?;
+        let metrics = state.pending_telemetry.take()?;
+        state.metrics = Some(metrics);
+        prepare_icon_update(state)
+    });
+    if let Some((icon, replaced)) = update {
+        commit_icon_update(icon, replaced);
+    }
+}
+
+/// Authoritative tray desktop preferences read by native Settings on the tray
+/// thread so UI controls reflect live hotkey registration status and canonical
+/// chord casing.
+pub(crate) struct LiveDesktopState {
+    pub tray_meter: bool,
+    pub hotkey: String,
+    pub hotkey_registered: bool,
+}
+
+pub(crate) fn live_desktop_state() -> LiveDesktopState {
+    STATE.with_borrow(|s| {
+        if let Some(s) = s.as_ref() {
+            LiveDesktopState {
+                tray_meter: s.tray_meter,
+                hotkey: s.hotkey.clone(),
+                hotkey_registered: s.hotkey_registered,
+            }
+        } else {
+            let prefs = config::desktop_prefs();
+            let canonical = parse_hotkey(&prefs.hotkey)
+                .ok()
+                .flatten()
+                .map(|hk| hk.canonical)
+                .unwrap_or_default();
+            let registered = !canonical.is_empty();
+            LiveDesktopState {
+                tray_meter: prefs.tray_meter,
+                hotkey: canonical,
+                hotkey_registered: registered,
+            }
+        }
+    })
+}
+
+/// Toggles the opt-in 8-step CPU/RAM tray meter icon immediately on the tray
+/// thread without touching global hotkey registration.
+pub(crate) fn set_tray_meter(enabled: bool) {
+    let update = STATE.with_borrow_mut(|state| {
+        let state = state.as_mut()?;
+        if state.ending {
+            return None;
+        }
+        state.tray_meter = enabled;
+        prepare_icon_update(state)
+    });
+    if let Some((icon, replaced)) = update {
+        commit_icon_update(icon, replaced);
+    }
+    let mut prefs = config::desktop_prefs();
+    prefs.tray_meter = enabled;
+    config::remember_desktop_prefs(&prefs);
+}
+
+/// Registers, updates, or clears the global show/hide hotkey on the tray
+/// thread and persists the canonical chord in ``window.json`` only if
+/// registration succeeds.
+pub(crate) fn set_hotkey(chord: &str) -> Result<String, String> {
+    let parsed = parse_hotkey(chord)?;
+    let canonical = parsed
+        .as_ref()
+        .map(|hk| hk.canonical.clone())
+        .unwrap_or_default();
+
+    let (hwnd, previous_hotkey, had_hotkey, ending) = STATE.with_borrow(|s| {
+        s.as_ref()
+            .map_or((std::ptr::null_mut(), String::new(), false, false), |s| {
+                (s.hwnd, s.hotkey.clone(), s.hotkey_registered, s.ending)
+            })
+    });
+    if ending {
+        return Err("Vigil is closing.".into());
+    }
+    if hwnd.is_null() {
+        let mut prefs = config::desktop_prefs();
+        prefs.hotkey = canonical.clone();
+        config::remember_desktop_prefs(&prefs);
+        return Ok(canonical);
+    }
+
+    if previous_hotkey != canonical || (!had_hotkey && parsed.is_some()) {
+        // SAFETY: unregistering/registering a hotkey owned by this thread's
+        // live tray window.
+        unsafe {
+            let _ = UnregisterHotKey(hwnd, HOTKEY_ID);
+            if let Some(hk) = &parsed
+                && RegisterHotKey(hwnd, HOTKEY_ID, hk.mods, hk.vk) == 0
+            {
+                let err = GetLastError();
+                if had_hotkey && let Ok(Some(prev)) = parse_hotkey(&previous_hotkey) {
+                    let restored = RegisterHotKey(hwnd, HOTKEY_ID, prev.mods, prev.vk) != 0;
+                    STATE.with_borrow_mut(|s| {
+                        if let Some(s) = s.as_mut() {
+                            s.hotkey_registered = restored;
+                        }
+                    });
+                }
+                if err == ERROR_HOTKEY_ALREADY_REGISTERED {
+                    return Err(format!(
+                        "{} is already used by another program.",
+                        hk.canonical
+                    ));
+                }
+                return Err(format!("Couldn't register {} (error {err}).", hk.canonical));
+            }
+        }
+    }
+
+    STATE.with_borrow_mut(|state| {
+        if let Some(state) = state.as_mut() {
+            state.hotkey = canonical.clone();
+            state.hotkey_registered = parsed.is_some();
+        }
+    });
+    let mut prefs = config::desktop_prefs();
+    prefs.hotkey = canonical.clone();
+    config::remember_desktop_prefs(&prefs);
+    Ok(canonical)
 }
 
 /// Puts the icon in the notification area. If the taskbar can't take it
@@ -767,6 +1212,7 @@ fn session_ending(hwnd: HWND) {
     };
     // SAFETY: plain calls for this thread's own window and its icon.
     unsafe {
+        let _ = UnregisterHotKey(hwnd, HOTKEY_ID);
         KillTimer(hwnd, ICON_TIMER);
         Shell_NotifyIconW(NIM_DELETE, &icon);
     }
@@ -776,12 +1222,16 @@ fn session_ending(hwnd: HWND) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run(
     url: String,
     requests: UnboundedSender<Request>,
     connections: Arc<AtomicUsize>,
     windows: Windows,
     pending_url: Arc<PendingUrl>,
+    pending_alerts: Arc<PendingAlerts>,
+    alert_state: Arc<PendingAlertState>,
+    pending_telemetry: Arc<PendingTelemetry>,
     shut_down: Arc<ShutDown>,
     ready: std_mpsc::Sender<Result<usize, String>>,
 ) {
@@ -835,7 +1285,8 @@ fn run(
             return;
         }
 
-        let hicon = load_icon(GetSystemMetrics(SM_CXSMICON).max(16));
+        let icon_size = GetSystemMetrics(SM_CXSMICON).max(16);
+        let hicon = load_icon(icon_size);
 
         let mut icon = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
@@ -847,7 +1298,7 @@ fn run(
             ..Default::default()
         };
         icon.Anonymous.uVersion = NOTIFYICON_VERSION_4;
-        set_tip(&mut icon, &tooltip(Some(&url)));
+        set_tip(&mut icon, &live_tooltip(Some(&url), None, 0));
 
         let taskbar_created = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
         // Explorer runs as the signed-in user, so a copy run as
@@ -859,13 +1310,53 @@ fn run(
         ChangeWindowMessageFilterEx(hwnd, taskbar_created, MSGFLT_ALLOW, std::ptr::null_mut());
         ChangeWindowMessageFilterEx(hwnd, WM_OPEN_DASHBOARD, MSGFLT_ALLOW, std::ptr::null_mut());
 
+        let desktop_prefs = config::desktop_prefs();
+        let mut hotkey_registered = false;
+        let mut canonical_hotkey = String::new();
+        match parse_hotkey(&desktop_prefs.hotkey) {
+            Ok(Some(hk)) => {
+                canonical_hotkey = hk.canonical.clone();
+                if RegisterHotKey(hwnd, HOTKEY_ID, hk.mods, hk.vk) != 0 {
+                    hotkey_registered = true;
+                } else {
+                    tracing::warn!(
+                        "Global hotkey {} is already used by another program",
+                        hk.canonical
+                    );
+                }
+            }
+            Ok(None) => {}
+            Err(why) => {
+                tracing::warn!(
+                    "Ignoring saved global hotkey {:?}: {why}",
+                    desktop_prefs.hotkey
+                );
+            }
+        }
+
         STATE.set(Some(State {
+            hwnd,
             icon,
+            icon_size,
+            hicon_normal: hicon,
+            hicon_warn: std::ptr::null_mut(),
+            hicon_crit: std::ptr::null_mut(),
+            hicon_meter: std::ptr::null_mut(),
+            meter_key: None,
+            tray_meter: desktop_prefs.tray_meter,
+            hotkey: canonical_hotkey,
+            hotkey_registered,
             requests,
             taskbar_created,
             connections,
             url: Some(url),
+            metrics: None,
             pending_url,
+            pending_alerts,
+            alert_state,
+            pending_telemetry,
+            alert_level: AlertLevel::Ok,
+            alert_count: 0,
             feed: windows.feed,
             panel: windows.panel,
             window: windows.full,
@@ -888,8 +1379,16 @@ fn run(
         settings::close();
         compact::close();
         window::close();
-        STATE.set(None);
-        if !hicon.is_null() {
+        let icons = STATE
+            .take()
+            .map(|s| [s.hicon_normal, s.hicon_warn, s.hicon_crit, s.hicon_meter]);
+        if let Some(icons) = icons {
+            for handle in icons {
+                if !handle.is_null() {
+                    DestroyIcon(handle);
+                }
+            }
+        } else if !hicon.is_null() {
             DestroyIcon(hicon);
         }
     }
@@ -937,9 +1436,15 @@ pub(crate) fn load_icon(size: i32) -> HICON {
 /// While the server is stopped the dot is grey, the status line says so,
 /// and there is no address or browser to open.
 unsafe fn show_menu(hwnd: HWND) {
-    let Some((connections, url)) = STATE.with_borrow(|s| {
-        s.as_ref()
-            .map(|s| (s.connections.load(Ordering::Acquire), s.url.clone()))
+    let Some((connections, url, alert_level, alert_count)) = STATE.with_borrow(|s| {
+        s.as_ref().map(|s| {
+            (
+                s.connections.load(Ordering::Acquire),
+                s.url.clone(),
+                s.alert_level,
+                s.alert_count,
+            )
+        })
     }) else {
         return;
     };
@@ -948,7 +1453,7 @@ unsafe fn show_menu(hwnd: HWND) {
     let full = wide("Full dashboard");
     let browser = wide("Open in browser");
     let settings = wide("Settings");
-    let status = wide(status_text(serving.then_some(connections)));
+    let status = wide(status_text(serving.then_some(connections), alert_count));
     let address = wide(url.unwrap_or_default());
     let toggle = wide(if serving {
         "Stop serving"
@@ -994,7 +1499,12 @@ unsafe fn show_menu(hwnd: HWND) {
         // sized for the menu's DPI.
         let size = GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForWindow(hwnd)).max(16);
         let logo = logo_bitmap(size);
-        let colour = if serving { DOT_RGB } else { DOT_STOPPED_RGB };
+        let colour = match alert_level {
+            AlertLevel::Critical => DOT_CRIT_RGB,
+            AlertLevel::Warning => DOT_WARN_RGB,
+            AlertLevel::Ok if serving => DOT_RGB,
+            AlertLevel::Ok => DOT_STOPPED_RGB,
+        };
         let dot = bitmap_from_pixels(size, &dot_pixels(size as usize, colour));
         for (id, bitmap) in [(ID_OPEN, logo), (ID_CONNECTIONS, dot)] {
             if !bitmap.is_null() {
@@ -1024,13 +1534,18 @@ unsafe fn show_menu(hwnd: HWND) {
 }
 
 /// The menu's status line: how many dashboards are connected, or that
-/// the server is stopped (``None``).
-fn status_text(connections: Option<usize>) -> String {
-    match connections {
+/// the server is stopped (``None``), plus any active alert count.
+fn status_text(connections: Option<usize>, active_alerts: usize) -> String {
+    let base = match connections {
         None => "Stopped \u{b7} not serving".into(),
         Some(0) => "Monitoring \u{b7} no dashboards connected".into(),
         Some(1) => "Monitoring \u{b7} 1 dashboard connected".into(),
         Some(n) => format!("Monitoring \u{b7} {n} dashboards connected"),
+    };
+    match active_alerts {
+        0 => base,
+        1 => format!("{base} \u{b7} 1 alert"),
+        n => format!("{base} \u{b7} {n} alerts"),
     }
 }
 
@@ -1080,6 +1595,25 @@ fn open_vigil() {
         tracing::warn!("No compact window, so opening the full dashboard instead: {reason}");
     }
     open_full();
+}
+
+/// Toggles the compact/HUD window when the user presses the global shortcut.
+fn toggle_vigil() {
+    let feed = STATE.with_borrow(|s| s.as_ref().and_then(|s| s.feed.clone()));
+    let toggled = match feed {
+        Some(feed) => compact::toggle(&feed),
+        None => Err("it has no readings to show".into()),
+    };
+    if let Err(reason) = toggled {
+        let first = STATE.with_borrow_mut(|s| {
+            s.as_mut()
+                .is_some_and(|s| !std::mem::replace(&mut s.warned_compact, true))
+        });
+        if first {
+            tracing::warn!("No compact window, so opening the full dashboard instead: {reason}");
+        }
+        open_full();
+    }
 }
 
 /// Shows Settings: Vigil's own window. If that can't be opened, the
@@ -1137,7 +1671,7 @@ pub(crate) fn open_full() {
 /// ``pixels`` in rows from the top. Menus draw it with its transparency.
 /// Null if it couldn't be made.
 fn bitmap_from_pixels(size: i32, pixels: &[u32]) -> HBITMAP {
-    if pixels.len() != (size * size) as usize {
+    if size <= 0 || pixels.len() != (size as usize).saturating_mul(size as usize) {
         return std::ptr::null_mut();
     }
     let info = bitmap_info(size);
@@ -1177,12 +1711,15 @@ fn bitmap_info(size: i32) -> BITMAPINFO {
     }
 }
 
-/// The logo as a menu bitmap: the icon's colour pixels, read back from
-/// the icon Windows made, with their alpha premultiplied as menus expect.
-fn logo_bitmap(size: i32) -> HBITMAP {
+/// Reads the Vigil logo's straight (non-premultiplied) BGRA pixels at
+/// ``size`` pixels square from ``favicon.ico``.
+fn logo_raw_pixels(size: i32) -> Option<Vec<u32>> {
+    if size <= 0 {
+        return None;
+    }
     let hicon = load_icon(size);
     if hicon.is_null() {
-        return std::ptr::null_mut();
+        return None;
     }
     let mut pixels = vec![0u32; (size * size) as usize];
     // SAFETY: GetIconInfo hands back two bitmaps this function owns and
@@ -1216,10 +1753,68 @@ fn logo_bitmap(size: i32) -> HBITMAP {
     };
     // An icon without an alpha channel reads back fully transparent.
     if !read || pixels.iter().all(|p| p >> 24 == 0) {
-        return std::ptr::null_mut();
+        return None;
     }
+    Some(pixels)
+}
+
+/// The logo as a menu bitmap: the icon's colour pixels, read back from
+/// the icon Windows made, with their alpha premultiplied as menus expect.
+fn logo_bitmap(size: i32) -> HBITMAP {
+    let Some(pixels) = logo_raw_pixels(size) else {
+        return std::ptr::null_mut();
+    };
     let pixels: Vec<u32> = pixels.into_iter().map(premultiply).collect();
     bitmap_from_pixels(size, &pixels)
+}
+
+/// Builds a tray ``HICON`` from straight-BGRA pixels with a zeroed 1-bpp AND
+/// mask. Returns null if GDI cannot construct it.
+fn icon_from_pixels(size: i32, pixels: &[u32]) -> HICON {
+    if size <= 0 || pixels.len() != (size as usize).saturating_mul(size as usize) {
+        return std::ptr::null_mut();
+    }
+    let color = bitmap_from_pixels(size, pixels);
+    if color.is_null() {
+        return std::ptr::null_mut();
+    }
+    // Zeroed WORD-aligned 1-bpp AND mask so legacy/RDP GDI paths never read
+    // uninitialised mask memory.
+    let stride = (size as usize).div_ceil(16) * 2;
+    let mask_bits = vec![0u8; stride * size as usize];
+    // SAFETY: monochrome 1-bpp AND mask of matching dimensions; both bitmaps
+    // are deleted right after ``CreateIconIndirect`` copies them.
+    unsafe {
+        let mask = CreateBitmap(size, size, 1, 1, mask_bits.as_ptr().cast());
+        if mask.is_null() {
+            DeleteObject(color);
+            return std::ptr::null_mut();
+        }
+        let info = ICONINFO {
+            fIcon: 1,
+            xHotspot: 0,
+            yHotspot: 0,
+            hbmMask: mask,
+            hbmColor: color,
+        };
+        let hicon = CreateIconIndirect(&info);
+        DeleteObject(mask);
+        DeleteObject(color);
+        hicon
+    }
+}
+
+/// Builds a tray ``HICON`` from the Vigil logo with a status dot in the
+/// bottom-right corner. Returns null if GDI cannot construct it.
+fn badged_icon(size: i32, rgb: [u8; 3]) -> HICON {
+    if size <= 0 {
+        return std::ptr::null_mut();
+    }
+    let Some(mut pixels) = logo_raw_pixels(size) else {
+        return std::ptr::null_mut();
+    };
+    overlay_badge(&mut pixels, size as usize, rgb);
+    icon_from_pixels(size, &pixels)
 }
 
 /// Premultiplies one BGRA pixel's colour by its alpha.
@@ -1274,14 +1869,19 @@ unsafe extern "system" fn window_proc(
             // WM_ENDSESSION (a double-click, a menu choice, a second copy
             // asking for the window, an address update, the icon coming
             // back) is let go: nothing reopens while Vigil stops.
-            WM_TRAY | WM_OPEN_DASHBOARD | WM_SERVER_CHANGED | WM_COMMAND | WM_TIMER if ending => 0,
+            WM_TRAY | WM_OPEN_DASHBOARD | WM_SERVER_CHANGED | WM_ALERT_NOTIFY | WM_ALERT_STATE
+            | WM_TRAY_TELEMETRY | WM_HOTKEY | WM_COMMAND | WM_TIMER
+                if ending =>
+            {
+                0
+            }
             m if ending && m != 0 && m == taskbar_created => 0,
             WM_TRAY => {
                 // With NOTIFYICON_VERSION_4 the event is in the low word.
                 let event = (lparam as u32) & 0xFFFF;
                 match event {
                     WM_CONTEXTMENU | WM_RBUTTONUP => show_menu(hwnd),
-                    WM_LBUTTONDBLCLK => open_vigil(),
+                    WM_LBUTTONDBLCLK | NIN_BALLOONUSERCLICK => open_vigil(),
                     _ => {}
                 }
                 0
@@ -1295,6 +1895,27 @@ unsafe extern "system" fn window_proc(
                 if let Some(url) = url {
                     server_changed(hwnd, url);
                 }
+                0
+            }
+            WM_ALERT_NOTIFY => {
+                let alerts = STATE
+                    .with_borrow(|s| s.as_ref().map(|s| s.pending_alerts.drain()))
+                    .unwrap_or_default();
+                for alert in alerts {
+                    show_alert_balloon(alert);
+                }
+                0
+            }
+            WM_ALERT_STATE => {
+                alert_state_changed();
+                0
+            }
+            WM_TRAY_TELEMETRY => {
+                telemetry_changed();
+                0
+            }
+            WM_HOTKEY if wparam as i32 == HOTKEY_ID => {
+                toggle_vigil();
                 0
             }
             WM_COMMAND => {
@@ -1335,6 +1956,7 @@ unsafe extern "system" fn window_proc(
                 0
             }
             WM_DESTROY => {
+                let _ = UnregisterHotKey(hwnd, HOTKEY_ID);
                 let icon = STATE.with_borrow(|s| s.as_ref().map(|s| s.icon));
                 if let Some(icon) = icon {
                     Shell_NotifyIconW(NIM_DELETE, &icon);
@@ -1356,8 +1978,10 @@ unsafe extern "system" fn window_proc(
 #[cfg(test)]
 mod tests {
     use super::{
-        DOT_RGB, PendingUrl, ShutDown, dot_pixels, premultiply, status_text, strip_ansi, tooltip,
+        DOT_RGB, PendingAlertState, PendingTelemetry, PendingUrl, ShutDown, TrayMetrics,
+        dot_pixels, premultiply, status_text, strip_ansi, write_wide_buf,
     };
+    use crate::alerts::AlertLevel;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
@@ -1375,6 +1999,27 @@ mod tests {
         // Stopping the server (``None``) is distinct from nothing pending.
         pending.store(None);
         assert_eq!(pending.take(), Some(None));
+        assert_eq!(pending.take(), None);
+    }
+
+    #[test]
+    fn pending_telemetry_coalesces_and_clears_on_take() {
+        let pending = PendingTelemetry::default();
+        assert_eq!(pending.take(), None);
+        let first = TrayMetrics {
+            cpu_pct: 10.0,
+            cpu_temp: 45.0,
+            mem_pct: 40.0,
+            gpu_pct: None,
+            gpu_temp: None,
+        };
+        let second = TrayMetrics {
+            cpu_pct: 72.0,
+            ..first
+        };
+        pending.store(first);
+        pending.store(second);
+        assert_eq!(pending.take(), Some(second));
         assert_eq!(pending.take(), None);
     }
 
@@ -1407,27 +2052,37 @@ mod tests {
     #[test]
     fn counts_dashboards_in_words() {
         assert_eq!(
-            status_text(Some(0)),
+            status_text(Some(0), 0),
             "Monitoring \u{b7} no dashboards connected"
         );
         assert_eq!(
-            status_text(Some(1)),
+            status_text(Some(1), 0),
             "Monitoring \u{b7} 1 dashboard connected"
         );
         assert_eq!(
-            status_text(Some(3)),
-            "Monitoring \u{b7} 3 dashboards connected"
+            status_text(Some(3), 2),
+            "Monitoring \u{b7} 3 dashboards connected \u{b7} 2 alerts"
         );
-        assert_eq!(status_text(None), "Stopped \u{b7} not serving");
+        assert_eq!(
+            status_text(None, 1),
+            "Stopped \u{b7} not serving \u{b7} 1 alert"
+        );
     }
 
     #[test]
-    fn tooltip_says_where_or_that_it_is_stopped() {
-        assert_eq!(
-            tooltip(Some("http://127.0.0.1:4500")),
-            "Vigil\nhttp://127.0.0.1:4500"
-        );
-        assert_eq!(tooltip(None), "Vigil\nStopped");
+    fn write_wide_buf_never_splits_surrogate_pairs_and_packs_alert_state() {
+        // Buffer of 4 u16s holds at most 3 code units + NUL. "ab" (2 units)
+        // plus a 2-unit emoji must stop before the emoji rather than writing
+        // an unpaired high surrogate.
+        let mut buf = [0u16; 4];
+        write_wide_buf(&mut buf, "ab\u{1F514}c");
+        assert_eq!(buf, [b'a' as u16, b'b' as u16, 0, 0]);
+
+        let state = PendingAlertState::default();
+        state.store(AlertLevel::Critical, 3);
+        assert_eq!(state.load(), (AlertLevel::Critical, 3));
+        state.store(AlertLevel::Ok, 0);
+        assert_eq!(state.load(), (AlertLevel::Ok, 0));
     }
 
     #[test]

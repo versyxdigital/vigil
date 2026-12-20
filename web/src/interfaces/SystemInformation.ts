@@ -8,6 +8,8 @@ export interface CpuInformation {
   temp: number;
   usage: number;
   cores: number;
+  /** Per-logical-core usage in percent. Left out by older collectors. */
+  per_core?: number[];
 }
 
 export interface UsageInformation {
@@ -22,6 +24,10 @@ export interface MemoryInformation extends UsageInformation {
    *  empty where the machine's firmware doesn't say or can't be read. */
   type?: string;
   manufacturer?: string;
+  /** Swap / pagefile capacity and usage in GiB (0 when absent). */
+  swap_total?: number;
+  swap_used?: number;
+  swap_percent?: number;
 }
 
 /** The graphics card: the one with the most memory of its own. */
@@ -45,6 +51,34 @@ export interface DiskUsageInformation extends UsageInformation {
   /** Reads and writes of this volume alone. Left out where its counters
    *  can't be read, and by older collectors. */
   io?: DiskIoInformation;
+  /** Drive temperature in °C when reported by the storage controller. */
+  temp?: number;
+}
+
+export interface NetInterfaceInformation {
+  name: string;
+  rx_bytes_per_sec: number;
+  tx_bytes_per_sec: number;
+  speed_mbps?: number;
+  error_in: number;
+  error_out: number;
+  dropin: number;
+  dropout: number;
+}
+
+export interface PressureInformation {
+  cpu_some_avg10: number;
+  mem_some_avg10: number;
+  mem_full_avg10: number;
+  io_some_avg10: number;
+  io_full_avg10: number;
+}
+
+export interface BatteryInformation {
+  percent: number;
+  state: string;
+  ac_plugged: boolean;
+  time_remaining_mins?: number;
 }
 
 export interface NetworkRateInformation {

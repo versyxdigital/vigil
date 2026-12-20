@@ -7,7 +7,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use slint::platform::{PointerEventButton, WindowEvent};
-use slint::{ComponentHandle, LogicalPosition};
+use slint::{ComponentHandle, LogicalPosition, Model};
 
 use super::view::{self, History};
 use crate::native::save_preview;
@@ -101,6 +101,7 @@ pub(super) fn without_a_graphics_card(second: u32) -> Snapshot {
         free: s.disk.free,
         percent: s.disk.percent,
         io: Some(s.disk_io.clone()),
+        temp: None,
     }];
     s.network.rx_bytes_per_sec = 180_000 + u64::from(second % 7) * 260_000;
     s.network.tx_bytes_per_sec = 42_000 + u64::from(second % 5) * 90_000;
@@ -170,6 +171,7 @@ pub(super) fn with_more_disks(second: u32) -> Snapshot {
                 write_bytes_per_sec: write,
                 ..DiskIo::default()
             }),
+            temp: None,
         }
     };
     let loading = if (second % 30) < 8 { 46_000_000 } else { 0 };
@@ -204,6 +206,9 @@ fn probes(all_well: bool) -> Vec<ProbeResult> {
         status_code: ok.then_some(200),
         latency_ms,
         error: error.map(str::to_string),
+        tls_expiry_days: None,
+        uptime_percent: None,
+        history_ms: Vec::new(),
     };
     vec![
         probe("versyx.digital", true, 48, None),
@@ -342,7 +347,7 @@ fn the_caption_is_clear_between_the_mark_and_controls() {
     for width in [360, 420] {
         let mut shown = Shown::new(width, 580, 1.0, true);
         let caption_until = shown.ui.get_caption_until();
-        assert!(caption_until > width as f32 - 190.0);
+        assert!(caption_until > width as f32 - 260.0);
         let caption = shown.frame.pixels[..33 * width as usize].to_vec();
         for row in caption.chunks_exact(width as usize).take(32) {
             assert!(
@@ -456,7 +461,7 @@ fn draws_sharper_on_a_scaled_display() {
     let shown = Shown::new(420, 580, 1.5, true);
     shown.save("compact-dark-150");
     assert_eq!((shown.frame.width, shown.frame.height), (630, 870));
-    assert_eq!(shown.at(200.0, 16.0), BAR);
+    assert_eq!(shown.at(60.0, 16.0), BAR);
 }
 
 #[test]
@@ -466,7 +471,7 @@ fn the_light_theme_is_light() {
     let page = shown.at(4.0, 300.0);
     assert_eq!(page, [0xf2, 0xf2, 0xf4]);
     // The title bar stays dark in both themes.
-    assert_eq!(shown.at(200.0, 16.0), BAR);
+    assert_eq!(shown.at(60.0, 16.0), BAR);
 }
 
 #[test]
@@ -596,4 +601,74 @@ fn pointer_over_interactive_headings_sets_hand_cursor_state() {
     assert!(shown.ui.get_over_link());
     shown.ui.invoke_forget_pointer();
     assert!(!shown.ui.get_over_link());
+}
+
+#[test]
+fn a_laptop_shows_its_battery_card_and_drive_temperatures() {
+    fn laptop(second: u32) -> Snapshot {
+        let mut s = snapshot(second);
+        s.mem.swap_total = 8.0;
+        s.mem.swap_used = 1.4;
+        s.mem.swap_percent = 17.5;
+        if let Some(first) = s.disks.first_mut() {
+            first.temp = Some(39.0);
+        }
+        s.battery = Some(crate::snapshot::Battery {
+            percent: 78.0,
+            state: "discharging".into(),
+            ac_plugged: false,
+            time_remaining_mins: Some(150),
+        });
+        s
+    }
+
+    let shown = Shown::of(laptop, 420, 693, 1.0, true);
+    shown.save("compact-laptop");
+    assert!(shown.ui.get_battery_shown());
+    assert_eq!(shown.ui.get_battery_value().as_str(), "78");
+    assert_eq!(
+        shown.ui.get_battery_detail().as_str(),
+        "On battery · 2h 30m"
+    );
+    assert!(
+        shown
+            .ui
+            .get_memory_detail()
+            .as_str()
+            .contains("swap 1.4 GiB")
+    );
+    assert_eq!(
+        shown
+            .ui
+            .get_disks()
+            .row_data(0)
+            .expect("primary disk")
+            .temp
+            .as_str(),
+        "39 °C"
+    );
+}
+
+#[test]
+fn draws_hud_strip_in_dark_light_and_without_gpu() {
+    let mut hud_dark = Shown::new(540, 36, 1.0, true);
+    hud_dark.ui.set_hud(true);
+    hud_dark.ui.set_pinned(true);
+    hud_dark.paint();
+    hud_dark.save("compact-hud-dark");
+    assert_eq!((hud_dark.frame.width, hud_dark.frame.height), (540, 36));
+    assert_eq!(hud_dark.ui.get_bar_height(), 36.0);
+    assert!(hud_dark.ui.get_caption_until() > 440.0);
+
+    let mut hud_light = Shown::new(540, 36, 1.0, false);
+    hud_light.ui.set_hud(true);
+    hud_light.paint();
+    hud_light.save("compact-hud-light");
+    assert_eq!(hud_light.at(270.0, 2.0), [0xff, 0xff, 0xff]);
+
+    let mut hud_no_gpu = Shown::of(without_a_graphics_card, 430, 36, 1.0, true);
+    hud_no_gpu.ui.set_hud(true);
+    hud_no_gpu.paint();
+    hud_no_gpu.save("compact-hud-no-gpu");
+    assert_eq!((hud_no_gpu.frame.width, hud_no_gpu.frame.height), (430, 36));
 }

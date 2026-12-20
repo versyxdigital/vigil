@@ -32,4 +32,18 @@ describe("GpuDetail", () => {
     });
     expect(testSubject.text()).toContain("VRAM256.0 / 512.0 MiB");
   });
+
+  it("shows a GPU switcher only when multiple GPUs are present", async () => {
+    const single = mount(GpuDetail, { props: { detail, gpus: [detail], selectedIndex: 0 } });
+    expect(single.find(".gpu-switcher").exists()).toBe(false);
+
+    const secondary = { ...detail, name: "Intel UHD Graphics 770", usage: 4.0 };
+    const multi = mount(GpuDetail, {
+      props: { detail, gpus: [detail, secondary], selectedIndex: 0 },
+    });
+    const pills = multi.findAll(".gpu-pill");
+    expect(pills).toHaveLength(2);
+    await pills[1].trigger("click");
+    expect(multi.emitted("select")).toEqual([[1]]);
+  });
 });

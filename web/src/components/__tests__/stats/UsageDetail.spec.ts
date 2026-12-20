@@ -37,4 +37,19 @@ describe("UsageDetail", () => {
     expect(text).toContain("FREE663.00 GiB");
     expect(text).toContain("TOTAL1.82 TiB");
   });
+
+  it("renders a SWAP row only when swap capacity is positive", () => {
+    expect(getWrapper().text()).not.toContain("SWAP");
+    const withSwap = mount(UsageDetail, {
+      props: {
+        detail: {
+          ...testProps.detail,
+          swap_total: 8,
+          swap_used: 1.5,
+          swap_percent: 18.8,
+        },
+      },
+    });
+    expect(withSwap.text()).toContain("SWAP1.5 / 8.0 GiB");
+  });
 });

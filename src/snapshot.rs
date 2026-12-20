@@ -7,14 +7,25 @@ use crate::config::UsageThresholds;
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
     pub cpu: Cpu,
-    /// The graphics card, where there is one that can be read (see
-    /// ``metrics/gpu.rs``).
+    /// The primary graphics card (the one with the most memory of its own),
+    /// where there is one that can be read (see ``metrics/gpu.rs``).
     pub gpu: Option<Gpu>,
+    /// Every graphics card Vigil can read, primary first.
+    pub gpus: Vec<Gpu>,
     pub mem: Mem,
     pub disk: Disk,
     pub disks: Vec<DiskInfo>,
     pub disk_io: DiskIo,
     pub network: Throughput,
+    /// Non-loopback, non-filter adapters with live rates and link/error
+    /// counts, sorted by interface name.
+    pub network_interfaces: Vec<NetInterface>,
+    /// Linux Pressure Stall Information (``/proc/pressure``), omitted
+    /// outside Linux or when the kernel does not expose PSI.
+    pub pressure: Option<Pressure>,
+    /// Battery charge and power state on portable/UPS hosts; omitted on
+    /// desktops with no battery.
+    pub battery: Option<Battery>,
     pub user: String,
     pub platform: PlatformInfo,
     pub uptime: String,
@@ -45,6 +56,9 @@ pub struct Cpu {
     pub freq: f64,
     pub cores: u32,
     pub load: Option<[f64; 3]>,
+    /// Per-logical-core usage in percent, rounded to one decimal place.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub per_core: Vec<f32>,
 }
 
 fn serialize_temp<S: serde::Serializer>(v: &f64, s: S) -> Result<S::Ok, S::Error> {
@@ -55,8 +69,9 @@ fn serialize_temp<S: serde::Serializer>(v: &f64, s: S) -> Result<S::Ok, S::Error
     }
 }
 
-/// The graphics card: the one with the most memory of its own, on a
-/// machine with several.
+/// One graphics card: its model, busiest engine utilisation, temperature,
+/// and video memory. Used for both ``Snapshot::gpu`` (primary) and each
+/// entry of ``Snapshot::gpus``.
 #[derive(Serialize, Clone, Debug, Default, PartialEq)]
 pub struct Gpu {
     pub name: String,
@@ -92,6 +107,12 @@ pub struct Mem {
     #[serde(rename = "type")]
     pub kind: String,
     pub manufacturer: String,
+    /// Total swap / pagefile capacity in GiB (``0.0`` when none is configured).
+    pub swap_total: f64,
+    /// Used swap / pagefile in GiB.
+    pub swap_used: f64,
+    /// Swap utilisation in percent (``0.0``..=``100.0``).
+    pub swap_percent: f64,
 }
 
 #[derive(Serialize, Clone, Debug, Default)]
@@ -119,6 +140,10 @@ pub struct DiskInfo {
     /// can't be read (see ``metrics/disk.rs``).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub io: Option<DiskIo>,
+    /// Drive temperature in °C when the storage controller reports it.
+    /// Left out of the payload when unavailable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temp: Option<f64>,
 }
 
 #[derive(Serialize, Clone, Debug, Default, PartialEq)]
@@ -175,7 +200,7 @@ pub struct ProcessCpu {
     pub gpu: Option<f64>,
 }
 
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Clone, Debug, Default, PartialEq)]
 pub struct NetIfaceStats {
     pub mb_sent: f64,
     pub mb_received: f64,
@@ -185,23 +210,78 @@ pub struct NetIfaceStats {
     pub error_out: u64,
     pub dropin: u64,
     pub dropout: u64,
+    pub rx_bytes_per_sec: u64,
+    pub tx_bytes_per_sec: u64,
+    /// Negotiated link speed in Mbps when reported by the OS.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speed_mbps: Option<u64>,
+}
+
+/// Live rate and health summary for one non-loopback network adapter.
+#[derive(Serialize, Clone, Debug, Default, PartialEq)]
+pub struct NetInterface {
+    pub name: String,
+    pub rx_bytes_per_sec: u64,
+    pub tx_bytes_per_sec: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speed_mbps: Option<u64>,
+    pub error_in: u64,
+    pub error_out: u64,
+    pub dropin: u64,
+    pub dropout: u64,
+}
+
+/// Linux Pressure Stall Information (``/proc/pressure/{cpu,memory,io}``):
+/// share of time over the last 10 seconds that tasks stalled waiting on a
+/// resource.
+#[derive(Serialize, Clone, Copy, Debug, Default, PartialEq)]
+pub struct Pressure {
+    pub cpu_some_avg10: f64,
+    pub mem_some_avg10: f64,
+    pub mem_full_avg10: f64,
+    pub io_some_avg10: f64,
+    pub io_full_avg10: f64,
+}
+
+/// Battery charge and power status on portable/UPS hosts.
+#[derive(Serialize, Clone, Debug, Default, PartialEq)]
+pub struct Battery {
+    /// Charge level in percent (``0.0``..=``100.0``).
+    pub percent: f64,
+    /// ``"charging"``, ``"discharging"``, ``"full"``, ``"plugged"``, or ``"unknown"``.
+    pub state: String,
+    /// Whether external AC power is connected.
+    pub ac_plugged: bool,
+    /// Estimated minutes remaining when the OS reports it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub time_remaining_mins: Option<u32>,
 }
 
 /// HTTP `/system` projection. It began as the Python collector's
-/// ``server/http/system.py`` and has gained fields since: ``gpu``,
-/// ``processes_by_cpu``, ``processes_by_gpu``, ``cpu.name``, ``mem.type``
-/// and ``mem.manufacturer``, each process's ``gpu``, and each disk's
-/// ``label`` and ``io``.
+/// ``server/http/system.py`` and has gained fields since: ``gpu``, ``gpus``,
+/// ``processes_by_cpu``, ``processes_by_gpu``, ``cpu.name``, ``cpu.per_core``,
+/// ``mem.type``, ``mem.manufacturer``, ``mem.swap_*``, each process's ``gpu``,
+/// each disk's ``label``, ``io`` and ``temp``, ``network_interfaces``,
+/// ``pressure``, and ``battery``.
 #[derive(Serialize)]
 pub struct HttpSystemView<'a> {
     pub cpu: &'a Cpu,
     /// ``null`` on a machine with no graphics card Vigil can read.
     pub gpu: Option<&'a Gpu>,
+    /// Every graphics card Vigil can read, primary first.
+    #[serde(skip_serializing_if = "<[Gpu]>::is_empty")]
+    pub gpus: &'a [Gpu],
     pub mem: &'a Mem,
     pub disk: &'a Disk,
     pub disks: &'a [DiskInfo],
     pub disk_io: &'a DiskIo,
     pub network: &'a Throughput,
+    #[serde(skip_serializing_if = "<[NetInterface]>::is_empty")]
+    pub network_interfaces: &'a [NetInterface],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pressure: Option<&'a Pressure>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub battery: Option<&'a Battery>,
     pub user: &'a str,
     pub platform: &'a PlatformInfo,
     pub processes: &'a [Process],
@@ -221,11 +301,20 @@ pub struct WsSystemView<'a> {
     pub cpu: &'a Cpu,
     /// ``null`` on a machine with no graphics card Vigil can read.
     pub gpu: Option<&'a Gpu>,
+    /// Every graphics card Vigil can read, primary first.
+    #[serde(skip_serializing_if = "<[Gpu]>::is_empty")]
+    pub gpus: &'a [Gpu],
     pub mem: &'a Mem,
     pub disk: &'a Disk,
     pub disks: &'a [DiskInfo],
     pub disk_io: &'a DiskIo,
     pub network: &'a Throughput,
+    #[serde(skip_serializing_if = "<[NetInterface]>::is_empty")]
+    pub network_interfaces: &'a [NetInterface],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pressure: Option<&'a Pressure>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub battery: Option<&'a Battery>,
     pub uptime: &'a str,
     pub processes: &'a [Process],
     pub processes_metric: &'a str,
@@ -247,11 +336,15 @@ impl Snapshot {
         HttpSystemView {
             cpu: &self.cpu,
             gpu: self.gpu.as_ref(),
+            gpus: &self.gpus,
             mem: &self.mem,
             disk: &self.disk,
             disks: &self.disks,
             disk_io: &self.disk_io,
             network: &self.network,
+            network_interfaces: &self.network_interfaces,
+            pressure: self.pressure.as_ref(),
+            battery: self.battery.as_ref(),
             user: &self.user,
             platform: &self.platform,
             processes: &self.processes,
@@ -266,11 +359,15 @@ impl Snapshot {
         WsSystemView {
             cpu: &self.cpu,
             gpu: self.gpu.as_ref(),
+            gpus: &self.gpus,
             mem: &self.mem,
             disk: &self.disk,
             disks: &self.disks,
             disk_io: &self.disk_io,
             network: &self.network,
+            network_interfaces: &self.network_interfaces,
+            pressure: self.pressure.as_ref(),
+            battery: self.battery.as_ref(),
             uptime: &self.uptime,
             processes: &self.processes,
             processes_metric: &self.processes_metric,
@@ -435,5 +532,75 @@ mod tests {
         assert!(!json.as_object().unwrap().contains_key("gpu"));
         process.gpu = Some(63.5);
         assert_eq!(serde_json::to_value(&process).unwrap()["gpu"], 63.5);
+    }
+
+    #[test]
+    fn optional_hardware_fields_omit_when_absent_and_serialise_when_present() {
+        use super::{Battery, NetInterface, Pressure};
+
+        let empty = Snapshot::default();
+        for json in [
+            serde_json::to_value(empty.http_view()).unwrap(),
+            serde_json::to_value(empty.ws_view()).unwrap(),
+        ] {
+            let obj = json.as_object().unwrap();
+            assert!(!obj.contains_key("gpus"));
+            assert!(!obj.contains_key("pressure"));
+            assert!(!obj.contains_key("battery"));
+            assert!(!obj.contains_key("network_interfaces"));
+            assert!(!json["cpu"].as_object().unwrap().contains_key("per_core"));
+            assert_eq!(json["mem"]["swap_total"], 0.0);
+        }
+
+        let mut full = Snapshot::default();
+        full.cpu.per_core = vec![12.5, 45.0];
+        full.gpus = vec![Gpu {
+            name: "GPU 0".into(),
+            usage: 10.0,
+            temp: 48.0,
+            mem: GpuMemory::default(),
+        }];
+        full.pressure = Some(Pressure {
+            cpu_some_avg10: 1.25,
+            mem_some_avg10: 0.5,
+            mem_full_avg10: 0.1,
+            io_some_avg10: 2.0,
+            io_full_avg10: 0.2,
+        });
+        full.battery = Some(Battery {
+            percent: 82.0,
+            state: "charging".into(),
+            ac_plugged: true,
+            time_remaining_mins: Some(45),
+        });
+        full.network_interfaces = vec![NetInterface {
+            name: "Ethernet".into(),
+            rx_bytes_per_sec: 1200,
+            tx_bytes_per_sec: 400,
+            speed_mbps: Some(1000),
+            error_in: 0,
+            error_out: 0,
+            dropin: 1,
+            dropout: 2,
+        }];
+        full.disks = vec![DiskInfo {
+            device: "C:\\".into(),
+            mountpoint: "C:\\".into(),
+            temp: Some(39.0),
+            ..DiskInfo::default()
+        }];
+
+        for json in [
+            serde_json::to_value(full.http_view()).unwrap(),
+            serde_json::to_value(full.ws_view()).unwrap(),
+        ] {
+            assert_eq!(json["cpu"]["per_core"], serde_json::json!([12.5, 45.0]));
+            assert_eq!(json["gpus"][0]["name"], "GPU 0");
+            assert_eq!(json["pressure"]["cpu_some_avg10"], 1.25);
+            assert_eq!(json["battery"]["percent"], 82.0);
+            assert_eq!(json["battery"]["time_remaining_mins"], 45);
+            assert_eq!(json["network_interfaces"][0]["speed_mbps"], 1000);
+            assert_eq!(json["disks"][0]["temp"], 39.0);
+        }
     }
 }

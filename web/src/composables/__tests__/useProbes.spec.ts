@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { defineComponent, h } from "vue";
 import { mount } from "@vue/test-utils";
+import { createPinia, setActivePinia } from "pinia";
 import { useProbes } from "../useProbes";
+import { useAuthStore } from "@/stores/auth";
 import { config } from "@/config";
 
 function hide(hidden: boolean) {
@@ -25,7 +27,7 @@ async function settle() {
 describe("useProbes", () => {
   const fetchMock = vi.fn();
 
-  function mountProbes() {
+  function mountProbes(pinia?: ReturnType<typeof createPinia>) {
     let exposed!: ReturnType<typeof useProbes>;
     const Host = defineComponent({
       setup() {
@@ -33,7 +35,7 @@ describe("useProbes", () => {
         return () => h("div");
       },
     });
-    const wrapper = mount(Host);
+    const wrapper = mount(Host, pinia ? { global: { plugins: [pinia] } } : undefined);
     return { wrapper, ...exposed };
   }
 
@@ -45,6 +47,7 @@ describe("useProbes", () => {
   });
 
   afterEach(() => {
+    setActivePinia(undefined);
     hide(false);
     vi.useRealTimers();
     vi.unstubAllGlobals();
@@ -104,5 +107,40 @@ describe("useProbes", () => {
     rejectFetch(new DOMException("Aborted", "AbortError"));
     await settle();
     expect(state.value).toEqual([]);
+  });
+
+  it("parses optional TLS expiry, uptime and history fields and handles 401 via auth store", async () => {
+    fetchMock.mockImplementationOnce(() =>
+      probesResponse([
+        {
+          name: "API",
+          url: "https://example.com",
+          ok: true,
+          status_code: 200,
+          latency_ms: 35,
+          error: null,
+          tls_expiry_days: 12,
+          uptime_percent: 98.5,
+          history_ms: [30, 35, null],
+        },
+      ]),
+    );
+    const { wrapper, state } = mountProbes();
+    await settle();
+    expect(state.value[0].tlsExpiryDays).toBe(12);
+    expect(state.value[0].uptimePercent).toBe(98.5);
+    expect(state.value[0].historyMs).toEqual([30, 35, null]);
+    wrapper.unmount();
+
+    const pinia = createPinia();
+    setActivePinia(pinia);
+    fetchMock.mockImplementationOnce(() => Promise.resolve(new Response(null, { status: 401 })));
+    const authMount = mountProbes(pinia);
+    await settle();
+    const auth = useAuthStore(pinia);
+    expect(auth.required).toBe(true);
+    expect(auth.authenticated).toBe(false);
+    expect(authMount.state.value).toEqual([]);
+    authMount.wrapper.unmount();
   });
 });

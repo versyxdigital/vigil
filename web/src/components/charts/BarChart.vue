@@ -73,6 +73,7 @@ watch(
 );
 
 const fmt = (n: number) => {
+  if (props.unit === "%") return `${n.toFixed(1)}%`;
   const f = formatSize(n, "MiB");
   if (f.unit === "MiB") return n.toFixed(n < 10 ? 1 : 0) + " MiB";
   const v = Number(f.value);

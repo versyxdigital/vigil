@@ -1,16 +1,64 @@
 <script setup lang="ts">
 import { computed } from "vue";
-import type { PlatformInformation } from "@/interfaces/SystemInformation";
+import type {
+  BatteryInformation,
+  PlatformInformation,
+  PressureInformation,
+} from "@/interfaces/SystemInformation";
+import { formatMinutes } from "@/utilities/hardware";
 
 const props = defineProps<{
   detail: PlatformInformation;
   uptime?: string | null;
+  battery?: BatteryInformation | null;
+  pressure?: PressureInformation | null;
 }>();
 
 const platformLogo = computed(() => {
   const isWindows = /windows/i.test(props.detail?.distro ?? "");
   const file = isWindows ? "windows.png" : "linux.png";
   return `${import.meta.env.BASE_URL}images/${file}`;
+});
+
+const batterySummary = computed(() => {
+  const b = props.battery;
+  if (!b || !Number.isFinite(b.percent)) return null;
+  const pct = Math.round(Math.min(100, Math.max(0, b.percent)));
+  const state =
+    b.state === "charging"
+      ? "Charging"
+      : b.state === "discharging"
+        ? "Battery"
+        : b.state === "full"
+          ? "Full"
+          : b.state === "plugged"
+            ? "AC"
+            : b.ac_plugged
+              ? "AC"
+              : "Battery";
+  const eta = b.time_remaining_mins && b.time_remaining_mins > 0 ? ` · ${formatMinutes(b.time_remaining_mins)}` : "";
+  const tone = !b.ac_plugged && pct <= 10
+    ? "var(--status-crit)"
+    : !b.ac_plugged && pct <= 20
+      ? "var(--status-warn)"
+      : b.state === "charging" || b.state === "full"
+        ? "var(--status-ok)"
+        : undefined;
+  return { text: `${pct}% · ${state}${eta}`, tone };
+});
+
+const pressureSummary = computed(() => {
+  const p = props.pressure;
+  if (!p) return null;
+  const peak = Math.max(p.cpu_some_avg10, p.mem_some_avg10, p.io_some_avg10);
+  // Values below 0.05 round to 0.0% at one decimal place — hide until visible.
+  if (!Number.isFinite(peak) || peak < 0.05) return null;
+  const tone = peak >= 20 ? "var(--status-crit)" : peak >= 5 ? "var(--status-warn)" : undefined;
+  return {
+    text: `CPU ${p.cpu_some_avg10.toFixed(1)}% · MEM ${p.mem_some_avg10.toFixed(1)}% · IO ${p.io_some_avg10.toFixed(1)}%`,
+    title: `Linux PSI (10s avg) — full stalls: MEM ${p.mem_full_avg10.toFixed(1)}%, IO ${p.io_full_avg10.toFixed(1)}%`,
+    tone,
+  };
 });
 </script>
 
@@ -34,6 +82,14 @@ const platformLogo = computed(() => {
     <div class="metric-row">
       <span class="row-label">UPTIME</span>
       <span class="row-value">{{ uptime ?? detail.uptime ?? "—" }}</span>
+    </div>
+    <div v-if="batterySummary" class="metric-row">
+      <span class="row-label">POWER</span>
+      <span class="row-value mono" :style="batterySummary.tone ? { color: batterySummary.tone } : undefined">{{ batterySummary.text }}</span>
+    </div>
+    <div v-if="pressureSummary" class="metric-row" :title="pressureSummary.title">
+      <span class="row-label">PSI</span>
+      <span class="row-value mono" :style="pressureSummary.tone ? { color: pressureSummary.tone } : undefined">{{ pressureSummary.text }}</span>
     </div>
   </div>
 </template>

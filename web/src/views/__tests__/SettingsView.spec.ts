@@ -82,6 +82,7 @@ describe("SettingsView", () => {
   });
 
   afterEach(() => {
+    setActivePinia(undefined);
     vi.useRealTimers();
     vi.unstubAllGlobals();
   });
@@ -164,6 +165,134 @@ describe("SettingsView", () => {
     );
     // Stable row keys preserve the second row's DOM element rather than reusing the first's.
     expect(afterRows[0].find("input.check-name").element).toBe(secondInputEl);
+    wrapper.unmount();
+  });
+
+  it("displays Vigil's own footprint in About when reported by status", async () => {
+    fetchMock.mockImplementation((url: string) => {
+      if (url.endsWith("/control/status")) {
+        return jsonResponse({
+          ...mockStatus,
+          footprint: { last_tick_ms: 2.0, avg_tick_ms: 1.8, rss_mib: 18.4, cpu_percent: 0.23 },
+        });
+      }
+      if (url.endsWith("/control/settings")) return jsonResponse(mockSettings());
+      if (url.includes("/control/logs")) return jsonResponse({ lines: [], newest: 0 });
+      return jsonResponse({}, 404);
+    });
+    const wrapper = mountSettings();
+    await settle();
+
+    expect(wrapper.text()).toContain("1.8 ms tick · 18.4 MiB RAM · 0.23% CPU");
+    wrapper.unmount();
+  });
+
+  it("saves edited thresholds and sends a test alert", async () => {
+    const saved = mockSettings();
+    fetchMock.mockImplementation((url: string, init?: RequestInit) => {
+      if (url.endsWith("/control/status")) return jsonResponse(mockStatus);
+      if (url.endsWith("/control/settings") && init?.method === "PUT") {
+        const body = JSON.parse(String(init.body));
+        return jsonResponse({
+          settings: { ...saved, ...body },
+          status: mockStatus,
+        });
+      }
+      if (url.endsWith("/control/settings")) return jsonResponse(saved);
+      if (url.endsWith("/control/alerts/test") && init?.method === "POST") {
+        return jsonResponse({ message: "Test alert sent to webhook." });
+      }
+      if (url.includes("/control/logs")) return jsonResponse({ lines: [], newest: 0 });
+      return jsonResponse({}, 404);
+    });
+
+    const wrapper = mountSettings();
+    await settle();
+
+    // Edit CPU utilisation warning threshold and save.
+    const cpuWarn = wrapper.find("#u-cpu-w");
+    await cpuWarn.setValue("72");
+    await cpuWarn.trigger("input");
+    const thresholdForm = cpuWarn.element.closest("form")!;
+    await wrapper
+      .findAll("form")
+      .find((f) => f.element === thresholdForm)!
+      .trigger("submit");
+    await settle();
+
+    const putCall = fetchMock.mock.calls.find(
+      ([url, init]) => String(url).endsWith("/control/settings") && init?.method === "PUT",
+    );
+    expect(putCall).toBeTruthy();
+    expect(JSON.parse(String(putCall![1].body)).usage_thresholds.cpu.warning).toBe(72);
+
+    // Click Send test and assert the collector's response is shown.
+    const testBtn = wrapper
+      .findAll("button")
+      .find((b) => b.text().includes("Send test"))!;
+    await testBtn.trigger("click");
+    await settle();
+
+    expect(wrapper.text()).toContain("Test alert sent to webhook.");
+    wrapper.unmount();
+  });
+
+  it("validates tcp:// probe addresses and saves the public API token", async () => {
+    const saved = mockSettings({ api_token: "" });
+    fetchMock.mockImplementation((url: string, init?: RequestInit) => {
+      if (url.endsWith("/control/status")) return jsonResponse(mockStatus);
+      if (url.endsWith("/control/settings") && init?.method === "PUT") {
+        const body = JSON.parse(String(init.body));
+        return jsonResponse({
+          settings: { ...saved, ...body },
+          status: mockStatus,
+        });
+      }
+      if (url.endsWith("/control/settings")) return jsonResponse(saved);
+      if (url.includes("/control/logs")) return jsonResponse({ lines: [], newest: 0 });
+      return jsonResponse({}, 404);
+    });
+
+    const wrapper = mountSettings();
+    await settle();
+
+    // Update first check URL to a valid tcp://host:port target and save.
+    const urlInput = wrapper.find("input.check-url");
+    await urlInput.setValue("tcp://127.0.0.1:5432");
+    await urlInput.trigger("input");
+    const checksForm = urlInput.element.closest("form")!;
+    await wrapper
+      .findAll("form")
+      .find((f) => f.element === checksForm)!
+      .trigger("submit");
+    await settle();
+
+    const checksPut = fetchMock.mock.calls.find(
+      ([url, init]) =>
+        String(url).endsWith("/control/settings") &&
+        init?.method === "PUT" &&
+        String(init.body).includes("tcp://127.0.0.1:5432"),
+    );
+    expect(checksPut).toBeTruthy();
+
+    // Save a public API token.
+    const tokenInput = wrapper.find("#settings-api-token");
+    await tokenInput.setValue("my-secret-token-42");
+    await tokenInput.trigger("input");
+    const authForm = tokenInput.element.closest("form")!;
+    await wrapper
+      .findAll("form")
+      .find((f) => f.element === authForm)!
+      .trigger("submit");
+    await settle();
+
+    const tokenPut = fetchMock.mock.calls.find(
+      ([url, init]) =>
+        String(url).endsWith("/control/settings") &&
+        init?.method === "PUT" &&
+        String(init.body).includes("my-secret-token-42"),
+    );
+    expect(tokenPut).toBeTruthy();
     wrapper.unmount();
   });
 });

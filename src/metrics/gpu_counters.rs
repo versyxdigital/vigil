@@ -52,17 +52,20 @@ impl Adapter {
     }
 }
 
+/// Every card in priority order: descending dedicated memory, preserving
+/// original enumeration order on ties so index ``0`` matches ``primary``.
+pub fn ordered(adapters: &[Adapter]) -> Vec<&Adapter> {
+    let mut indexed: Vec<(usize, &Adapter)> = adapters.iter().enumerate().collect();
+    indexed.sort_by(|(ia, a), (ib, b)| b.dedicated.cmp(&a.dedicated).then_with(|| ia.cmp(ib)));
+    indexed.into_iter().map(|(_, a)| a).collect()
+}
+
 /// The card to show: the one with the most memory of its own, which on a
 /// machine with integrated graphics and a card is the card. The first
 /// listed wins a tie.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn primary(adapters: &[Adapter]) -> Option<&Adapter> {
-    adapters.iter().reduce(|best, next| {
-        if next.dedicated > best.dedicated {
-            next
-        } else {
-            best
-        }
-    })
+    ordered(adapters).into_iter().next()
 }
 
 /// What a counter's instance name says it counts.
@@ -160,12 +163,12 @@ fn in_use(memory: &Sample, adapter: Luid) -> u64 {
         .sum()
 }
 
-/// ``adapter``'s reading. ``dedicated`` and ``shared`` are the two memory
-/// counters, either of which may not have been readable; ``celsius`` is
-/// what the driver gave as its temperature, if anything.
-pub fn reading(
+/// ``adapter``'s reading using a precomputed ``adapter_usage`` so callers
+/// that already checked whether a sleeping card is busy avoid scanning the
+/// engine counters twice.
+pub fn reading_with_usage(
     adapter: &Adapter,
-    engines: &Sample,
+    adapter_usage: f64,
     dedicated: Option<&Sample>,
     shared: Option<&Sample>,
     celsius: Option<f64>,
@@ -178,7 +181,7 @@ pub fn reading(
     let used = counter.map_or(0, |sample| in_use(sample, adapter.luid));
     Gpu {
         name: adapter.name.clone(),
-        usage: super::round1(usage(engines, adapter.luid)),
+        usage: super::round1(adapter_usage),
         temp: celsius
             .filter(|c| c.is_finite() && PLAUSIBLE_C.contains(c))
             .map_or(0.0, super::round1),
@@ -186,9 +189,29 @@ pub fn reading(
     }
 }
 
+/// ``adapter``'s reading. ``dedicated`` and ``shared`` are the two memory
+/// counters, either of which may not have been readable; ``celsius`` is
+/// what the driver gave as its temperature, if anything.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn reading(
+    adapter: &Adapter,
+    engines: &Sample,
+    dedicated: Option<&Sample>,
+    shared: Option<&Sample>,
+    celsius: Option<f64>,
+) -> Gpu {
+    reading_with_usage(
+        adapter,
+        usage(engines, adapter.luid),
+        dedicated,
+        shared,
+        celsius,
+    )
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Adapter, Instance, Luid, primary, reading, usage, usage_by_process};
+    use super::{Adapter, Instance, Luid, ordered, primary, reading, usage, usage_by_process};
 
     const CARD: Luid = Luid {
         high: 0,
@@ -334,6 +357,10 @@ mod tests {
         assert_eq!(primary(&[card(), integrated()]), Some(&card()));
         assert_eq!(primary(&[integrated()]), Some(&integrated()));
         assert_eq!(primary(&[]), None);
+        assert_eq!(
+            ordered(&[integrated(), card()]),
+            vec![&card(), &integrated()]
+        );
     }
 
     #[test]

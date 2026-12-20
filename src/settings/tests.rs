@@ -26,7 +26,8 @@ const SERVER: i32 = 0;
 const CONNECTIONS: i32 = 1;
 const LOGS: i32 = 2;
 const CHECKS: i32 = 3;
-const ABOUT: i32 = 4;
+const ALERTS: i32 = 4;
+const ABOUT: i32 = 5;
 
 pub(super) fn status(address: &str, port: u16) -> StatusBody {
     StatusBody {
@@ -48,6 +49,12 @@ pub(super) fn status(address: &str, port: u16) -> StatusBody {
             log: r"C:\Users\you\.vigil-logs\app.log".into(),
         },
         log_level_locked: false,
+        footprint: crate::sampler::Footprint {
+            last_tick_ms: 1.9,
+            avg_tick_ms: 1.8,
+            rss_mib: 18.4,
+            cpu_percent: 0.23,
+        },
     }
 }
 
@@ -201,6 +208,7 @@ fn draws_every_tab_at_its_usual_size() {
         (CONNECTIONS, "settings-connections"),
         (LOGS, "settings-logs"),
         (CHECKS, "settings-checks"),
+        (ALERTS, "settings-alerts"),
         (ABOUT, "settings-about"),
     ] {
         let shown = Shown::new(420, 520, 1.0, true, tab);
@@ -216,6 +224,7 @@ fn the_light_theme_is_light() {
         (SERVER, "settings-server-light"),
         (LOGS, "settings-logs-light"),
         (CHECKS, "settings-checks-light"),
+        (ALERTS, "settings-alerts-light"),
     ] {
         let shown = Shown::new(420, 520, 1.0, false, tab);
         shown.save(name);
@@ -256,7 +265,7 @@ fn a_server_that_is_not_serving_says_why() {
 fn pressing_a_tab_shows_it() {
     let mut shown = Shown::new(420, 520, 1.0, true, SERVER);
     let before = shown.frame.pixels.clone();
-    shown.click(232.0, 56.0);
+    shown.click(180.0, 56.0);
     assert_eq!(shown.form().get_tab(), LOGS);
     assert!(before != shown.frame.pixels, "the picture did not change");
 }
@@ -500,8 +509,12 @@ fn the_links_on_about_open_in_the_browser() {
 #[test]
 fn quitting_asks_first() {
     let mut shown = Shown::new(420, 520, 1.0, true, ABOUT);
+    assert_eq!(
+        shown.form().get_footprint(),
+        "1.8 ms tick · 18.4 MiB RAM · 0.23% CPU"
+    );
     let before = shown.frame.pixels.clone();
-    shown.click(60.0, 245.0);
+    shown.click(60.0, 267.0);
     shown.save("settings-about-quit");
     assert!(before != shown.frame.pixels, "the picture did not change");
     // Nothing has been asked of Vigil yet.
@@ -790,7 +803,7 @@ fn a_check_is_added_typed_in_and_saved() {
     shown.press(Key::Backspace);
     assert_eq!(
         verdict(&shown).problem,
-        "Every address must start with http:// or https://."
+        "Every address must start with http://, https:// or tcp://host:port."
     );
     shown.type_in("/nas.local/");
     assert_eq!(verdict(&shown).problem, "");
@@ -877,4 +890,154 @@ fn tab_moves_from_one_field_to_the_next() {
     let form = shown.form();
     assert_eq!(form.get_limit(), "20");
     assert!(form.get_interval().contains('5'), "{}", form.get_interval());
+}
+
+#[test]
+fn thresholds_and_alerts_can_be_saved_and_tested() {
+    let mut shown = Shown::new(420, 740, 1.0, true, ALERTS);
+    shown.save("settings-alerts-full");
+    let form = shown.form();
+    assert_eq!(form.get_u_cpu_w(), "80");
+    assert_eq!(form.get_t_cpu_w(), "75");
+    assert!(form.get_alerts_enabled());
+
+    form.set_u_cpu_w("72".into());
+    form.set_thresholds_edits(form.get_thresholds_edits() + 1);
+    form.invoke_save_thresholds();
+    let asked = shown.asked();
+    assert_eq!(asked.len(), 1);
+    let Request::Job(job) = &asked[0] else {
+        panic!("expected a save job");
+    };
+    assert_eq!(job.section, Section::Thresholds);
+    let Work::Change(changes) = &job.work else {
+        panic!("expected a Change work item");
+    };
+    assert_eq!(changes["usage_thresholds"]["cpu"]["warning"], json!(72.0));
+
+    let form = shown.form();
+    form.set_alerts_webhook_url("https://ntfy.sh/vigil-test".into());
+    form.set_alerts_edits(form.get_alerts_edits() + 1);
+    form.invoke_test_alert();
+    let asked = shown.asked();
+    assert_eq!(asked.len(), 1);
+    let Request::Job(job) = &asked[0] else {
+        panic!("expected a test job");
+    };
+    assert_eq!(job.section, Section::Alerts);
+    assert!(matches!(job.work, Work::TestAlert(_)));
+
+    shown.view.finished(
+        Section::Alerts,
+        "",
+        Ok(Outcome::Message("Test alert sent to webhook.".into())),
+        Instant::now(),
+    );
+    shown.paint();
+    assert_eq!(
+        shown.form().get_alerts_note().text,
+        "Test alert sent to webhook."
+    );
+}
+
+#[test]
+fn desktop_and_tray_controls_emit_requests_and_render_cleanly() {
+    let mut shown = Shown::new(420, 740, 1.0, true, CONNECTIONS);
+    shown.view.show_desktop(true, true, "Ctrl+Shift+V", true);
+    shown.paint();
+    shown.save("settings-connections-full");
+
+    let form = shown.form();
+    assert!(form.get_start_with_windows());
+    assert!(form.get_tray_meter());
+    assert_eq!(form.get_hotkey(), "Ctrl+Shift+V");
+
+    form.invoke_set_start_with_windows(false);
+    form.invoke_set_tray_meter(false);
+    form.invoke_set_hotkey("Ctrl+Alt+V".into());
+    assert_eq!(
+        shown.asked(),
+        vec![
+            Request::StartWithWindows(false),
+            Request::TrayMeter(false),
+            Request::Hotkey("Ctrl+Alt+V".into()),
+        ]
+    );
+
+    shown.view.desktop_result(
+        Err("Ctrl+Alt+V is already used by another program.".into()),
+        Instant::now(),
+    );
+    shown.paint();
+    assert_eq!(
+        shown.form().get_desktop_note().text,
+        "Ctrl+Alt+V is already used by another program."
+    );
+}
+
+#[test]
+fn api_token_and_diagnostics_controls_emit_requests_and_render() {
+    let mut server_shown = Shown::new(420, 680, 1.0, true, SERVER);
+    server_shown.save("settings-server-full");
+    let form = server_shown.form();
+    assert!(!form.get_api_token_set());
+    assert_eq!(form.get_api_token(), "");
+
+    form.invoke_generate_auth();
+    assert!(!form.get_api_token().is_empty());
+    assert!(form.get_api_token_reveal());
+
+    form.set_api_token("super-secret-123".into());
+    form.invoke_save_auth();
+    assert_eq!(
+        server_shown.asked(),
+        [Request::Job(Job {
+            section: Section::Auth,
+            done: "Token saved and active.",
+            work: Work::Change(json!({"api_token": "super-secret-123"})),
+        })]
+    );
+
+    let changed = Changed {
+        settings: Settings {
+            api_token: "super-secret-123".into(),
+            ..settings()
+        },
+        status: status("localhost", 4500),
+    };
+    server_shown.view.finished(
+        Section::Auth,
+        "Token saved and active.",
+        Ok(Outcome::Changed(Box::new(changed))),
+        Instant::now(),
+    );
+    server_shown.paint();
+    assert!(server_shown.form().get_api_token_set());
+    assert_eq!(
+        server_shown.form().get_auth_note().text,
+        "Token saved and active."
+    );
+
+    server_shown.form().invoke_clear_auth();
+    assert_eq!(
+        server_shown.asked(),
+        [Request::Job(Job {
+            section: Section::Auth,
+            done: "Token cleared. Public endpoints are now open.",
+            work: Work::Change(json!({"api_token": ""})),
+        })]
+    );
+
+    let mut about_shown = Shown::new(420, 520, 1.0, true, ABOUT);
+    about_shown.form().invoke_copy_diagnostics();
+    assert_eq!(about_shown.asked(), [Request::CopyDiagnostics]);
+    about_shown
+        .view
+        .diagnostics_result(Ok("Diagnostics copied to clipboard."), Instant::now());
+    about_shown.paint();
+    about_shown.save("settings-about-diagnostics");
+    assert_eq!(
+        about_shown.form().get_diagnostics_note().text,
+        "Diagnostics copied to clipboard."
+    );
 }

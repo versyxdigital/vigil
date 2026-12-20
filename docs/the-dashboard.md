@@ -31,19 +31,20 @@ web/src
 ├── main.ts            boot: Pinia (+ persisted state, store.http), router, icons, Bootstrap, styles
 ├── config.ts          origin-relative URLs, VITE_* values, service-check timings
 ├── version.ts         fallback version for the footer (tracked; rewritten by `npm run build`)
-├── App.vue            shell: navbar, loading overlay, page, footer; window classes; theme and page events
+├── App.vue            shell: navbar, loading overlay, optional AuthGate, page, footer; window classes; theme and page events
 ├── router/index.ts    `/`, `/settings`, everything else → `/`
 ├── views/             DashboardView (full and compact), SettingsView
-├── stores/            system, theme, control, loading
-├── composables/       useWindowFrame, useCompactLayout, useProbes, useDocumentTitle
-├── components/        SiteNavbar, SiteFooter, SiteLogo, PageHeader, PageLoading,
-│   │                  SectionHeader, ServiceStatus, DataTable, SortToolbar (unused)
+├── stores/            system, theme, control, auth, loading
+├── composables/       useWindowFrame, useCompactLayout, useProbes, useEvents, useDocumentTitle
+├── components/        SiteNavbar (with diagnostics export & Sign Out), SiteFooter, SiteLogo,
+│   │                  PageHeader, PageLoading, AuthGate, SectionHeader, ServiceStatus,
+│   │                  IncidentTimeline, DataTable, SortToolbar (unused)
 │   ├── stats/         StatCard, PlatformDetail, CpuDetail, GpuDetail, UsageDetail, DiskList
 │   ├── charts/        GaugeChart, RealtimeLineChart, NetworkTrafficChart, DiskIoChart,
 │   │                  BarChart, PieChart
 │   └── compact/       CompactDashboard, CompactCard, SparkLine, CompactProcesses, CompactServices
-├── utilities/         frame-loop, hardware, format-size, format-rate, usage, color-map,
-│                      icons, resize-observer
+├── utilities/         frame-loop, chart-window, diagnostics, hardware, format-size, format-rate,
+│                      usage, color-map, icons, resize-observer
 ├── plugins/           http.ts (the axios wrapper the system store uses), websocket.ts (unused)
 ├── injection.ts       provide/inject keys for the two plugins (unused)
 ├── enums/             status codes the plugins switch on; SystemMetrics (unused)
@@ -83,7 +84,7 @@ talks to whichever listener served it and has no API URL settings.
 |---|---|---|---|
 | `app.name` | `VITE_APP_NAME` | `Vigil` | Navbar eyebrow, the footer's "Powered by" link, the tab title suffix (`Host Overview \| Vigil`) |
 | `app.title` | `VITE_APP_TITLE` | `System Monitor` | Navbar title |
-| `app.version` | `VITE_APP_VERSION` (set by `build.rs` to the crate version), else `APP_VERSION` in `version.ts` | `1.1.0` | Footer pill `v…` |
+| `app.version` | `VITE_APP_VERSION` (set by `build.rs` to the crate version), else `APP_VERSION` in `version.ts` | `1.2.0` | Footer pill `v…` |
 | `app.deployment` | `VITE_DEPLOY_REGION`, `VITE_DEPLOY_INSTANCE` | empty | One navbar chip `REGION · INSTANCE` (upper-cased, hidden in the compact layout), and a footer pill each |
 | `api.connectionType` | `VITE_CONNECTION_TYPE` | `websocket` | The mode of a browser's first visit to that origin only (see [Stores](#stores)) |
 | `api.urls` | origin | — | `http`, `worker` (`/worker`), `websocket` (`ws(s)://…/connect`) |
@@ -92,7 +93,7 @@ talks to whichever listener served it and has no API URL settings.
 
 In the full dashboard's window the navbar's brand is the logo alone
 (`PageHeader` is left out), so neither name nor title appears there.
-Under `npm run dev` the footer shows `1.1.0` unless `VITE_APP_VERSION` is
+Under `npm run dev` the footer shows `1.2.0` unless `VITE_APP_VERSION` is
 set.
 
 ## Routing
@@ -114,9 +115,10 @@ title (`Host Overview | Vigil`, `Settings | Vigil`).
 
 | Store | Holds | Persisted (`localStorage` key) |
 |---|---|---|
-| `system` ([system.ts](../web/src/stores/system.ts)) | `data` (the last `/system`), `realtime` (the last WebSocket frame), `history`, `connection`, `connectionType`, `live`, `failed`, `running`, `poll`, `retry` and `retryDelay` (the back-off), `overdue` and `frameGaps` (the watchdog), `attempt`; the getter `status` for the chip | `system`: `{connectionType}` |
+| `system` ([system.ts](../web/src/stores/system.ts)) | `data` (the last `/system`), `realtime` (the last WebSocket frame), `history`, `longHistory` (non-reactive via `markRaw`), `historySeeded`, `historyHydrated`, `connection`, `connectionType`, `live`, `failed`, `running`, `poll`, `retry` and `retryDelay` (the back-off), `overdue` and `frameGaps` (the watchdog), `attempt`; the getter `status` for the chip | `system`: `{connectionType}` |
 | `theme` ([theme.ts](../web/src/stores/theme.ts)) | `theme`, `active` | `theme`: `{theme, active}` |
 | `control` ([control.ts](../web/src/stores/control.ts)) | `available`, `status`, `settings`, `logs`, `newestLog` | nothing |
+| `auth` ([auth.ts](../web/src/stores/auth.ts)) | `required`, `authenticated`, `checked`, `busy`, `error`, and `locked` getter for optional `api_token` sessions (`GET /auth/status`, `POST /auth`, `DELETE /auth`) | nothing (`HttpOnly` cookie `vigil_auth`) |
 | `loading` ([loading.ts](../web/src/stores/loading.ts)) | `loaded`, `error`, `message` for the overlay; `toggle()` clears `error` | nothing |
 
 Persistence is per origin (scheme, host and port). `connect()` sets
@@ -135,10 +137,17 @@ origin; that is why the private listener's port is remembered in
 Most views read `system.live ? system.realtime : system.data`. The
 WebSocket frame has no `platform` or `user` and carries `uptime` at the
 top level (see [the-sampler.md](./the-sampler.md)), so the platform name,
-kernel and logo always come from `data`. The page uses `/system`,
-`/worker`, `/connect` and `/probes`, plus `/control/status` on load and
-the rest of `/control` on the Settings page. It never asks for
-`/network`.
+kernel and logo always come from `data`. The page uses `/system`, `/history`, `/events`, `/worker`, `/connect`,
+`/probes`, `/auth/status` and `/auth`, plus `/control/status` on load and the
+rest of `/control` (including `POST /control/alerts/test`) on the Settings
+page. It never asks for `/network`. In a browser (non-framed),
+`DashboardView`'s `onBeforeMount` checks `auth.checkStatus()` first so a
+locked public server presents `AuthGate` cleanly (with `:inert` on the
+navbar and body and `<PageLoading>` suppressed) before firing protected API
+requests. The navbar also offers one-click **Diagnostics** export (`Copy
+Markdown` or `Download JSON`, sanitising any credentials, query strings or
+fragments from probe URLs) and **Sign Out** (`DELETE /auth`) when public
+authentication is active.
 
 **Start.** `DashboardView`'s `onBeforeMount` calls `system.connect()`
 with `websocket` true when `system.connectionType ??
@@ -160,10 +169,11 @@ default, 0.1–3600 in Settings), and the page updates once per frame. A
 frame that isn't a JSON object is logged and skipped. The first good frame on a
 socket sets `live`, clears `failed` and puts the back-off back to 1 s.
 Every good frame goes to `liveUpdate`, which `$patch`es `realtime`, then
-assigns `processes`, `processes_by_cpu`, `processes_by_gpu` and `disks`
-outright, with `[]` for any that is missing: an object
-`$patch` keeps a key the patch leaves out, and the collector leaves
-`processes_by_gpu` out when it is empty. Then it appends to `history`.
+explicitly resets optional fields (`gpu`, `gpus`, `processes`,
+`processes_by_cpu`, `processes_by_gpu`, `disks`, `network_interfaces`,
+`pressure`, `battery`, `cpu.per_core`) when omitted by `skip_serializing_if`
+(`staticUpdate` does the same for `data`). Then `liveUpdate` appends to
+`history` and `longHistory`.
 
 **Static.** `startPollingApi` reads `/system` at once and then every
 30 s (`config.services.pollInterval`, the `poll` interval), whether or
@@ -189,8 +199,16 @@ saved mode, if a mode was running when the page was left.
 ### The history buffers
 
 `history` holds the last `HISTORY_LENGTH` = 60 readings of each series,
-oldest first: a minute at the default push interval. A reading that isn't
-a finite number is stored as 0. Only `liveUpdate` appends to it.
+oldest first: a minute at the default push interval, for the compact
+layout's sparklines. `longHistory` (wrapped in `markRaw` so per-tick appends
+trigger no Vue reactivity) holds up to `LONG_HISTORY_LENGTH` = 900
+timestamped readings (15 minutes at 1 s) for hydrating and zooming the full
+layout's live charts. A reading that isn't a finite number is stored as 0.
+When the live socket opens (initially or after an outage), `hydrateHistory`
+fetches `GET /history` once, shifts collector timestamps into browser
+wall-clock time via `now_ms`, merges any fresher live frames that arrived
+in flight, and increments `historySeeded` so open charts re-seed cleanly;
+`liveUpdate` then appends each incoming frame.
 
 | Series | From each frame |
 |---|---|
@@ -201,10 +219,9 @@ a finite number is stored as 0. Only `liveUpdate` appends to it.
 | `rx`, `tx` | `network.rx_bytes_per_sec`, `tx_bytes_per_sec` |
 
 `disks` is rebuilt every frame, so a disk that leaves the list loses its
-series and starts afresh if it returns. The history lives in the store
-rather than in a chart so it survives a switch between layouts. Only the
-compact layout's sparklines read it; the full layout's line charts keep
-their own buffers.
+series and starts afresh if it returns. Both history buffers live in the
+store so sparklines and line charts survive layout switches and window
+resizes without losing data.
 
 ### When the socket closes or fails
 
@@ -225,8 +242,8 @@ fresh worker id and a new socket. The wait starts at `RETRY_FIRST_MS`
 (1 s) and doubles after each failed try up to `RETRY_LONGEST_MS` (30 s):
 1, 2, 4, 8, 16, 30, 30 … s. A `/system` read or `POST /worker` that
 fails is a failed try too. Meanwhile the views show `data`, read again
-on each try; the live chart row is hidden and starts empty when frames
-come back, and the sparklines pause. A page left on an old address after
+on each try; the live chart row is hidden while reconnecting and re-seeds
+from `GET /history` when frames come back, and the sparklines pause. A page left on an old address after
 the public server moves to another port keeps trying that address, every
 30 s once the wait is at its longest.
 
@@ -288,19 +305,16 @@ four sections. "Live" below means `realtime` when `system.live`, else
 
 | Section | Components | Payload fields |
 |---|---|---|
-| `#statistics` | `StatCard` + `PlatformDetail` | `data.platform.distro` (also picks `windows.png` or `linux.png`), `.kernel`; uptime from `realtime.uptime`, else `data.platform.uptime` |
-| | `StatCard` + `CpuDetail` | live `cpu.usage`, `.name` (MODEL row only when present), `.freq` (MHz), `.temp` (n/a at 0), `.cores` |
-| | `StatCard` + `GpuDetail`, only when `gpu` is non-null | live `gpu.usage`, `.name` without its maker (`gpuModel`), `.mem.used`/`.total`, `.temp` |
-| | `StatCard` + `UsageDetail` (Memory) | live `mem.percent`, `.free`, `.total`; TYPE row `data.mem.type · manufacturer` (`memoryName`) |
+| `#statistics` | `StatCard` + `PlatformDetail` | `data.platform.distro` (also picks `windows.png` or `linux.png`), `.kernel`; uptime from `realtime.uptime`, else `data.platform.uptime`; optional `POWER` row when `battery` is present; optional `PSI` row when Linux `pressure` contention > 0 |
+| | `StatCard` + `CpuDetail` | live `cpu.usage`, `.name` (MODEL row only when present), `.freq` (MHz), `.temp` (n/a at 0), `.cores`, and an expandable per-core bar grid from `cpu.per_core[]` |
+| | `StatCard` + `GpuDetail`, only when `gpu` is non-null | live selected card from `gpus[]` (falling back to `gpu`) with an inline `#0/#1` switcher when multiple GPUs exist: `.usage`, `.name` without its maker (`gpuModel`), `.mem.used`/`.total`, `.temp` |
+| | `StatCard` + `UsageDetail` (Memory) | live `mem.percent`, `.free`, `.total`; TYPE row `data.mem.type · manufacturer` (`memoryName`); optional `SWAP` row when `swap_total > 0` |
 | | `StatCard` + `UsageDetail` (Disk) | live `disk` (the primary partition only): `.percent`, `.free`, `.total` |
 | `#status-row` | `ServiceStatus` | `/probes` (see [Service checks](#service-checks)) |
-| | System Resources: `GaugeChart` × 3 or 4 | live `cpu.usage`, `gpu.usage` (with a card), `mem.percent`, `disk.percent` |
-| `#d3-line-charts`, only while `system.live` | `NetworkTrafficChart` | `realtime.network.rx_bytes_per_sec`, `tx_bytes_per_sec` |
-| | `DiskIoChart` | `realtime.disk_io.read_bytes_per_sec`, `write_bytes_per_sec`, `read_iops`, `write_iops` |
-| | `RealtimeLineChart` (CPU) | `realtime.cpu.usage`, range 0–100 |
-| | `RealtimeLineChart` (Memory) | `realtime.mem.used` in GiB, range 0 to `ceil(mem.total)` |
-| `#processes-and-storage` | Top Processes: `BarChart` + `PieChart`, or `DataTable` | `processes` only (the top 10 by memory), from `realtime` when live and non-empty, else `data` |
-| | Storage: `DiskList` | `disks[]` from `realtime` when live and non-empty, else `data`; every entry, unfiltered: `mountpoint`, `device`, `fstype`, `used`, `total`, `percent` |
+| | System Resources: `GaugeChart` × 3 or 4 | live `cpu.usage`, selected `gpu.usage` (with a card), `mem.percent`, `disk.percent` |
+| `#d3-line-charts`, only while `system.live` | Timeframe toggle (`30s`, `1m`, `5m`, `15m`) + `NetworkTrafficChart` (with expandable `Adapters` table from `network_interfaces[]`), `DiskIoChart`, `RealtimeLineChart` (CPU & Memory) | Hydrated from `GET /history` into `longHistory` (up to 900 samples), then appended on each live frame |
+| `#processes-and-storage` | Top Processes: `Memory` / `CPU` / `GPU` metric toggle + `BarChart` + `PieChart`, or `DataTable` | `processes`, `processes_by_cpu` and (when non-empty) `processes_by_gpu`, from `realtime` when live and non-empty, else `data` |
+| | Storage: `DiskList` | `disks[]` from `realtime` when live and non-empty, else `data`; every entry, unfiltered: `mountpoint`, `device`, `fstype`, optional drive `temp` (°C), `used`, `total`, `percent` |
 
 Without a card the stat cards are `col-lg-3`, four to a row; with one
 they are `col-lg`, five to a row, and Platform takes a row of its own at
@@ -308,17 +322,24 @@ the `md` width where the others go two by two. The line charts are
 `col-lg-3` each; the status row splits `col-lg-6`/`col-lg-6` and the
 bottom row `col-lg-8`/`col-lg-4`.
 
-Top Processes uses only `processes`, the list by memory; the lists by CPU
-and GPU are used only in the compact layout. The charts view merges
-entries with the same name and charts their memory in muted violet and
-grey shades. The table view
-(`DataTable`) has one column per key across the rows (`pid`, `name`,
-`username`, `mem`, `cpu` as a share of one core, and `gpu` where sent)
-and starts sorted by the `sortKey` and `sortOrder` it is given: `mem`,
-largest first. A click on the active header flips the direction; a click
-on another column sorts by it (largest first for `mem`, `cpu` and `gpu`,
-ascending for the rest), and the sort holds as new frames arrive. An empty
+Top Processes switches between Memory (`processes`, in MiB), CPU
+(`processes_by_cpu`, shown in charts as a whole-machine share divided by
+`cpu.cores`) and GPU (`processes_by_gpu`, shown only when the list is
+non-empty, falling back to Memory if it disappears). The charts view merges
+entries with the same name and charts them in muted violet and grey shades.
+The table view (`DataTable`) has one column per key across the rows (`pid`,
+`name`, `username`, `mem`, `cpu` as a share of one core, and `gpu` where
+sent) and follows changes to the selected metric toggle while still letting
+the user click any header to override sort column or direction. An empty
 list draws a table with no rows.
+
+When incidents exist in the collector's in-memory ring, `useEvents`
+([useEvents.ts](../web/src/composables/useEvents.ts), polled every 10 s
+while visible and in the full layout, with `now_ms` skew alignment) shows
+an alert/incidents toggle pill in the `System Resources` header; toggling it
+expands `#incidents` ([IncidentTimeline.vue](../web/src/components/IncidentTimeline.vue))
+with active/resolved status badges, durations, and the top processes
+captured at onset.
 
 ## The compact layout
 
@@ -338,13 +359,15 @@ is one column of `CompactCard` rows, "live" meaning the same as above:
 | Platform | `data.platform.distro` and logo, kernel, uptime shortened ("1 day, 6 hrs, 6 mins, 4 secs" → "1d 6h 6m 4s") | — |
 | CPU | live `cpu.name`, `usage`, `freq` (GHz from 1000 MHz, hidden at 0), `cores`, `temp` when above 0 | `cpu`, floor 25 |
 | GPU, with a card | `gpuModel(name)`, `usage`, `mem.used`/`total`, `temp` when above 0 | `gpu`, floor 25 |
-| Memory | `memoryName(mem)`, `percent` with a bar, used/total/free | `mem`, fixed 0–100 |
-| Disk, one per `shownDisks` entry | `diskName` ("C: · Games", trailing backslashes trimmed), `percent` with a bar, used/total, throughput | `disks[mountpoint]`, floor 1 MiB/s |
+| Memory | `memoryName(mem)`, `percent` with a bar, used/total/free, plus `swap` used when ≥ 0.05 GiB | `mem`, fixed 0–100 |
+| Disk, one per `shownDisks` entry | `diskName` ("C: · Games", trailing backslashes trimmed), `percent` with a bar, used/total, throughput, and drive `temp` when reported | `disks[mountpoint]`, floor 1 MiB/s |
 | Network | ↓ `rx`, ↑ `tx` | `tx` and `rx` use two violet tones on one scale, floor 64 KiB/s |
+| Battery, when present | charge `%` with a bar, power state and remaining time (hidden on desktops) | — |
 | Services, Top processes | `CompactServices`, `CompactProcesses` | — |
 
-Temperatures are coloured by `mapTemperatureColor`: green, amber above
-50 °C, red above 70 °C.
+CPU/GPU temperatures are coloured by `mapTemperatureColor` (green, amber above
+50 °C, red above 70 °C), and drive temperatures by `mapDriveTemperatureColor`
+(green, amber above 45 °C, red above 60 °C).
 
 Utilisation readings in both layouts use the current snapshot’s
 `usage_thresholds`. Normal values use violet meters, while warning and
@@ -383,22 +406,25 @@ this layout, and its wording mirrors these components.
 
 [useProbes.ts](../web/src/composables/useProbes.ts) serves `ServiceStatus`
 (full) and `CompactServices` (compact); only one is mounted at a time. On
-mount it GETs `/probes` with `cache: "no-store"`, then every 30 s until
-unmount, plus a 1 s clock for "Ns ago". Both timers pause while
-`document.hidden` is true (aborting any in-flight request), resuming when
-the page becomes visible again and refreshing at once if the last check is
-stale or never finished; unmounting aborts any in-flight request. Nothing
-is cached on either side: each request makes the collector probe every
-address, so each open dashboard adds its own round of checks.
+mount it GETs `/probes` with `cache: "no-store"` and `credentials: "same-origin"`,
+then every 30 s until unmount, plus a 1 s clock for "Ns ago". Both timers pause
+while `document.hidden` is true or while the auth gate is locked (aborting any
+in-flight request), resuming when visible or unlocked again and refreshing at
+once if stale; unmounting aborts any in-flight request. On the collector,
+`ProbeRunner` deduplicates concurrent requests and caches completed sweeps for
+15 s (invalidated immediately when Settings saves checks).
 
 A check is Offline if not `ok`, Slow if `latency_ms` ≥ 800, else Online.
 The summary reads Checking (no results), All Down or "N Down" if any are
-offline, Degraded if any are slow, else All Operational. If `/probes`
-itself fails or isn't 2xx, the list becomes one offline row named "probe
-service" carrying the error. `ServiceStatus` scales latency bars to
-1500 ms (at least 3%). `CompactServices` is hidden while there are no
-results (before the first, or with no checks configured) and lists only
-slow and offline checks until its header is pressed.
+offline, Degraded if any are slow, else All Operational. If `/probes` returns
+401, `useAuthStore().requireAuth()` opens `AuthGate` without writing an offline
+row; any other failure shows one offline row named "probe service".
+`ServiceStatus` renders clickable links only for `http(s)://` URLs (showing
+`tcp://` targets as plain text with a `TCP` badge), displays optional TLS
+expiry (`TLS Nd`) and rolling uptime percentage badges, and replaces the
+latency bar with a compact 30-tick history strip once at least two samples
+have been collected. `CompactServices` is hidden while there are no results
+and lists only slow and offline checks until its header is pressed.
 
 ## Charts and the shared frame clock
 
@@ -423,7 +449,7 @@ minimised, which is what makes the page hidden there.
 
 | Chart | Clock | Behaviour |
 |---|---|---|
-| `RealtimeLineChart`, `NetworkTrafficChart`, `DiskIoChart` | `frameLoop` | Sample their props every 500 ms with `setInterval` (which keeps going off screen) into a 30 s window plus 2 s; draw with a synthetic point at "now" so the line reaches the right edge; x ticks every 5 s (10 s under 320 px); network and disk I/O scale to 1.2 × the larger of the visible maximum and 64 KiB/s, eased; CPU and memory have a fixed range. A resize (or, for CPU and memory, a new range) rebuilds the chart and drops its buffer |
+| `RealtimeLineChart`, `NetworkTrafficChart`, `DiskIoChart` | `frameLoop` | Sample their props every 500 ms (`30s` / `1m`) or 1 s (`5m` / `15m`) with `setInterval` into the selected window plus 4 sample steps, seeding from `longHistory` on mount, resize, timeframe switch, or history hydration (via lazy getter props — zero per-tick allocations); draw with a synthetic point at "now" without copying arrays; on `5m` / `15m` windows, throttle sub-pixel SVG path redraws and min/max-decimate vertices to ~1.5× plot width; x ticks adapt to window and width (`%H:%M` on `5m` / `15m`); network and disk I/O scale to 1.2 × the larger of the visible maximum and 64 KiB/s, eased; CPU and memory have a fixed range |
 | `GaugeChart` | `tween` | 700 ms ease-out cubic to each new value; 270° arc from 135°, 31 ticks; coloured by the current snapshot's `usage_thresholds` (normal violet, warning amber, critical red) |
 | `BarChart` | `tween` | Top 10 by value; 800 ms intro on mount or when data first arrives |
 | `PieChart` | `tween` | Donut; more than 7 slices become the top 6 + Other; 900 ms intro on mount or when data first arrives |
@@ -522,20 +548,26 @@ the reason), `pollLogs()` (lines after `newestLog`, starting again when the
 collector's count goes backwards, at most `MAX_LOG_LINES` = 2000, as the
 collector keeps), `open("logs" | "settings" | "browser")` (the folder
 that holds `app.log`, behind the Logs section's "Open log folder"; the
-settings file; the dashboard in the default browser) and `quit()`.
+settings file; the dashboard in the default browser), `testAlert(payload?)`
+(`POST /control/alerts/test`) and `quit()`.
 
-**The page.** Five sections: Server, Connections, Logs, Service checks,
-About. It polls status and logs every 2 s (`POLL_MS`), skipped while the
-page is hidden, and shows a banner when Vigil stops answering; if the
-initial load failed, the poll retries loading settings and filling the
-forms once Vigil answers again. Each form
+**The page.** Seven sections: Server, Connections, Logs, Thresholds, Alerts
+& Notifications, Service checks, About. It polls status and logs every 2 s
+(`POLL_MS`), skipped while the page is hidden, and shows a banner when Vigil
+stops answering; if the initial load failed, the poll retries loading
+settings and filling the forms once Vigil answers again. Each form
 is compared with the running status (Server) or the saved settings (the
 rest), and only changed keys are sent. Validation mirrors the collector's
-`validate` (port 1–65535, limit 0–10000, interval 0.1–3600 s, timeout
-0.1–120 s, at most 50 checks, names required, addresses starting with
-`http://` or `https://` in any letter case). Saved `"WARN"` log levels are
-shown as `WARNING`. Scrolling up in the log pauses Follow; scrolling back
-to the bottom turns it on again. Success notes clear after
+`validate` (port 1–65535, optional `api_token` cookie-safe printable ASCII
+up to 256 chars with no spaces, `"`, `,`, `;` or `\`, limit 0–10000, interval
+0.1–3600 s, timeout 0.1–120 s, at most 50 checks, names required, addresses
+starting with `http://`, `https://` or `tcp://host:port` in any letter case,
+utilisation pairs
+`0 < warning < critical <= 100`, temperature pairs
+`0 < warning < critical <= 150`, alert sustain `1–3600` s, cooldown
+`0–86400` s, optional `http(s)://` webhook URL and format). Saved `"WARN"`
+log levels are shown as `WARNING`. Scrolling up in the log pauses Follow;
+scrolling back to the bottom turns it on again. Success notes clear after
 4 s; errors stay. The Server form follows address and port changes made
 elsewhere unless it has an unsaved edit.
 
@@ -555,16 +587,20 @@ the stores (system: patching, history and its cap, GPU and per-disk
 series, older payloads, process chart aggregation, and the connection:
 the back-off, failed `/system` and `POST /worker` calls, malformed
 non-object frames, the quiet-feed watchdog, switching modes, stopping,
-answers for an earlier try; control: detect deduplication and retry on
-transient errors, save, errors, logs; theme: default, toggle, IPC, no
-echo; loading), `useCompactLayout`, `useProbes` (visibility pause/resume
-and unmount abort), the utilities (`frame-loop` with fake timers,
-`hardware`, `format-size`, `format-rate`), the live charts' readout arrows
-and unmount/intro lifecycle (`NetworkTrafficChart`, `DiskIoChart`,
-`RealtimeLineChart`, `BarChart`, `PieChart`), `SettingsView` (initial-load
-recovery, `WARN` normalisation, log scroll follow, stable check row keys),
+answers for an earlier try; auth: status check, `AuthGate` sign-in without
+corrupting `loading.loaded`, `POST`/`DELETE /auth`, error handling; control:
+detect deduplication and retry on transient errors, save, errors, logs;
+theme: default, toggle, IPC, no echo; loading), `useCompactLayout`,
+`useProbes` (visibility pause/resume, 401 auth locking, unmount abort),
+`useEvents` (poll cadence, skew alignment, auth pause), the utilities
+(`frame-loop` with fake timers, `diagnostics` Markdown/JSON export and probe
+URL sanitisation, `hardware`, `format-size`, `format-rate`, `chart-window`),
+the live charts' readout arrows and unmount/intro lifecycle
+(`NetworkTrafficChart`, `DiskIoChart`, `RealtimeLineChart`, `BarChart`,
+`PieChart`), `SettingsView` (initial-load recovery, `WARN` normalisation,
+log scroll follow, stable check row keys, `api_token` & `tcp://` validation),
 and the components `CompactProcesses`, `CpuDetail`, `GpuDetail`,
-`UsageDetail`, `PlatformDetail`, `StatCard`, `DataTable` (first order,
+`UsageDetail`, `PlatformDetail`, `DiskList`, `StatCard`, `DataTable` (first order,
 column sort direction, a sort kept through new data, optional-key column
 alignment, an empty list), `PageHeader` and `PageLoading`.
 Nothing tests `GaugeChart`, `SparkLine`, `CompactDashboard`, `CompactCard`,
@@ -616,7 +652,7 @@ It needs Node.js 20.19 or newer (`engines` in `package.json`).
 
 | Path | To |
 |---|---|
-| `/system`, `/network`, `/probes`, `/worker`, `/connect` (WebSocket) | `VIGIL_COLLECTOR_URL`, default `http://127.0.0.1:4500` |
+| `/system`, `/network`, `/history`, `/events`, `/probes`, `/metrics`, `/auth`, `/worker`, `/connect` (WebSocket) | `VIGIL_COLLECTOR_URL`, default `http://127.0.0.1:4500` |
 | `/control` | `http://127.0.0.1:$VIGIL_CONTROL_PORT`, only when `VIGIL_CONTROL_PORT` and `VIGIL_CONTROL_TOKEN` are both set; adds `authorization: Bearer $VIGIL_CONTROL_TOKEN` and rewrites the `Host` header so the private listener's checks pass |
 
 The config loads every variable, not only `VITE_*`, from `web/.env` and

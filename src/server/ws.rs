@@ -6,7 +6,6 @@ use axum::extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocket, WebSocketUpgr
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use bytes::Bytes;
 use futures_util::SinkExt;
 use serde::Deserialize;
 
@@ -85,16 +84,23 @@ async fn run_session(mut socket: WebSocket, state: AppState, _slot: Slot) {
 
 async fn push_loop(socket: &mut WebSocket, state: &AppState) -> anyhow::Result<()> {
     let mut closing = state.closing.clone();
+    let mut auth_epoch = state.auth_epoch.clone();
+    let initial_epoch = auth_epoch.as_mut().map(|rx| *rx.borrow_and_update());
     loop {
         if *closing.borrow_and_update() {
             return going_away(socket).await;
+        }
+        if let (Some(rx), Some(init)) = (auth_epoch.as_mut(), initial_epoch)
+            && *rx.borrow_and_update() != init
+        {
+            return auth_changed(socket).await;
         }
         let started = Instant::now();
         // Read each time round: the tick rate can change while connected.
         let interval = Duration::from_millis(state.push_interval_ms.load(Ordering::Acquire));
         // The cached blob is serde_json output, so it is valid UTF-8; the
         // conversion validates without copying.
-        let bytes = Bytes::clone(&state.sampler_json.ws_system.load());
+        let bytes = state.sampler_json.ws_system();
         let text = Utf8Bytes::try_from(bytes)?;
         socket.send(Message::Text(text)).await?;
 
@@ -109,6 +115,17 @@ async fn push_loop(socket: &mut WebSocket, state: &AppState) -> anyhow::Result<(
                 biased;
                 _ = sleep.as_mut() => break,
                 _ = closing.changed() => return going_away(socket).await,
+                changed = async {
+                    match auth_epoch.as_mut() {
+                        Some(rx) => rx.changed().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if changed.is_ok() {
+                        return auth_changed(socket).await;
+                    }
+                    auth_epoch = None;
+                }
                 msg = socket.recv() => match msg {
                     Some(Ok(Message::Close(_))) | None => return Ok(()),
                     Some(Ok(_)) => continue,
@@ -126,6 +143,18 @@ async fn going_away(socket: &mut WebSocket) -> anyhow::Result<()> {
         .send(Message::Close(Some(CloseFrame {
             code: close_code::AWAY,
             reason: Utf8Bytes::from_static("server shutting down"),
+        })))
+        .await?;
+    Ok(())
+}
+
+/// Close an open public WebSocket session when ``api_token`` is enabled or
+/// rotated so unauthenticated clients must sign in before reconnecting.
+async fn auth_changed(socket: &mut WebSocket) -> anyhow::Result<()> {
+    socket
+        .send(Message::Close(Some(CloseFrame {
+            code: close_code::POLICY,
+            reason: Utf8Bytes::from_static("authentication required"),
         })))
         .await?;
     Ok(())
