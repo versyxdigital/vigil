@@ -56,12 +56,15 @@ use tokio::sync::{oneshot, watch};
 
 use super::auth;
 use super::http::json_response;
+#[cfg(any(windows, test))]
 use super::probes::ProbeRunner;
 use crate::alerts::{AlertEngine, AlertTestError, TestAlertRequest};
 use crate::config;
 #[cfg(any(windows, test))]
 use crate::diagnostics;
-use crate::sampler::{CachedJson, Footprint, SamplerStats};
+#[cfg(any(windows, test))]
+use crate::sampler::CachedJson;
+use crate::sampler::{Footprint, SamplerStats};
 use crate::supervisor::{Command, Reply, Status};
 
 const COOKIE: &str = "vigil_session";
@@ -75,9 +78,11 @@ pub struct Panel {
     /// The public server's open WebSocket sessions and their cap.
     pub active_ws: Arc<AtomicUsize>,
     pub max_ws: Arc<AtomicUsize>,
+    #[cfg(any(windows, test))]
     pub sampler_json: Arc<CachedJson>,
     pub stats: Arc<SamplerStats>,
     pub alerts: Arc<AlertEngine>,
+    #[cfg(any(windows, test))]
     pub probes: Arc<ProbeRunner>,
     pub started: Instant,
 }
@@ -635,5 +640,16 @@ mod tests {
         assert_eq!(session_cookie(&h), None);
         let h = headers(&[(header::AUTHORIZATION, "Bearer abc")]);
         assert_eq!(bearer(&h), Some("abc"));
+    }
+
+    #[test]
+    fn diagnostics_markdown_renders_from_panel() {
+        let report = control().panel.diagnostics_markdown();
+        assert!(report.starts_with(&format!(
+            "# Vigil Diagnostics Report (v{})",
+            env!("CARGO_PKG_VERSION")
+        )));
+        assert!(report.contains("## System"));
+        assert!(report.contains("## Hardware"));
     }
 }
