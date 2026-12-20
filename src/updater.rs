@@ -1025,13 +1025,24 @@ fn reject_symlink_or_reparse_point(path: &Path) -> Result<(), String> {
 }
 
 fn reject_ancestors_reparse_points(path: &Path) -> Result<(), String> {
-    for ancestor in path.ancestors() {
-        if ancestor.as_os_str().is_empty() || ancestor.parent().is_none() {
-            break;
+    #[cfg(windows)]
+    {
+        for ancestor in path.ancestors() {
+            if ancestor.as_os_str().is_empty() || ancestor.parent().is_none() {
+                break;
+            }
+            reject_symlink_or_reparse_point(ancestor)?;
         }
-        reject_symlink_or_reparse_point(ancestor)?;
+        Ok(())
     }
-    Ok(())
+    #[cfg(not(windows))]
+    {
+        // On Unix (notably macOS, where ``/var`` and ``/tmp`` are OS-owned
+        // symlinks into ``/private``), walking root ancestors rejects valid
+        // directories. Inspect the target path itself; callers also check
+        // each Vigil-managed staging directory and file individually.
+        reject_symlink_or_reparse_point(path)
+    }
 }
 
 /// Opens a regular disk file for reading without following NTFS reparse
