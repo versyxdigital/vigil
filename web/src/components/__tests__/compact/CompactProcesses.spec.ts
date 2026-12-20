@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { mount } from "@vue/test-utils";
 import { createPinia, setActivePinia } from "pinia";
 import CompactProcesses from "../../compact/CompactProcesses.vue";
@@ -60,6 +60,15 @@ function mounted(withGpu = false, listByGpu = withGpu) {
 }
 
 describe("CompactProcesses", () => {
+  beforeEach(() => {
+    window.localStorage.clear();
+  });
+
+  afterEach(() => {
+    window.localStorage.clear();
+    setActivePinia(undefined);
+  });
+
   it("lists the five busiest by CPU, as a share of the whole machine", () => {
     const { rows } = mounted();
 
@@ -102,6 +111,18 @@ describe("CompactProcesses", () => {
 
     await more.trigger("click");
     expect(rows()).toHaveLength(5);
+  });
+
+  it("remembers the View all state across remounts", async () => {
+    const first = mounted();
+    await first.wrapper.find(".panel-link").trigger("click");
+    expect(first.rows()).toHaveLength(7);
+    first.wrapper.unmount();
+
+    const second = mounted();
+    expect(second.rows()).toHaveLength(7);
+    expect(second.wrapper.find(".panel-link").text()).toContain("Show fewer");
+    second.wrapper.unmount();
   });
 
   it("falls back to the list by memory from a collector without CPU figures", () => {

@@ -23,6 +23,8 @@ export global Host {
     callback set-dark(bool);
     callback set-pinned(bool);
     callback set-hud(bool);
+    callback set-services-open(bool);
+    callback set-processes-all(bool);
 }
 
 // What is worked out in Rust rather than here. The sparklines
@@ -358,7 +360,8 @@ component Services inherits Rectangle {
     // 0 checking, 1 all well, 2 some slow, 3 some or all down.
     in property <int> overall;
     in property <string> overall-label;
-    property <bool> open;
+    in-out property <bool> open;
+    callback toggled(bool);
     property <color> pill: self.overall == 1 ? Theme.ok : self.overall == 2 ? Theme.warn : self.overall == 3 ? Theme.crit : Theme.muted;
 
     border-radius: 9px;
@@ -376,6 +379,7 @@ component Services inherits Rectangle {
                 }
                 clicked => {
                     root.open = !root.open;
+                    root.toggled(root.open);
                 }
             }
             HorizontalLayout {
@@ -617,7 +621,8 @@ component Processes inherits Rectangle {
     // processor until it is there again.
     property <ProcessSort> chosen: ProcessSort.cpu;
     property <ProcessSort> sort: self.chosen == ProcessSort.gpu && !(self.gpu && self.by-gpu.length > 0) ? ProcessSort.cpu : self.chosen;
-    property <bool> show-all;
+    in-out property <bool> show-all;
+    callback toggled(bool);
     // How many lines to show until asked for them all.
     property <int> few: 5;
     property <[ProcessRow]> listed: self.sort == ProcessSort.gpu ? self.by-gpu : self.sort == ProcessSort.cpu && self.by-cpu.length > 0 ? self.by-cpu : self.by-memory;
@@ -666,6 +671,7 @@ component Processes inherits Rectangle {
                 }
                 clicked => {
                     root.show-all = !root.show-all;
+                    root.toggled(root.show-all);
                 }
                 more-words := HorizontalLayout {
                     spacing: 5px;
@@ -875,9 +881,9 @@ component TitleBar inherits BarBack {
                 width: 26px;
                 height: 20px;
                 border-radius: 10px;
-                background: root.pinned ? #8b5cf62e : pin.has-hover ? #ffffff1a : #ffffff0f;
+                background: root.pinned ? #8b5cf624 : pin.has-hover ? #ffffff14 : #ffffff07;
                 border-width: 1px;
-                border-color: root.pinned ? #a78bfa80 : pin.has-hover ? #ffffff2e : #ffffff1a;
+                border-color: root.pinned ? #a78bfa48 : pin.has-hover ? #ffffff1a : #ffffff08;
                 pin := TouchArea {
                     clicked => {
                         Host.set-pinned(!root.pinned);
@@ -897,9 +903,9 @@ component TitleBar inherits BarBack {
                 width: 26px;
                 height: 20px;
                 border-radius: 10px;
-                background: hud-btn.has-hover ? #ffffff1a : #ffffff0f;
+                background: hud-btn.has-hover ? #ffffff14 : #ffffff07;
                 border-width: 1px;
-                border-color: hud-btn.has-hover ? #ffffff2e : #ffffff1a;
+                border-color: hud-btn.has-hover ? #ffffff1a : #ffffff08;
                 hud-btn := TouchArea {
                     clicked => {
                         Host.set-hud(true);
@@ -918,9 +924,9 @@ component TitleBar inherits BarBack {
                 width: 26px;
                 height: 20px;
                 border-radius: 10px;
-                background: gear.has-hover ? #ffffff1a : #ffffff0f;
+                background: gear.has-hover ? #ffffff14 : #ffffff07;
                 border-width: 1px;
-                border-color: gear.has-hover ? #ffffff2e : #ffffff1a;
+                border-color: gear.has-hover ? #ffffff1a : #ffffff08;
                 gear := TouchArea {
                     clicked => {
                         Host.open-settings();
@@ -940,9 +946,9 @@ component TitleBar inherits BarBack {
                 width: 26px;
                 height: 20px;
                 border-radius: 10px;
-                background: moon.has-hover ? #ffffff1a : #ffffff0f;
+                background: moon.has-hover ? #ffffff14 : #ffffff07;
                 border-width: 1px;
-                border-color: moon.has-hover ? #ffffff2e : #ffffff1a;
+                border-color: moon.has-hover ? #ffffff1a : #ffffff08;
                 moon := TouchArea {
                     clicked => {
                         Host.set-dark(!Theme.dark);
@@ -1038,7 +1044,7 @@ component HudBar inherits Rectangle {
 
     background: Theme.surface;
     border-width: 1px;
-    border-color: Theme.border;
+    border-color: Theme.dark ? #ffffff0a : #00000012;
     clip: true;
 
     Logo {
@@ -1179,9 +1185,10 @@ component HudBar inherits Rectangle {
                 height: 20px;
                 border-radius: 10px;
                 background: root.pinned ? Theme.accent-muted
-                    : pin.has-hover ? Theme.hover : Theme.elevated;
+                    : pin.has-hover ? Theme.hover : (Theme.dark ? #ffffff07 : #00000006);
                 border-width: 1px;
-                border-color: root.pinned ? Theme.accent : Theme.border;
+                border-color: root.pinned ? Theme.accent.with-alpha(0.38)
+                    : pin.has-hover ? Theme.border.with-alpha(0.5) : (Theme.dark ? #ffffff08 : #0000000c);
                 pin := TouchArea {
                     clicked => {
                         Host.set-pinned(!root.pinned);
@@ -1200,9 +1207,9 @@ component HudBar inherits Rectangle {
                 width: 24px;
                 height: 20px;
                 border-radius: 10px;
-                background: expand-btn.has-hover ? Theme.hover : Theme.elevated;
+                background: expand-btn.has-hover ? Theme.hover : (Theme.dark ? #ffffff07 : #00000006);
                 border-width: 1px;
-                border-color: Theme.border;
+                border-color: expand-btn.has-hover ? Theme.border.with-alpha(0.5) : (Theme.dark ? #ffffff08 : #0000000c);
                 expand-btn := TouchArea {
                     clicked => {
                         Host.set-hud(false);
@@ -1222,9 +1229,9 @@ component HudBar inherits Rectangle {
                 height: 20px;
                 border-radius: 10px;
                 background: close-btn.pressed ? #b3271a
-                    : close-btn.has-hover ? #c42b1c : Theme.elevated;
+                    : close-btn.has-hover ? #c42b1c : (Theme.dark ? #ffffff07 : #00000006);
                 border-width: 1px;
-                border-color: close-btn.has-hover ? #c42b1c : Theme.border;
+                border-color: close-btn.has-hover ? transparent : (Theme.dark ? #ffffff08 : #0000000c);
                 close-btn := TouchArea {
                     clicked => {
                         Host.close();
@@ -1250,6 +1257,8 @@ export component CompactWindow inherits Window {
     in property <bool> live: true;
     in-out property <bool> pinned;
     in-out property <bool> hud;
+    in-out property <bool> services-open;
+    in-out property <bool> processes-all;
 
     in property <bool> platform-is-windows;
     in property <string> platform-name: "PLATFORM";
@@ -1457,12 +1466,20 @@ export component CompactWindow inherits Window {
                     rows: root.services;
                     overall: root.services-overall;
                     overall-label: root.services-label;
+                    open <=> root.services-open;
+                    toggled(v) => {
+                        Host.set-services-open(v);
+                    }
                 }
                 Processes {
                     by-cpu: root.processes-by-cpu;
                     by-gpu: root.processes-by-gpu;
                     by-memory: root.processes-by-memory;
                     gpu: root.processes-gpu;
+                    show-all <=> root.processes-all;
+                    toggled(v) => {
+                        Host.set-processes-all(v);
+                    }
                 }
             }
         }

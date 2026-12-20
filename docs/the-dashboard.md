@@ -390,7 +390,8 @@ newest reading at the right edge of 60 slots. The top of the scale is
 `floor`. They are recomputed when the store changes and use no frame loop.
 
 **Top processes** ([CompactProcesses.vue](../web/src/components/compact/CompactProcesses.vue))
-shows five rows, with View all for the rest. CPU, the default order,
+shows five rows, with View all for the rest (remembered in `localStorage`
+under `vigil:compact-processes-all`). CPU, the default order,
 lists `processes_by_cpu` (or `processes` from a collector without it);
 Memory lists `processes`; GPU lists `processes_by_gpu` and is a button
 only while that list is non-empty, falling back to CPU if it goes. The
@@ -424,7 +425,9 @@ row; any other failure shows one offline row named "probe service".
 expiry (`TLS Nd`) and rolling uptime percentage badges, and replaces the
 latency bar with a compact 30-tick history strip once at least two samples
 have been collected. `CompactServices` is hidden while there are no results
-and lists only slow and offline checks until its header is pressed.
+and lists only slow and offline checks until its header is pressed (its
+expanded state is remembered in `localStorage` under
+`vigil:compact-services-open`).
 
 ## Charts and the shared frame clock
 
@@ -599,12 +602,12 @@ the live charts' readout arrows and unmount/intro lifecycle
 (`NetworkTrafficChart`, `DiskIoChart`, `RealtimeLineChart`, `BarChart`,
 `PieChart`), `SettingsView` (initial-load recovery, `WARN` normalisation,
 log scroll follow, stable check row keys, `api_token` & `tcp://` validation),
-and the components `CompactProcesses`, `CpuDetail`, `GpuDetail`,
+and the components `CompactProcesses`, `CompactServices`, `CpuDetail`, `GpuDetail`,
 `UsageDetail`, `PlatformDetail`, `DiskList`, `StatCard`, `DataTable` (first order,
 column sort direction, a sort kept through new data, optional-key column
 alignment, an empty list), `PageHeader` and `PageLoading`.
 Nothing tests `GaugeChart`, `SparkLine`, `CompactDashboard`, `CompactCard`,
-`CompactServices`, `ServiceStatus`, `SiteNavbar` or `useWindowFrame`.
+`ServiceStatus`, `SiteNavbar` or `useWindowFrame`.
 
 `npm run test:e2e` runs the Playwright smoke test
 [e2e/dashboard.spec.ts](../web/e2e/dashboard.spec.ts) in headless

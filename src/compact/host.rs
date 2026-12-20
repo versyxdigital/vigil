@@ -99,6 +99,8 @@ enum Ask {
     EnterHud,
     /// Expand back from the HUD strip to the vertical compact card stack.
     LeaveHud,
+    /// Persist compact UI panel state (Services / Top Processes expansion).
+    SaveLook,
 }
 
 impl Ask {
@@ -112,6 +114,7 @@ impl Ask {
             Ask::Pin,
             Ask::EnterHud,
             Ask::LeaveHud,
+            Ask::SaveLook,
         ]
         .into_iter()
         .find(|ask| *ask as usize == wparam)
@@ -255,6 +258,8 @@ fn raise(feed: &Feed, look: WindowLook, place: Option<WindowPlace>) -> Result<Rc
     ui.set_live(look.live);
     ui.set_pinned(look.always_on_top);
     ui.set_hud(look.hud);
+    ui.set_services_open(look.services_open);
+    ui.set_processes_all(look.processes_all);
     let history = Rc::new(RefCell::new(History::default()));
     view::draw_from(&ui, &history);
 
@@ -284,6 +289,7 @@ fn raise(feed: &Feed, look: WindowLook, place: Option<WindowPlace>) -> Result<Rc
             look.hud.then_some(HUD_HEIGHT),
         )?
     };
+    frame::apply_chrome(hwnd, look.dark);
     if look.always_on_top {
         frame::set_topmost(hwnd, true);
     }
@@ -410,6 +416,8 @@ fn listen(ui: &CompactWindow, hwnd: HWND, link: &Rc<RefCell<Option<String>>>) {
     host.on_set_hud(move |hud| {
         ask(if hud { Ask::EnterHud } else { Ask::LeaveHud });
     });
+    host.on_set_services_open(move |_| ask(Ask::SaveLook));
+    host.on_set_processes_all(move |_| ask(Ask::SaveLook));
 }
 
 fn remember_look(ui: &CompactWindow) {
@@ -418,6 +426,8 @@ fn remember_look(ui: &CompactWindow) {
         live: ui.get_live(),
         always_on_top: ui.get_pinned(),
         hud: ui.get_hud(),
+        services_open: ui.get_services_open(),
+        processes_all: ui.get_processes_all(),
     });
 }
 
@@ -429,6 +439,7 @@ pub fn theme_changed(dark: bool) {
     match open() {
         Some(open) => {
             open.ui.global::<Theme>().set_dark(dark);
+            frame::apply_chrome(open.shell.hwnd, dark);
             remember_look(&open.ui);
         }
         None => config::remember_window_look(WindowLook {
@@ -553,12 +564,16 @@ impl Open {
             }
             Ask::Theme => {
                 let dark = self.ui.global::<Theme>().get_dark();
+                frame::apply_chrome(self.shell.hwnd, dark);
                 crate::window::set_theme(dark);
                 crate::settings::theme_changed(dark);
             }
             Ask::Pin => {
                 let pinned = self.ui.get_pinned();
                 frame::set_topmost(self.shell.hwnd, pinned);
+                remember_look(&self.ui);
+            }
+            Ask::SaveLook => {
                 remember_look(&self.ui);
             }
             Ask::EnterHud | Ask::LeaveHud => {
@@ -774,6 +789,7 @@ mod tests {
             Ask::Pin,
             Ask::EnterHud,
             Ask::LeaveHud,
+            Ask::SaveLook,
         ] {
             assert_eq!(
                 Ask::from_wparam(ask as usize).map(|a| a as usize),

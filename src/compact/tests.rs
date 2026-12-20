@@ -672,3 +672,45 @@ fn draws_hud_strip_in_dark_light_and_without_gpu() {
     hud_no_gpu.save("compact-hud-no-gpu");
     assert_eq!((hud_no_gpu.frame.width, hud_no_gpu.frame.height), (430, 36));
 }
+
+#[test]
+fn expanded_services_and_processes_emit_host_callbacks_and_restore() {
+    use crate::native::ui::Host;
+
+    let mut shown = Shown::new(420, 780, 1.0, true);
+    let services_saved = Rc::new(RefCell::new(Vec::new()));
+    let processes_saved = Rc::new(RefCell::new(Vec::new()));
+    let host = shown.ui.global::<Host>();
+    host.on_set_services_open({
+        let log = services_saved.clone();
+        move |v| log.borrow_mut().push(v)
+    });
+    host.on_set_processes_all({
+        let log = processes_saved.clone();
+        move |v| log.borrow_mut().push(v)
+    });
+
+    // Clicking "View all" updates ``processes-all`` and notifies the host.
+    let more_y = PROCESS_ROWS_Y - 22.0 - 17.0;
+    shown.click(380.0, more_y);
+    assert!(shown.ui.get_processes_all());
+    assert_eq!(*processes_saved.borrow(), vec![true]);
+
+    // Clicking the Services header updates ``services-open`` and notifies the host.
+    let services_y = PROCESS_ROWS_Y - 22.0 - 34.0 - 6.0 - 17.0;
+    shown.click(120.0, services_y);
+    assert!(shown.ui.get_services_open());
+    assert_eq!(*services_saved.borrow(), vec![true]);
+
+    // Restoring ``services-open`` before probes arrive keeps it expanded once probes appear.
+    let mut restored = Shown::new(420, 780, 1.0, true);
+    restored.ui.set_services_open(true);
+    restored.ui.set_processes_all(true);
+    view::show_services(&restored.ui, &[]);
+    restored.paint();
+    assert!(restored.ui.get_services_open());
+    assert!(restored.ui.get_processes_all());
+    view::show_services(&restored.ui, &probes(true));
+    restored.paint();
+    assert!(restored.ui.get_services_open());
+}

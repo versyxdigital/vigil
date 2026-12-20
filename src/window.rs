@@ -261,6 +261,7 @@ fn create(origin: &str, token: &str) -> Result<(), String> {
             ));
         }
         let maximized = frame::place(hwnd, config::window_place(WindowKind::Full), DEFAULT_SIZE);
+        frame::apply_chrome(hwnd, dark);
         (hwnd, frame::set_icons(hwnd), maximized)
     };
 
@@ -414,6 +415,7 @@ pub fn set_theme(dark: bool) {
         if let Ok(window) = window.try_borrow()
             && let Some(window) = window.as_ref()
         {
+            frame::apply_chrome(window.hwnd, dark);
             let _ = window.webview.evaluate_script(&script);
         }
     });
@@ -554,6 +556,7 @@ unsafe extern "system" fn window_proc(
             WM_PAGE_THEME => {
                 let dark = wparam != 0;
                 DARK.set(dark);
+                frame::apply_chrome(hwnd, dark);
                 crate::compact::theme_changed(dark);
                 0
             }
