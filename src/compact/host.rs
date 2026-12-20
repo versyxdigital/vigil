@@ -269,6 +269,8 @@ fn raise(feed: &Feed, look: WindowLook, place: Option<WindowPlace>) -> Result<Rc
     ui.set_live(look.live);
     ui.set_pinned(look.always_on_top);
     ui.set_hud(look.hud);
+    ui.set_cpu_cores_open(look.cpu_cores_open);
+    ui.set_net_interfaces_open(look.net_interfaces_open);
     ui.set_services_open(look.services_open);
     ui.set_processes_all(look.processes_all);
     let history = Rc::new(RefCell::new(History::default()));
@@ -443,6 +445,8 @@ fn listen(ui: &CompactWindow, hwnd: HWND, link: &Rc<RefCell<Option<String>>>) {
     host.on_set_hud(move |hud| {
         ask(if hud { Ask::EnterHud } else { Ask::LeaveHud });
     });
+    host.on_set_cpu_cores_open(move |_| ask(Ask::SaveLook));
+    host.on_set_net_interfaces_open(move |_| ask(Ask::SaveLook));
     host.on_set_services_open(move |_| ask(Ask::SaveLook));
     host.on_set_processes_all(move |_| ask(Ask::SaveLook));
 }
@@ -453,6 +457,8 @@ fn remember_look(ui: &CompactWindow) {
         live: ui.get_live(),
         always_on_top: ui.get_pinned(),
         hud: ui.get_hud(),
+        cpu_cores_open: ui.get_cpu_cores_open(),
+        net_interfaces_open: ui.get_net_interfaces_open(),
         services_open: ui.get_services_open(),
         processes_all: ui.get_processes_all(),
     });
@@ -603,6 +609,17 @@ impl Open {
                 remember_look(&self.ui);
             }
             Ask::SaveLook => {
+                // Populate expandable drawers immediately on click even when
+                // readings are paused (static) or between 1 s ticks.
+                if self.ui.get_cpu_cores_open() || self.ui.get_net_interfaces_open() {
+                    let readings = self.feed.readings.borrow();
+                    if self.ui.get_cpu_cores_open() {
+                        view::show_cpu_cores(&self.ui, &readings);
+                    }
+                    if self.ui.get_net_interfaces_open() {
+                        view::show_net_interfaces(&self.ui, &readings);
+                    }
+                }
                 remember_look(&self.ui);
             }
             Ask::EnterHud | Ask::LeaveHud => {

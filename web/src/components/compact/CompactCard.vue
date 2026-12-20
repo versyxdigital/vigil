@@ -25,6 +25,10 @@ withDefaults(
     bar?: number;
     /** Override the default ``${title} used`` progressbar accessible label. */
     barLabel?: string;
+    /** Whether pressing the header row toggles the optional ``#drawer`` slot. */
+    expandable?: boolean;
+    expanded?: boolean;
+    expandLabel?: string;
   }>(),
   {
     name: undefined,
@@ -37,13 +41,28 @@ withDefaults(
     valueTitle: undefined,
     bar: undefined,
     barLabel: undefined,
+    expandable: false,
+    expanded: false,
+    expandLabel: undefined,
   },
 );
+
+defineEmits<{
+  toggle: [];
+}>();
 </script>
 
 <template>
-  <section class="compact-card" :class="band && `usage-${band}`">
-    <div class="card-row">
+  <section class="compact-card" :class="[band && `usage-${band}`, { 'is-expandable': expandable }]">
+    <component
+      :is="expandable ? 'button' : 'div'"
+      :type="expandable ? 'button' : undefined"
+      class="card-row"
+      :class="{ 'card-row-btn': expandable }"
+      :aria-expanded="expandable ? expanded : undefined"
+      :aria-label="expandable ? expandLabel : undefined"
+      @click="expandable && $emit('toggle')"
+    >
       <div class="card-icon">
         <slot name="icon">
           <font-awesome-icon v-if="icon" :icon="icon" />
@@ -69,7 +88,12 @@ withDefaults(
         <span v-if="unit" class="value-unit">{{ unit }}</span>
       </div>
       <div v-else-if="$slots.aside" class="card-aside"><slot name="aside" /></div>
-    </div>
+      <font-awesome-icon
+        v-if="expandable"
+        class="card-chevron"
+        :icon="expanded ? 'fa-solid fa-arrow-up' : 'fa-solid fa-arrow-down'"
+      />
+    </component>
     <div
       v-if="bar !== undefined"
       class="card-bar"
@@ -82,6 +106,9 @@ withDefaults(
     >
       <div class="card-bar-fill" :style="{ width: Math.min(100, Math.max(0, bar)) + '%' }"></div>
     </div>
+    <div v-if="$slots.drawer" class="card-drawer">
+      <slot name="drawer" />
+    </div>
   </section>
 </template>
 
@@ -92,6 +119,10 @@ withDefaults(
   background: var(--c-surface);
   border: 1px solid var(--c-border);
   min-width: 0;
+  transition: border-color 0.15s ease;
+}
+.compact-card.is-expandable:hover {
+  border-color: color-mix(in srgb, var(--c-accent) 35%, transparent);
 }
 .card-row {
   display: flex;
@@ -99,6 +130,35 @@ withDefaults(
   gap: 9px;
   min-width: 0;
   height: 30px;
+}
+.card-row-btn {
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.card-row-btn:focus-visible {
+  outline: 2px solid var(--c-accent);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+.card-chevron {
+  flex: 0 0 auto;
+  font-size: 9px;
+  color: var(--c-dim);
+  margin-left: -3px;
+  transition: color 0.15s ease;
+}
+.compact-card.is-expandable:hover .card-chevron {
+  color: var(--c-accent);
+}
+.card-drawer {
+  margin: 7px -10px -7px;
+  border-top: 1px solid var(--c-hair);
 }
 .card-icon {
   flex: 0 0 auto;

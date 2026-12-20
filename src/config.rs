@@ -923,8 +923,8 @@ pub enum WindowKind {
 
 /// How the compact window was left: its theme, whether it was following the
 /// readings live, whether it stays above other windows, whether it is
-/// collapsed to the horizontal HUD strip, and whether its Services and Top
-/// Processes panels were expanded.
+/// collapsed to the horizontal HUD strip, and whether its expandable panels
+/// (CPU cores, network interfaces, Services, and Top Processes) were open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(dead_code)]
 pub struct WindowLook {
@@ -932,6 +932,8 @@ pub struct WindowLook {
     pub live: bool,
     pub always_on_top: bool,
     pub hud: bool,
+    pub cpu_cores_open: bool,
+    pub net_interfaces_open: bool,
     pub services_open: bool,
     pub processes_all: bool,
 }
@@ -943,6 +945,8 @@ impl Default for WindowLook {
             live: true,
             always_on_top: false,
             hud: false,
+            cpu_cores_open: false,
+            net_interfaces_open: false,
             services_open: false,
             processes_all: false,
         }
@@ -1021,6 +1025,10 @@ struct WindowState {
     always_on_top: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     hud_mode: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    cpu_cores_open: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    net_interfaces_open: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     services_open: bool,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -1118,6 +1126,8 @@ pub fn window_look() -> WindowLook {
         live: !state.paused,
         always_on_top: state.always_on_top,
         hud: state.hud_mode,
+        cpu_cores_open: state.cpu_cores_open,
+        net_interfaces_open: state.net_interfaces_open,
         services_open: state.services_open,
         processes_all: state.processes_all,
     }
@@ -1132,6 +1142,8 @@ pub fn remember_window_look(look: WindowLook) {
         || state.paused == look.live
         || state.always_on_top != look.always_on_top
         || state.hud_mode != look.hud
+        || state.cpu_cores_open != look.cpu_cores_open
+        || state.net_interfaces_open != look.net_interfaces_open
         || state.services_open != look.services_open
         || state.processes_all != look.processes_all
     {
@@ -1139,6 +1151,8 @@ pub fn remember_window_look(look: WindowLook) {
         state.paused = !look.live;
         state.always_on_top = look.always_on_top;
         state.hud_mode = look.hud;
+        state.cpu_cores_open = look.cpu_cores_open;
+        state.net_interfaces_open = look.net_interfaces_open;
         state.services_open = look.services_open;
         state.processes_all = look.processes_all;
         remember_window_state(&state);
@@ -1741,5 +1755,17 @@ mod tests {
         let empty = serde_json::to_string(&WindowState::default()).unwrap();
         assert!(!empty.contains("no_update_check"));
         assert!(!empty.contains("skipped_update"));
+        assert!(!empty.contains("cpu_cores_open"));
+        assert!(!empty.contains("net_interfaces_open"));
+
+        let expanded = WindowState {
+            cpu_cores_open: true,
+            net_interfaces_open: true,
+            ..Default::default()
+        };
+        let encoded_exp = serde_json::to_string(&expanded).unwrap();
+        let decoded_exp: WindowState = serde_json::from_str(&encoded_exp).unwrap();
+        assert!(decoded_exp.cpu_cores_open);
+        assert!(decoded_exp.net_interfaces_open);
     }
 }

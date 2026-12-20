@@ -4,7 +4,7 @@
  * one tight column made to be read at a glance and to fit without
  * scrolling. See useCompactLayout for when it is shown.
  */
-import { computed } from "vue";
+import { computed, ref } from "vue";
 import { useSystemStore } from "@/stores/system";
 import { formatSize } from "@/utilities/format-size";
 import { formatRate } from "@/utilities/format-rate";
@@ -13,7 +13,9 @@ import { mapDriveTemperatureColor, mapTemperatureColor } from "@/utilities/color
 import {
   diskName,
   diskThroughput,
+  formatLinkSpeed,
   formatMinutes,
+  formatNetIssue,
   gpuModel,
   memoryName,
   shownDisks,
@@ -152,6 +154,78 @@ const disks = computed(() => {
 const rx = computed(() => rate(now.value.network?.rx_bytes_per_sec));
 const tx = computed(() => rate(now.value.network?.tx_bytes_per_sec));
 
+const CPU_CORES_KEY = "vigil:compact-cpu-cores-open";
+const NET_IFACES_KEY = "vigil:compact-net-interfaces-open";
+
+function readFlag(key: string): boolean {
+  try {
+    return window.localStorage.getItem(key) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function writeFlag(key: string, value: boolean) {
+  try {
+    window.localStorage.setItem(key, value ? "1" : "0");
+  } catch {
+    // Storage disabled or unavailable.
+  }
+}
+
+const cpuCoresOpen = ref(readFlag(CPU_CORES_KEY));
+const netInterfacesOpen = ref(readFlag(NET_IFACES_KEY));
+
+function toggleCpuCores() {
+  cpuCoresOpen.value = !cpuCoresOpen.value;
+  writeFlag(CPU_CORES_KEY, cpuCoresOpen.value);
+}
+
+function toggleNetInterfaces() {
+  netInterfacesOpen.value = !netInterfacesOpen.value;
+  writeFlag(NET_IFACES_KEY, netInterfacesOpen.value);
+}
+
+const hasPerCore = computed(() => (now.value.cpu?.per_core?.length ?? 0) > 0);
+const cpuCores = computed(() => {
+  // Skip per-core allocations while collapsed so 1 s ticks stay free.
+  const list = now.value.cpu?.per_core;
+  if (!cpuCoresOpen.value || !list?.length) return [];
+  return list.map((raw, idx) => {
+    const safe = Number.isFinite(raw) ? Math.min(100, Math.max(0, raw)) : 0;
+    return {
+      idx,
+      label: `C${idx}`,
+      value: safe,
+      text: `${safe.toFixed(0)}%`,
+      band: usageBand(safe, "cpu", system.usageThresholds),
+    };
+  });
+});
+
+const netInterfaces = computed(() => now.value.network_interfaces ?? []);
+const netAdapterLabel = computed(() => {
+  const n = netInterfaces.value.length;
+  if (n === 1) return "1 adapter";
+  if (n > 1) return `${n} adapters`;
+  return undefined;
+});
+const netInterfaceRows = computed(() => {
+  // Skip per-interface formatting while collapsed so 1 s ticks stay free.
+  if (!netInterfacesOpen.value || !netInterfaces.value.length) return [];
+  return netInterfaces.value.map((iface) => {
+    const down = rate(iface.rx_bytes_per_sec);
+    const up = rate(iface.tx_bytes_per_sec);
+    return {
+      name: iface.name,
+      speed: formatLinkSpeed(iface.speed_mbps),
+      down: `↓ ${down.value} ${down.unit}`,
+      up: `↑ ${up.value} ${up.unit}`,
+      issue: formatNetIssue(iface.dropin + iface.dropout, iface.error_in + iface.error_out),
+    };
+  });
+});
+
 const band = (metric: UsageMetric, value?: number) =>
   usageBand(value, metric, system.usageThresholds);
 const PRIMARY = "var(--accent-ink)";
@@ -178,6 +252,10 @@ const COMPARE = "var(--accent-compare)";
       :band="band('cpu', now.cpu?.usage)"
       :value="percent(now.cpu?.usage, 1)"
       unit="%"
+      :expandable="hasPerCore"
+      :expanded="cpuCoresOpen"
+      :expand-label="cpuCoresOpen ? 'Hide per-core CPU usage' : 'Show per-core CPU usage'"
+      @toggle="toggleCpuCores"
     >
       <template #sub>
         <template v-if="frequency">{{ frequency }} · </template>{{ now.cpu?.cores ?? "–" }} cores<template
@@ -193,6 +271,26 @@ const COMPARE = "var(--accent-compare)";
           :floor="25"
           label="CPU use over the last minute"
         />
+      </template>
+      <template v-if="cpuCoresOpen && cpuCores.length > 0" #drawer>
+        <div class="core-grid" role="list" aria-label="Per-core CPU usage">
+          <div
+            v-for="core in cpuCores"
+            :key="core.idx"
+            class="core-cell"
+            :class="`usage-${core.band}`"
+            role="listitem"
+            :title="`Core ${core.idx}: ${core.value.toFixed(1)}%`"
+          >
+            <div class="core-head">
+              <span class="core-id">{{ core.label }}</span>
+              <span class="core-val">{{ core.text }}</span>
+            </div>
+            <div class="core-bar">
+              <div class="core-bar-fill" :style="{ width: Math.max(3, core.value) + '%' }"></div>
+            </div>
+          </div>
+        </div>
       </template>
     </CompactCard>
 
@@ -274,7 +372,15 @@ const COMPARE = "var(--accent-compare)";
       </template>
     </CompactCard>
 
-    <CompactCard title="Network" icon="fa-solid fa-tower-broadcast">
+    <CompactCard
+      title="Network"
+      :name="netAdapterLabel"
+      icon="fa-solid fa-tower-broadcast"
+      :expandable="netInterfaces.length > 0"
+      :expanded="netInterfacesOpen"
+      :expand-label="netInterfacesOpen ? 'Hide network interfaces' : 'Show network interfaces'"
+      @toggle="toggleNetInterfaces"
+    >
       <template #sub>
         <span :style="{ color: PRIMARY }">↓ {{ rx.value }} {{ rx.unit }}</span>
         ·
@@ -289,6 +395,17 @@ const COMPARE = "var(--accent-compare)";
           :floor="64 * 1024"
           label="Network traffic in and out over the last minute"
         />
+      </template>
+      <template v-if="netInterfacesOpen && netInterfaceRows.length > 0" #drawer>
+        <ul class="iface-list" aria-label="Network interfaces">
+          <li v-for="iface in netInterfaceRows" :key="iface.name" class="iface-row">
+            <span class="iface-name" :title="iface.name">{{ iface.name }}</span>
+            <span v-if="iface.speed" class="iface-badge">{{ iface.speed }}</span>
+            <span v-if="iface.issue" class="iface-badge iface-issue">{{ iface.issue }}</span>
+            <span class="iface-rate" :style="{ color: PRIMARY }">{{ iface.down }}</span>
+            <span class="iface-rate" :style="{ color: COMPARE }">{{ iface.up }}</span>
+          </li>
+        </ul>
       </template>
     </CompactCard>
 
@@ -338,6 +455,100 @@ const COMPARE = "var(--accent-compare)";
   color: var(--c-text);
   font-variant-numeric: tabular-nums;
   line-height: 1.15;
+}
+
+.core-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px 10px;
+  padding: 8px 10px 9px;
+}
+@media (min-width: 540px) {
+  .core-grid { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+}
+@media (min-width: 700px) {
+  .core-grid { grid-template-columns: repeat(8, minmax(0, 1fr)); }
+}
+.core-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.core-head {
+  display: flex;
+  justify-content: space-between;
+  font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 9.5px;
+  line-height: 1.1;
+  font-variant-numeric: tabular-nums;
+}
+.core-id { color: var(--c-dim); }
+.core-val { color: var(--c-text); font-weight: 600; }
+.core-cell.usage-warning .core-val,
+.core-cell.usage-critical .core-val { color: var(--usage-tone); }
+.core-bar {
+  height: 3px;
+  border-radius: 999px;
+  background: var(--c-track);
+  overflow: hidden;
+}
+.core-bar-fill {
+  height: 100%;
+  border-radius: inherit;
+  background: var(--usage-tone, var(--accent-ink));
+}
+
+.iface-list {
+  list-style: none;
+  margin: 0;
+  padding: 0 0 2px;
+}
+.iface-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 24px;
+  padding: 0 10px;
+  min-width: 0;
+}
+.iface-row + .iface-row {
+  border-top: 1px solid var(--c-hair);
+}
+.iface-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--c-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.iface-badge {
+  flex: 0 0 auto;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--c-track);
+  font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 9px;
+  line-height: 1.3;
+  color: var(--c-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.iface-issue {
+  background: color-mix(in srgb, var(--c-warn) 14%, transparent);
+  color: var(--c-warn);
+}
+.iface-rate {
+  flex: 0 0 auto;
+  min-width: 74px;
+  text-align: right;
+  font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 </style>
 

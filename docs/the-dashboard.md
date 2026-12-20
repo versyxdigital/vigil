@@ -357,11 +357,11 @@ is one column of `CompactCard` rows, "live" meaning the same as above:
 | Card | Shows | Sparkline (`history`) |
 |---|---|---|
 | Platform | `data.platform.distro` and logo, kernel, uptime shortened ("1 day, 6 hrs, 6 mins, 4 secs" → "1d 6h 6m 4s") | — |
-| CPU | live `cpu.name`, `usage`, `freq` (GHz from 1000 MHz, hidden at 0), `cores`, `temp` when above 0 | `cpu`, floor 25 |
+| CPU | live `cpu.name`, `usage`, `freq` (GHz from 1000 MHz, hidden at 0), `cores`, `temp` when above 0; expandable per-core bar grid (`cpu.per_core[]`, remembered under `vigil:compact-cpu-cores-open`, skipped while collapsed) | `cpu`, floor 25 |
 | GPU, with a card | `gpuModel(name)`, `usage`, `mem.used`/`total`, `temp` when above 0 | `gpu`, floor 25 |
 | Memory | `memoryName(mem)`, `percent` with a bar, used/total/free, plus `swap` used when ≥ 0.05 GiB | `mem`, fixed 0–100 |
 | Disk, one per `shownDisks` entry | `diskName` ("C: · Games", trailing backslashes trimmed), `percent` with a bar, used/total, throughput, and drive `temp` when reported | `disks[mountpoint]`, floor 1 MiB/s |
-| Network | ↓ `rx`, ↑ `tx` | `tx` and `rx` use two violet tones on one scale, floor 64 KiB/s |
+| Network | ↓ `rx`, ↑ `tx`, adapter count; expandable per-interface list (`network_interfaces[]` with link speed, live rates and non-zero drop/error badges, remembered under `vigil:compact-net-interfaces-open`, skipped while collapsed) | `tx` and `rx` use two violet tones on one scale, floor 64 KiB/s |
 | Battery, when present | charge `%` with a bar, power state and remaining time (hidden on desktops) | — |
 | Services, Top processes | `CompactServices`, `CompactProcesses` | — |
 
@@ -615,12 +615,14 @@ the live charts' readout arrows and unmount/intro lifecycle
 `PieChart`), `SettingsView` (initial-load recovery, `WARN` normalisation,
 log scroll follow, stable check row keys, `api_token` & `tcp://` validation,
 and the Updates card across available, downloading, ready and error states),
-and the components `CompactProcesses`, `CompactServices`, `CpuDetail`, `GpuDetail`,
+and the components `CompactDashboard` (expandable per-core CPU and network
+interface drawers with `localStorage` persistence), `CompactProcesses`,
+`CompactServices`, `CpuDetail`, `GpuDetail`,
 `UsageDetail`, `PlatformDetail`, `DiskList`, `StatCard`, `DataTable` (first order,
 column sort direction, a sort kept through new data, optional-key column
 alignment, an empty list), `PageHeader` and `PageLoading`.
-Nothing tests `GaugeChart`, `SparkLine`, `CompactDashboard`, `CompactCard`,
-`ServiceStatus`, `SiteNavbar` or `useWindowFrame`.
+Nothing tests `GaugeChart`, `SparkLine`, `ServiceStatus`, `SiteNavbar` or
+`useWindowFrame`.
 
 `npm run test:e2e` runs the Playwright smoke test
 [e2e/dashboard.spec.ts](../web/e2e/dashboard.spec.ts) in headless

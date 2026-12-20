@@ -921,8 +921,11 @@ renderer, with no WebView2, no GPU and no windowing library.
   `Charts.scale` so strokes and fills stay aligned on dense displays). The
   compact window’s title bar uses the mark and controls, and the Settings
   title bar reads **Settings**. On `WM_SETCURSOR`, the compact window shows
-  the pointing hand over service links, the Services header, "View all",
-  and enabled process sort headings. While minimised, restoring catches up
+  the pointing hand over expandable CPU and Network cards, the update banner,
+  service links, the Services header, "View all", and enabled process sort
+  headings. The expandable CPU per-core grid and per-interface network list
+  skip model updates while collapsed (populating immediately from the cached
+  snapshot when clicked open). While minimised, restoring catches up
   with the latest reading only when live or when the 30 s static timer
   marked readings stale.
 - **Fonts and icons** are built in: Montserrat, IBM Plex Mono and Lato
@@ -1157,6 +1160,8 @@ can't read counts as empty.
 | `paused` | `true` while the compact window is static (written only while true) |
 | `always_on_top` | `true` while the compact/HUD window is pinned above other windows (written only while true) |
 | `hud_mode` | `true` while the compact window is collapsed into the 36 px HUD strip (written only while true) |
+| `cpu_cores_open` | `true` while the compact window's CPU card per-core grid is expanded (written only while true) |
+| `net_interfaces_open` | `true` while the compact window's Network card interface list is expanded (written only while true) |
 | `services_open` | `true` while the compact window's Services panel is expanded (written only while true) |
 | `processes_all` | `true` while the compact window's Top Processes panel is expanded to View all (written only while true) |
 | `tray_meter` | `true` when the opt-in 8-step CPU/RAM tray meter icon is enabled (written only while true) |

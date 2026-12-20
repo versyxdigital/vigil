@@ -16,7 +16,10 @@ use slint::{
 use super::spark::{self, HISTORY, Scale};
 use crate::config::UsageBand;
 use crate::history::HistoryPoints;
-use crate::native::ui::{Charts, CompactWindow, DiskRow, ProcessRow, ReadingBand, ServiceRow};
+use crate::native::ui::{
+    Charts, CompactWindow, CpuCoreRow, DiskRow, NetInterfaceRow, ProcessRow, ReadingBand,
+    ServiceRow,
+};
 use crate::server::probes::ProbeResult;
 use crate::snapshot::{DiskInfo, Snapshot};
 use crate::updater::{UpdatePhase, UpdateSnapshot};
@@ -331,6 +334,10 @@ pub fn show(ui: &CompactWindow, snapshot: &Snapshot) {
         ui.set_cpu_temperature(SharedString::new());
         ui.set_hud_cpu_temp(SharedString::new());
     }
+    ui.set_cpu_has_cores(!snapshot.cpu.per_core.is_empty());
+    if ui.get_cpu_cores_open() {
+        show_cpu_cores(ui, snapshot);
+    }
 
     ui.set_gpu_shown(snapshot.gpu.is_some());
     if let Some(gpu) = &snapshot.gpu {
@@ -369,6 +376,10 @@ pub fn show(ui: &CompactWindow, snapshot: &Snapshot) {
         format!("↓{}", short_rate(snapshot.network.rx_bytes_per_sec as f64)).into(),
     );
     ui.set_hud_net_up(format!("↑{}", short_rate(snapshot.network.tx_bytes_per_sec as f64)).into());
+    ui.set_network_interface_count(snapshot.network_interfaces.len() as i32);
+    if ui.get_net_interfaces_open() {
+        show_net_interfaces(ui, snapshot);
+    }
 
     ui.set_battery_shown(snapshot.battery.is_some());
     if let Some(battery) = &snapshot.battery {
@@ -403,6 +414,89 @@ pub fn show(ui: &CompactWindow, snapshot: &Snapshot) {
         // The GPU sort heading may have disappeared or become disabled under
         // the pointer without sending a hover exit.
         ui.invoke_forget_pointer();
+    }
+}
+
+/// Shows per-logical-core CPU utilisation in the CPU card drawer. Called only
+/// when the drawer is expanded so collapsed 1 s ticks do zero extra work.
+pub fn show_cpu_cores(ui: &CompactWindow, snapshot: &Snapshot) {
+    let rows = cpu_core_rows(snapshot);
+    show_rows(&ui.get_cpu_cores(), rows, |rows| ui.set_cpu_cores(rows));
+}
+
+/// Shows per-adapter network rates, link speeds, and non-zero drop/error badges
+/// in the Network card drawer. Called only when expanded.
+pub fn show_net_interfaces(ui: &CompactWindow, snapshot: &Snapshot) {
+    let rows = net_interface_rows(snapshot);
+    show_rows(&ui.get_net_interfaces(), rows, |rows| {
+        ui.set_net_interfaces(rows)
+    });
+}
+
+fn cpu_core_rows(snapshot: &Snapshot) -> Vec<CpuCoreRow> {
+    let thresholds = &snapshot.usage_thresholds.cpu;
+    snapshot
+        .cpu
+        .per_core
+        .iter()
+        .enumerate()
+        .map(|(idx, &raw)| {
+            let pct = if raw.is_finite() {
+                f64::from(raw).clamp(0.0, 100.0)
+            } else {
+                0.0
+            };
+            CpuCoreRow {
+                label: format!("C{idx}").into(),
+                value: format!("{pct:.0}%").into(),
+                share: pct as f32,
+                band: reading_band(thresholds.band(pct)),
+            }
+        })
+        .collect()
+}
+
+fn net_interface_rows(snapshot: &Snapshot) -> Vec<NetInterfaceRow> {
+    snapshot
+        .network_interfaces
+        .iter()
+        .map(|iface| NetInterfaceRow {
+            name: iface.name.as_str().into(),
+            speed: format_link_speed(iface.speed_mbps).into(),
+            down: format!("↓ {}", rate(iface.rx_bytes_per_sec as f64)).into(),
+            up: format!("↑ {}", rate(iface.tx_bytes_per_sec as f64)).into(),
+            issue: format_net_issue(
+                iface.dropin.saturating_add(iface.dropout),
+                iface.error_in.saturating_add(iface.error_out),
+            )
+            .into(),
+        })
+        .collect()
+}
+
+/// Formats negotiated link speed (``1000`` -> ``"1 Gbps"``, ``2500`` ->
+/// ``"2.5 Gbps"``, ``100`` -> ``"100 Mbps"``), returning empty when unknown.
+fn format_link_speed(mbps: Option<u64>) -> String {
+    match mbps {
+        Some(m) if m >= 1000 => {
+            if m.is_multiple_of(1000) {
+                format!("{} Gbps", m / 1000)
+            } else {
+                format!("{:.1} Gbps", m as f64 / 1000.0)
+            }
+        }
+        Some(m) if m > 0 => format!("{m} Mbps"),
+        _ => String::new(),
+    }
+}
+
+/// Formats non-zero packet drop / error counts for compact display.
+fn format_net_issue(drops: u64, errors: u64) -> String {
+    match (drops > 0, errors > 0) {
+        (false, false) => String::new(),
+        (true, false) => format!("{drops} drop"),
+        (false, true) => format!("{errors} err"),
+        (true, true) => format!("{drops} drop · {errors} err"),
     }
 }
 
@@ -1529,5 +1623,66 @@ mod tests {
             memory_detail(&usage, f64::NAN, f64::INFINITY),
             "14.2 / 31.9 GiB · 17.7 free"
         );
+    }
+
+    #[test]
+    fn cpu_cores_and_network_interfaces_format_cleanly() {
+        use crate::native::ui::ReadingBand;
+        use crate::snapshot::NetInterface;
+
+        assert_eq!(super::format_link_speed(None), "");
+        assert_eq!(super::format_link_speed(Some(0)), "");
+        assert_eq!(super::format_link_speed(Some(100)), "100 Mbps");
+        assert_eq!(super::format_link_speed(Some(1000)), "1 Gbps");
+        assert_eq!(super::format_link_speed(Some(2500)), "2.5 Gbps");
+
+        assert_eq!(super::format_net_issue(0, 0), "");
+        assert_eq!(super::format_net_issue(4, 0), "4 drop");
+        assert_eq!(super::format_net_issue(0, 2), "2 err");
+        assert_eq!(super::format_net_issue(4, 2), "4 drop · 2 err");
+
+        let mut snap = Snapshot::default();
+        snap.cpu.per_core = vec![12.4, 84.0, 96.2, f32::NAN];
+        let cores = super::cpu_core_rows(&snap);
+        assert_eq!(cores.len(), 4);
+        assert_eq!(cores[0].label.as_str(), "C0");
+        assert_eq!(cores[0].value.as_str(), "12%");
+        assert_eq!(cores[0].band, ReadingBand::Normal);
+        assert_eq!(cores[1].band, ReadingBand::Warning);
+        assert_eq!(cores[2].band, ReadingBand::Critical);
+        assert_eq!(cores[3].value.as_str(), "0%");
+        assert_eq!(cores[3].share, 0.0);
+
+        snap.network_interfaces = vec![
+            NetInterface {
+                name: "Ethernet".into(),
+                rx_bytes_per_sec: 1_536_000,
+                tx_bytes_per_sec: 512_000,
+                speed_mbps: Some(2500),
+                error_in: 0,
+                error_out: 0,
+                dropin: 0,
+                dropout: 0,
+            },
+            NetInterface {
+                name: "Wi-Fi".into(),
+                rx_bytes_per_sec: 0,
+                tx_bytes_per_sec: 0,
+                speed_mbps: None,
+                error_in: 1,
+                error_out: 0,
+                dropin: 2,
+                dropout: 1,
+            },
+        ];
+        let ifaces = super::net_interface_rows(&snap);
+        assert_eq!(ifaces.len(), 2);
+        assert_eq!(ifaces[0].name.as_str(), "Ethernet");
+        assert_eq!(ifaces[0].speed.as_str(), "2.5 Gbps");
+        assert_eq!(ifaces[0].issue.as_str(), "");
+        assert!(ifaces[0].down.starts_with("↓ "));
+        assert!(ifaces[0].up.starts_with("↑ "));
+        assert_eq!(ifaces[1].speed.as_str(), "");
+        assert_eq!(ifaces[1].issue.as_str(), "3 drop · 1 err");
     }
 }

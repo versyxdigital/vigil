@@ -24,6 +24,8 @@ export global Host {
     callback set-dark(bool);
     callback set-pinned(bool);
     callback set-hud(bool);
+    callback set-cpu-cores-open(bool);
+    callback set-net-interfaces-open(bool);
     callback set-services-open(bool);
     callback set-processes-all(bool);
 }
@@ -84,8 +86,19 @@ component Card inherits Rectangle {
     // Which sparkline series to draw (see Charts), or none below zero.
     in property <int> series: -1;
     in property <int> series-2: -1;
+    // Optional expandable drawer below the card's header row (CPU cores,
+    // network interfaces).
+    in property <bool> expandable;
+    in property <bool> expanded;
+    callback toggled();
+    changed expandable => {
+        if !self.expandable {
+            Pointer.over-link = 0;
+        }
+    }
 
-    property <length> inner: self.width - 22px;
+    property <length> chevron-reserve: self.expandable ? 14px : 0px;
+    property <length> inner: self.width - 22px - self.chevron-reserve;
     property <bool> has-value: self.value != "";
     property <bool> has-aside: self.aside-label != "";
     property <bool> has-spark: self.series >= 0;
@@ -102,219 +115,265 @@ component Card inherits Rectangle {
     property <length> text-width: max(0px, self.inner - 35px - self.trailing - self.trailing-gap
         - (self.has-spark ? self.spark-width + 9px : 0px));
 
-    height: self.bar >= 0 ? 55px : 46px;
     border-radius: 9px;
     background: Theme.surface;
     border-width: 1px;
-    border-color: Theme.border;
+    border-color: root.expandable && header-area.has-hover ? Theme.accent.with-alpha(0.35) : Theme.border;
 
-    Tile {
-        x: 11px;
-        y: 10px;
-        width: 26px;
-        height: 26px;
-        if !root.windows-mark: Icon {
-            glyph: root.glyph;
-            size: 12px;
-            fill: Theme.muted;
-        }
-        // The four panes of web/public/images/windows.png.
-        if root.windows-mark: Rectangle {
-            width: 15px;
-            height: 15px;
-            Path {
-                viewbox-width: 291;
-                viewbox-height: 291;
-                commands: "M0 43L118 25L118 135L0 135Z";
-                fill: Theme.muted;
+    VerticalLayout {
+        padding: 0px;
+        spacing: 0px;
+        Rectangle {
+            height: root.bar >= 0 ? 55px : 46px;
+            header-area := TouchArea {
+                enabled: root.expandable;
+                changed has-hover => {
+                    if root.expandable {
+                        Pointer.over-link = max(0, Pointer.over-link + (self.has-hover ? 1 : -1));
+                    }
+                }
+                clicked => {
+                    root.toggled();
+                }
             }
-            Path {
-                viewbox-width: 291;
-                viewbox-height: 291;
-                commands: "M136 22L291 0L291 135L136 135Z";
-                fill: Theme.muted;
-            }
-            Path {
-                viewbox-width: 291;
-                viewbox-height: 291;
-                commands: "M0 154L118 154L118 266L0 248Z";
-                fill: Theme.muted;
-            }
-            Path {
-                viewbox-width: 291;
-                viewbox-height: 291;
-                commands: "M136 154L291 154L291 291L136 269Z";
-                fill: Theme.muted;
-            }
-        }
-    }
 
-    Rectangle {
-        x: 46px;
-        y: 8px;
-        width: root.text-width;
-        height: 30px;
-        clip: true;
-        heading := Text {
-            x: 0;
-            y: 2px;
-            width: min(parent.width, self.preferred-width);
-            text: root.title;
-            font-size: 11px;
-            font-weight: 700;
-            letter-spacing: 0.99px;
-            color: Theme.text;
-            overflow: elide;
-        }
-        // It takes no part in how wide the text asks to be, so a long
-        // name is cut short rather than squeezing the sparkline.
-        name-label := Text {
-            visible: root.name != "" && parent.width - heading.width > 40px;
-            x: heading.width + 7px;
-            y: 3px;
-            property <length> tag-reserve: root.name-tag != "" ? tag-label.preferred-width + 6px : 0px;
-            width: min(self.preferred-width, max(0px, parent.width - self.x - self.tag-reserve));
-            text: root.name;
-            font-size: 10px;
-            font-weight: 500;
-            color: Theme.muted;
-            overflow: elide;
-        }
-        tag-label := Text {
-            visible: root.name-tag != "" && parent.width - heading.width > 40px;
-            x: name-label.visible && name-label.width > 0px
-                ? name-label.x + name-label.width + 6px
-                : heading.width + 7px;
-            y: 3px;
-            width: min(self.preferred-width, max(0px, parent.width - self.x));
-            text: root.name-tag;
-            font-family: Type.mono;
-            font-size: 10px;
-            color: root.name-tag-color;
-            overflow: elide;
-        }
-        subline := HorizontalLayout {
-            x: 0;
-            y: 16px;
-            width: min(parent.width, self.preferred-width);
-            height: 13px;
-            Text {
-                text: root.sub;
+            Tile {
+                x: 11px;
+                y: 10px;
+                width: 26px;
+                height: 26px;
+                if !root.windows-mark: Icon {
+                    glyph: root.glyph;
+                    size: 12px;
+                    fill: Theme.muted;
+                }
+                // The four panes of web/public/images/windows.png.
+                if root.windows-mark: Rectangle {
+                    width: 15px;
+                    height: 15px;
+                    Path {
+                        viewbox-width: 291;
+                        viewbox-height: 291;
+                        commands: "M0 43L118 25L118 135L0 135Z";
+                        fill: Theme.muted;
+                    }
+                    Path {
+                        viewbox-width: 291;
+                        viewbox-height: 291;
+                        commands: "M136 22L291 0L291 135L136 135Z";
+                        fill: Theme.muted;
+                    }
+                    Path {
+                        viewbox-width: 291;
+                        viewbox-height: 291;
+                        commands: "M0 154L118 154L118 266L0 248Z";
+                        fill: Theme.muted;
+                    }
+                    Path {
+                        viewbox-width: 291;
+                        viewbox-height: 291;
+                        commands: "M136 154L291 154L291 291L136 269Z";
+                        fill: Theme.muted;
+                    }
+                }
+            }
+
+            Rectangle {
+                x: 46px;
+                y: 8px;
+                width: root.text-width;
+                height: 30px;
+                clip: true;
+                heading := Text {
+                    x: 0;
+                    y: 2px;
+                    width: min(parent.width, self.preferred-width);
+                    text: root.title;
+                    font-size: 11px;
+                    font-weight: 700;
+                    letter-spacing: 0.99px;
+                    color: Theme.text;
+                    overflow: elide;
+                }
+                // It takes no part in how wide the text asks to be, so a long
+                // name is cut short rather than squeezing the sparkline.
+                name-label := Text {
+                    visible: root.name != "" && parent.width - heading.width > 40px;
+                    x: heading.width + 7px;
+                    y: 3px;
+                    property <length> tag-reserve: root.name-tag != "" ? tag-label.preferred-width + 6px : 0px;
+                    width: min(self.preferred-width, max(0px, parent.width - self.x - self.tag-reserve));
+                    text: root.name;
+                    font-size: 10px;
+                    font-weight: 500;
+                    color: Theme.muted;
+                    overflow: elide;
+                }
+                tag-label := Text {
+                    visible: root.name-tag != "" && parent.width - heading.width > 40px;
+                    x: name-label.visible && name-label.width > 0px
+                        ? name-label.x + name-label.width + 6px
+                        : heading.width + 7px;
+                    y: 3px;
+                    width: min(self.preferred-width, max(0px, parent.width - self.x));
+                    text: root.name-tag;
+                    font-family: Type.mono;
+                    font-size: 10px;
+                    color: root.name-tag-color;
+                    overflow: elide;
+                }
+                subline := HorizontalLayout {
+                    x: 0;
+                    y: 16px;
+                    width: min(parent.width, self.preferred-width);
+                    height: 13px;
+                    Text {
+                        text: root.sub;
+                        font-family: Type.mono;
+                        font-size: 10.5px;
+                        color: root.sub-color;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: root.sub-2;
+                        font-family: Type.mono;
+                        font-size: 10.5px;
+                        color: root.sub-2-color;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: root.sub-3;
+                        font-family: Type.mono;
+                        font-size: 10.5px;
+                        color: root.sub-3-color;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            if root.has-spark: Rectangle {
+                x: 46px + root.text-width + 9px;
+                y: 10px;
+                width: root.spark-width;
+                height: 26px;
+                // The second series is drawn first, so the first lies over it.
+                if root.series-2 >= 0: Path {
+                    viewbox-width: parent.width / 1px;
+                    viewbox-height: parent.height / 1px;
+                    commands: Charts.line(root.series-2, Charts.revision, parent.width, parent.height);
+                    stroke: Theme.comparison;
+                    stroke-width: 1px;
+                }
+                Image {
+                    width: parent.width;
+                    height: parent.height;
+                    image-fit: fill;
+                    source: Charts.tint(root.series, Charts.revision, parent.width, parent.height, Charts.scale, Theme.accent);
+                    opacity: 0.45;
+                }
+                Path {
+                    viewbox-width: parent.width / 1px;
+                    viewbox-height: parent.height / 1px;
+                    commands: Charts.line(root.series, Charts.revision, parent.width, parent.height);
+                    stroke: Theme.accent;
+                    stroke-width: 1.5px;
+                }
+            }
+
+            // The reading: a light figure with its unit small beside it, both on
+            // one baseline.
+            reading := HorizontalLayout {
+                visible: root.has-value;
+                x: parent.width - 11px - root.chevron-reserve - self.width;
+                y: 8px;
+                width: self.preferred-width;
+                height: 30px;
+                spacing: 3px;
+                Text {
+                    text: root.value;
+                    accessible-role: text;
+                    accessible-label: root.title + " " + root.value + root.unit;
+                    accessible-description: root.band == ReadingBand.critical ? "Critical"
+                        : root.band == ReadingBand.warning ? "Warning" : "Normal";
+                    font-family: Type.figures;
+                    font-size: 19px;
+                    letter-spacing: -0.19px;
+                    color: root.band == ReadingBand.normal ? Theme.text : root.band-color;
+                    vertical-alignment: center;
+                }
+                VerticalLayout {
+                    alignment: center;
+                    padding-top: 5px;
+                    Text {
+                        text: root.unit;
+                        font-size: 10px;
+                        font-weight: 500;
+                        color: Theme.muted;
+                    }
+                }
+            }
+
+            aside-top := Text {
+                visible: root.has-aside;
+                x: parent.width - 11px - root.chevron-reserve - self.width;
+                y: 10px;
+                width: self.preferred-width;
+                text: root.aside-label;
+                font-family: Type.mono-semibold;
+                font-size: 9.5px;
+                letter-spacing: 1.14px;
+                color: Theme.dim;
+            }
+            aside-bottom := Text {
+                visible: root.has-aside;
+                x: parent.width - 11px - root.chevron-reserve - self.width;
+                y: 23px;
+                width: self.preferred-width;
+                text: root.aside-value;
                 font-family: Type.mono;
-                font-size: 10.5px;
-                color: root.sub-color;
-                vertical-alignment: center;
-                overflow: elide;
+                font-size: 11px;
+                color: Theme.text;
             }
-            Text {
-                text: root.sub-2;
-                font-family: Type.mono;
-                font-size: 10.5px;
-                color: root.sub-2-color;
-                vertical-alignment: center;
-            }
-            Text {
-                text: root.sub-3;
-                font-family: Type.mono;
-                font-size: 10.5px;
-                color: root.sub-3-color;
-                vertical-alignment: center;
-            }
-        }
-    }
 
-    if root.has-spark: Rectangle {
-        x: 46px + root.text-width + 9px;
-        y: 10px;
-        width: root.spark-width;
-        height: 26px;
-        // The second series is drawn first, so the first lies over it.
-        if root.series-2 >= 0: Path {
-            viewbox-width: parent.width / 1px;
-            viewbox-height: parent.height / 1px;
-            commands: Charts.line(root.series-2, Charts.revision, parent.width, parent.height);
-            stroke: Theme.comparison;
-            stroke-width: 1px;
-        }
-        Image {
-            width: parent.width;
-            height: parent.height;
-            image-fit: fill;
-            source: Charts.tint(root.series, Charts.revision, parent.width, parent.height, Charts.scale, Theme.accent);
-            opacity: 0.45;
-        }
-        Path {
-            viewbox-width: parent.width / 1px;
-            viewbox-height: parent.height / 1px;
-            commands: Charts.line(root.series, Charts.revision, parent.width, parent.height);
-            stroke: Theme.accent;
-            stroke-width: 1.5px;
-        }
-    }
+            if root.expandable: Icon {
+                x: parent.width - 10px - 8.5px;
+                y: (parent.height - 8.5px) / 2;
+                width: 8.5px;
+                height: 8.5px;
+                glyph: root.expanded ? Icons.arrow-up : Icons.arrow-down;
+                size: 8.5px;
+                fill: header-area.has-hover ? Theme.accent : Theme.dim;
+            }
 
-    // The reading: a light figure with its unit small beside it, both on
-    // one baseline.
-    reading := HorizontalLayout {
-        visible: root.has-value;
-        x: root.width - 11px - self.width;
-        y: 8px;
-        width: self.preferred-width;
-        height: 30px;
-        spacing: 3px;
-        Text {
-            text: root.value;
-            accessible-role: text;
-            accessible-label: root.title + " " + root.value + root.unit;
-            accessible-description: root.band == ReadingBand.critical ? "Critical"
-                : root.band == ReadingBand.warning ? "Warning" : "Normal";
-            font-family: Type.figures;
-            font-size: 19px;
-            letter-spacing: -0.19px;
-            color: root.band == ReadingBand.normal ? Theme.text : root.band-color;
-            vertical-alignment: center;
-        }
-        VerticalLayout {
-            alignment: center;
-            padding-top: 5px;
-            Text {
-                text: root.unit;
-                font-size: 10px;
-                font-weight: 500;
-                color: Theme.muted;
+            if root.bar >= 0: Meter {
+                x: 11px;
+                y: 44px;
+                width: parent.width - 22px;
+                height: 3px;
+                share: root.bar;
+                tone: root.band-color;
             }
         }
+        @children
     }
+}
 
-    aside-top := Text {
-        visible: root.has-aside;
-        x: root.width - 11px - self.width;
-        y: 10px;
-        width: self.preferred-width;
-        text: root.aside-label;
-        font-family: Type.mono-semibold;
-        font-size: 9.5px;
-        letter-spacing: 1.14px;
-        color: Theme.dim;
-    }
-    aside-bottom := Text {
-        visible: root.has-aside;
-        x: root.width - 11px - self.width;
-        y: 23px;
-        width: self.preferred-width;
-        text: root.aside-value;
-        font-family: Type.mono;
-        font-size: 11px;
-        color: Theme.text;
-    }
+// ─── Per-core CPU & per-interface network rows ────────────────────────
 
-    if root.bar >= 0: Meter {
-        x: 11px;
-        y: 44px;
-        width: root.width - 22px;
-        height: 3px;
-        share: root.bar;
-        tone: root.band-color;
-    }
+export struct CpuCoreRow {
+    label: string,
+    value: string,
+    share: float,
+    band: ReadingBand,
+}
+
+export struct NetInterfaceRow {
+    name: string,
+    speed: string,
+    down: string,
+    up: string,
+    issue: string,
 }
 
 // ─── Disks ────────────────────────────────────────────────────────────
@@ -1258,6 +1317,8 @@ export component CompactWindow inherits Window {
     in property <bool> live: true;
     in-out property <bool> pinned;
     in-out property <bool> hud;
+    in-out property <bool> cpu-cores-open;
+    in-out property <bool> net-interfaces-open;
     in-out property <bool> services-open;
     in-out property <bool> processes-all;
     in property <string> update-banner-text;
@@ -1283,6 +1344,8 @@ export component CompactWindow inherits Window {
     in property <string> cpu-temperature;
     in property <ReadingBand> cpu-temperature-band;
     in property <string> hud-cpu-temp;
+    in property <bool> cpu-has-cores;
+    in property <[CpuCoreRow]> cpu-cores;
 
     // The graphics card, on a machine that has one Vigil can read.
     in property <bool> gpu-shown;
@@ -1307,6 +1370,8 @@ export component CompactWindow inherits Window {
     in property <string> network-up;
     in property <string> hud-net-down;
     in property <string> hud-net-up;
+    in property <int> network-interface-count;
+    in property <[NetInterfaceRow]> net-interfaces;
 
     // Battery card on portable or UPS-backed machines; hidden on desktops.
     in property <bool> battery-shown;
@@ -1469,6 +1534,62 @@ export component CompactWindow inherits Window {
                     sub-3-color: root.cpu-temperature-band == ReadingBand.critical ? Theme.crit
                         : root.cpu-temperature-band == ReadingBand.warning ? Theme.warn : Theme.ok;
                     series: 0;
+                    expandable: root.cpu-has-cores;
+                    expanded: root.cpu-cores-open;
+                    toggled => {
+                        root.cpu-cores-open = !root.cpu-cores-open;
+                        Host.set-cpu-cores-open(root.cpu-cores-open);
+                    }
+                    if root.cpu-cores-open && root.cpu-cores.length > 0: Rectangle {
+                        property <int> cols: self.width >= 680px ? 8 : self.width >= 520px ? 6 : 4;
+                        property <int> rows: floor((root.cpu-cores.length + self.cols - 1) / self.cols);
+                        property <length> gap-x: 10px;
+                        property <length> gap-y: 6px;
+                        property <length> cell-h: 19px;
+                        property <length> cell-w: max(0px, (self.width - 22px - (self.cols - 1) * self.gap-x) / self.cols);
+                        height: 8px + self.rows * self.cell-h + max(0, self.rows - 1) * self.gap-y + 9px;
+                        Rectangle {
+                            x: 1px;
+                            y: 0;
+                            width: parent.width - 2px;
+                            height: 1px;
+                            background: Theme.hair;
+                        }
+                        for core[idx] in root.cpu-cores: Rectangle {
+                            property <color> tone: core.band == ReadingBand.critical ? Theme.crit
+                                : core.band == ReadingBand.warning ? Theme.warn : Theme.accent;
+                            x: 11px + mod(idx, parent.cols) * (parent.cell-w + parent.gap-x);
+                            y: 8px + floor(idx / parent.cols) * (parent.cell-h + parent.gap-y);
+                            width: parent.cell-w;
+                            height: parent.cell-h;
+                            Text {
+                                x: 0;
+                                y: 0;
+                                text: core.label;
+                                font-family: Type.mono;
+                                font-size: 9.5px;
+                                color: Theme.dim;
+                            }
+                            Text {
+                                x: 0;
+                                y: 0;
+                                width: parent.width;
+                                text: core.value;
+                                font-family: Type.mono-semibold;
+                                font-size: 9.5px;
+                                color: core.band == ReadingBand.normal ? Theme.text : parent.tone;
+                                horizontal-alignment: right;
+                            }
+                            Meter {
+                                x: 0;
+                                y: 14px;
+                                width: parent.width;
+                                height: 3px;
+                                share: max(3.0, core.share);
+                                tone: parent.tone;
+                            }
+                        }
+                    }
                 }
                 if root.gpu-shown: Card {
                     title: "GPU";
@@ -1511,6 +1632,8 @@ export component CompactWindow inherits Window {
                 }
                 Card {
                     title: "NETWORK";
+                    name: root.network-interface-count == 1 ? "1 adapter"
+                        : root.network-interface-count > 1 ? root.network-interface-count + " adapters" : "";
                     glyph: Icons.tower-broadcast;
                     sub: root.network-down;
                     sub-color: Theme.accent;
@@ -1520,6 +1643,96 @@ export component CompactWindow inherits Window {
                     // Sent is drawn first and received over it, as on the web.
                     series: 4;
                     series-2: 3;
+                    expandable: root.network-interface-count > 0;
+                    expanded: root.net-interfaces-open;
+                    toggled => {
+                        root.net-interfaces-open = !root.net-interfaces-open;
+                        Host.set-net-interfaces-open(root.net-interfaces-open);
+                    }
+                    if root.net-interfaces-open && root.net-interfaces.length > 0: VerticalLayout {
+                        padding-left: 1px;
+                        padding-right: 1px;
+                        padding-bottom: 2px;
+                        for iface in root.net-interfaces: Rectangle {
+                            height: 24px;
+                            Rectangle {
+                                y: 0;
+                                height: 1px;
+                                background: Theme.hair;
+                            }
+                            HorizontalLayout {
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                spacing: 6px;
+                                Text {
+                                    horizontal-stretch: 1;
+                                    min-width: 0;
+                                    text: iface.name;
+                                    font-size: 10.5px;
+                                    font-weight: 600;
+                                    color: Theme.text;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                                if iface.speed != "": VerticalLayout {
+                                    alignment: center;
+                                    Rectangle {
+                                        height: 14px;
+                                        border-radius: 4px;
+                                        background: Theme.track;
+                                        HorizontalLayout {
+                                            padding-left: 5px;
+                                            padding-right: 5px;
+                                            Text {
+                                                text: iface.speed;
+                                                font-family: Type.mono;
+                                                font-size: 9px;
+                                                color: Theme.muted;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+                                }
+                                if iface.issue != "": VerticalLayout {
+                                    alignment: center;
+                                    Rectangle {
+                                        height: 14px;
+                                        border-radius: 4px;
+                                        background: Theme.warn.with-alpha(0.14);
+                                        HorizontalLayout {
+                                            padding-left: 5px;
+                                            padding-right: 5px;
+                                            Text {
+                                                text: iface.issue;
+                                                font-family: Type.mono;
+                                                font-size: 9px;
+                                                color: Theme.warn;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+                                }
+                                Text {
+                                    width: 74px;
+                                    text: iface.down;
+                                    font-family: Type.mono;
+                                    font-size: 10px;
+                                    color: Theme.accent;
+                                    horizontal-alignment: right;
+                                    vertical-alignment: center;
+                                }
+                                Text {
+                                    width: 74px;
+                                    text: iface.up;
+                                    font-family: Type.mono;
+                                    font-size: 10px;
+                                    color: Theme.comparison;
+                                    horizontal-alignment: right;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
                 }
                 if root.battery-shown: Card {
                     title: "BATTERY";
