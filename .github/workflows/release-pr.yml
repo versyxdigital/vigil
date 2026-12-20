@@ -1,0 +1,155 @@
+name: Prepare Release PR
+
+on:
+  push:
+    branches:
+      - develop
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Version bump strategy (auto reads conventional commits since main)
+        required: false
+        default: auto
+        type: choice
+        options:
+          - auto
+          - patch
+          - minor
+          - major
+      version:
+        description: Optional explicit version override (e.g. 1.3.0)
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: release-pr
+  cancel-in-progress: false
+
+jobs:
+  prepare-release-pr:
+    name: Bump Version & Open PR to main
+    runs-on: ubuntu-latest
+    env:
+      # Optional PAT/App token in RELEASE_PR_TOKEN also lets CI trigger automatically on the opened PR.
+      GH_TOKEN: ${{ secrets.RELEASE_PR_TOKEN || secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Checkout develop
+        uses: actions/checkout@v4
+        with:
+          ref: develop
+          fetch-depth: 0
+          token: ${{ secrets.RELEASE_PR_TOKEN || secrets.GITHUB_TOKEN }}
+
+      - name: Fetch main, develop and tags
+        run: git fetch origin main develop --tags
+
+      - name: Plan next version
+        id: plan
+        run: |
+          set -euo pipefail
+          echo "head_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          python3 .github/scripts/bump_version.py plan \
+            --base-ref origin/main \
+            --head-ref HEAD \
+            --bump "${{ inputs.bump || 'auto' }}" \
+            --explicit-version "${{ inputs.version || '' }}" \
+            | tee -a "$GITHUB_OUTPUT"
+
+      - name: Skip when develop matches main
+        if: steps.plan.outputs.has_changes != 'true'
+        run: |
+          echo "No unreleased commits on develop relative to main; skipping release PR."
+          echo "## Prepare Release PR — Skipped" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "\`develop\` has no unreleased changes ahead of \`main\` (current version \`${{ steps.plan.outputs.base_version }}\`)." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Prepare release/next branch & apply version bump
+        if: steps.plan.outputs.has_changes == 'true'
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git checkout -B release/next
+
+          # Keep release/next conflict-free with main even after previous release PRs
+          # were squashed or merge-committed onto main. Only version-bearing files may
+          # auto-resolve to ours (they are immediately rewritten below); any real code
+          # conflict fails the workflow so nothing is silently overwritten.
+          if ! git merge-base --is-ancestor origin/main HEAD; then
+            if ! git merge --no-ff --no-commit origin/main; then
+              allowed=(
+                Cargo.toml
+                Cargo.lock
+                web/package.json
+                web/package-lock.json
+                web/src/version.ts
+                docs/the-dashboard.md
+                web/README.md
+              )
+              while IFS= read -r file; do
+                [ -z "$file" ] && continue
+                matched=false
+                for ok in "${allowed[@]}"; do
+                  if [ "$file" = "$ok" ]; then
+                    matched=true
+                    break
+                  fi
+                done
+                if [ "$matched" != "true" ]; then
+                  echo "::error::Non-version merge conflict with main in '$file'. Merge or rebase main into develop first."
+                  exit 1
+                fi
+                git checkout --ours -- "$file"
+                git add -- "$file"
+              done < <(git diff --name-only --diff-filter=U)
+            fi
+          fi
+
+          python3 .github/scripts/bump_version.py apply --version "${{ steps.plan.outputs.next_version }}"
+          git add Cargo.toml Cargo.lock web/package.json web/package-lock.json web/src/version.ts docs/the-dashboard.md web/README.md
+
+          if ! git diff --cached --quiet || [ -f .git/MERGE_HEAD ]; then
+            git commit -m "chore(release): prepare ${{ steps.plan.outputs.tag }}"
+          fi
+
+          git push --force origin HEAD:refs/heads/release/next
+
+      - name: Open or update release PR to main
+        if: steps.plan.outputs.has_changes == 'true'
+        run: |
+          set -euo pipefail
+          notes_file="${RUNNER_TEMP}/release-pr-body.md"
+          python3 .github/scripts/bump_version.py notes \
+            --base-ref origin/main \
+            --head-ref "${{ steps.plan.outputs.head_sha }}" \
+            --base-version "${{ steps.plan.outputs.base_version }}" \
+            --version "${{ steps.plan.outputs.next_version }}" \
+            --bump-kind "${{ steps.plan.outputs.bump_kind }}" \
+            --output "$notes_file"
+
+          title="Release ${{ steps.plan.outputs.tag }}"
+          existing=$(gh pr list --base main --head release/next --state open --json number --jq '.[0].number // empty')
+
+          if [ -n "$existing" ]; then
+            gh pr edit "$existing" --title "$title" --body-file "$notes_file"
+            pr_url=$(gh pr view "$existing" --json url --jq '.url')
+            action="Updated"
+          else
+            pr_url=$(gh pr create --base main --head release/next --title "$title" --body-file "$notes_file")
+            action="Opened"
+          fi
+
+          {
+            echo "## ${action} Release PR for \`${{ steps.plan.outputs.tag }}\`"
+            echo ""
+            echo "- Base version on \`main\`: \`${{ steps.plan.outputs.base_version }}\`"
+            echo "- Next version: \`${{ steps.plan.outputs.next_version }}\` (\`${{ steps.plan.outputs.bump_kind }}\`)"
+            echo "- Commits since \`main\`: ${{ steps.plan.outputs.commit_count }}"
+            echo "- Pull request: ${pr_url}"
+          } >> "$GITHUB_STEP_SUMMARY"
