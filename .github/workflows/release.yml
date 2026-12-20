@@ -54,6 +54,7 @@ jobs:
               }
             } finally {
               $ErrorActionPreference = $prevEap
+              $global:LASTEXITCODE = 0
             }
           }
 
@@ -62,6 +63,7 @@ jobs:
           Write-Output "already_released=$($alreadyReleased.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8NoBOM
 
           Write-Host "Crate version: $version (tag: $tag, already_released: $alreadyReleased)"
+          exit 0
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -249,6 +251,7 @@ jobs:
             Write-Host "Note: auto-generated notes skipped ($($_.Exception.Message))"
           } finally {
             $ErrorActionPreference = $prevEap
+            $global:LASTEXITCODE = 0
           }
           if (-not [string]::IsNullOrWhiteSpace($autoNotes)) {
             $body = "$body`n`n---`n`n$autoNotes"
