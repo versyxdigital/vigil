@@ -251,6 +251,34 @@ component Help inherits Text {
     wrap: word-wrap;
 }
 
+// A bordered box whose wrapped text height always tracks its laid-out width
+// so multi-line release notes, notices and errors never overflow or push
+// action buttons across the bottom border of a Panel.
+component WrappedBox inherits Rectangle {
+    in property <string> text;
+    in property <color> bg;
+    in property <color> edge;
+    in property <color> ink: Theme.soft;
+    in property <length> pad: 8px;
+
+    height: body.preferred-height + 2 * root.pad;
+    border-radius: 6px;
+    background: root.bg;
+    border-width: 1px;
+    border-color: root.edge;
+    clip: true;
+
+    body := Text {
+        x: root.pad;
+        y: root.pad;
+        width: max(0px, parent.width - 2 * root.pad);
+        text: root.text;
+        font-size: 10px;
+        color: root.ink;
+        wrap: word-wrap;
+    }
+}
+
 component Rule inherits Rectangle {
     height: 1px;
     background: Theme.hair;
@@ -1980,20 +2008,11 @@ component UpdatesPanel inherits Panel {
                 : "Checks GitHub Releases (versyxdigital/vigil) for newer stable builds.";
             color: Form.update-phase == 2 ? Theme.soft : Theme.muted;
         }
-        if Form.update-notice != "": Rectangle {
-            border-radius: 6px;
-            background: Theme.warn.with-alpha(0.08);
-            border-width: 1px;
-            border-color: Theme.warn.with-alpha(0.35);
-            HorizontalLayout {
-                padding: 7px;
-                Text {
-                    text: Form.update-notice;
-                    font-size: 10px;
-                    color: Theme.soft;
-                    wrap: word-wrap;
-                }
-            }
+        if Form.update-notice != "": WrappedBox {
+            text: Form.update-notice;
+            bg: Theme.warn.with-alpha(0.08);
+            edge: Theme.warn.with-alpha(0.35);
+            pad: 7px;
         }
         HorizontalLayout {
             spacing: 8px;
@@ -2082,35 +2101,17 @@ component UpdatesPanel inherits Panel {
             color: Theme.text;
             overflow: elide;
         }
-        if Form.update-notes != "": Rectangle {
-            border-radius: 6px;
-            background: Theme.field;
-            border-width: 1px;
-            border-color: Theme.border;
-            VerticalLayout {
-                padding: 8px;
-                Text {
-                    text: Form.update-notes;
-                    font-size: 10px;
-                    color: Theme.soft;
-                    wrap: word-wrap;
-                }
-            }
+        if Form.update-notes != "": WrappedBox {
+            text: Form.update-notes;
+            bg: Theme.field;
+            edge: Theme.border;
+            pad: 8px;
         }
-        if Form.update-notice != "": Rectangle {
-            border-radius: 6px;
-            background: Theme.warn.with-alpha(0.08);
-            border-width: 1px;
-            border-color: Theme.warn.with-alpha(0.35);
-            HorizontalLayout {
-                padding: 7px;
-                Text {
-                    text: Form.update-notice;
-                    font-size: 10px;
-                    color: Theme.soft;
-                    wrap: word-wrap;
-                }
-            }
+        if Form.update-notice != "": WrappedBox {
+            text: Form.update-notice;
+            bg: Theme.warn.with-alpha(0.08);
+            edge: Theme.warn.with-alpha(0.35);
+            pad: 7px;
         }
         HorizontalLayout {
             spacing: 6px;
@@ -2231,20 +2232,11 @@ component UpdatesPanel inherits Panel {
                 }
             }
         }
-        if Form.update-notice != "": Rectangle {
-            border-radius: 6px;
-            background: Theme.warn.with-alpha(0.08);
-            border-width: 1px;
-            border-color: Theme.warn.with-alpha(0.35);
-            HorizontalLayout {
-                padding: 7px;
-                Text {
-                    text: Form.update-notice;
-                    font-size: 10px;
-                    color: Theme.soft;
-                    wrap: word-wrap;
-                }
-            }
+        if Form.update-notice != "": WrappedBox {
+            text: Form.update-notice;
+            bg: Theme.warn.with-alpha(0.08);
+            edge: Theme.warn.with-alpha(0.35);
+            pad: 7px;
         }
         HorizontalLayout {
             spacing: 6px;
@@ -2291,20 +2283,12 @@ component UpdatesPanel inherits Panel {
     // Error (7)
     if Form.update-phase == 7: VerticalLayout {
         spacing: 8px;
-        Rectangle {
-            border-radius: 6px;
-            background: Theme.crit.with-alpha(0.08);
-            border-width: 1px;
-            border-color: Theme.crit.with-alpha(0.4);
-            HorizontalLayout {
-                padding: 8px;
-                Text {
-                    text: Form.update-error;
-                    font-size: 10px;
-                    color: Theme.text;
-                    wrap: word-wrap;
-                }
-            }
+        WrappedBox {
+            text: Form.update-error;
+            bg: Theme.crit.with-alpha(0.08);
+            edge: Theme.crit.with-alpha(0.4);
+            ink: Theme.text;
+            pad: 8px;
         }
         HorizontalLayout {
             spacing: 6px;

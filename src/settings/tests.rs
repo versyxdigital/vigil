@@ -1052,19 +1052,19 @@ fn updates_panel_renders_all_states_and_emits_requests() {
 
     let mgr = UpdateManager::for_tests();
     let release = UpdateReleaseInfo {
-        version: "1.3.0".into(),
-        tag_name: "v1.3.0".into(),
-        name: "Vigil v1.3.0".into(),
-        body: "### Highlights\n- Self-updating from GitHub Releases\n- Verified SHA-256 downloads"
+        version: "1.4.0".into(),
+        tag_name: "v1.4.0".into(),
+        name: "Vigil v1.4.0".into(),
+        body: "### Quick Start (Windows 10 / 11 x64)\n\n- Download **`vigil.exe`** and run it — Vigil starts in the system tray with the embedded web dashboard on `http://localhost:4500`, native compact monitor, 36 px HUD strip, and Settings.\n- Verify download integrity against `SHA256SUMS.txt`.\n\n---\n\n## What's Changed\n* Release v1.4.0 by @github-actions[bot] in https://github.com/versyxdigital/vigil/pull/14\n\n**Full Changelog**: https://github.com/versyxdigital/vigil/compare/v1.3.0...v1.4.0"
             .into(),
-        html_url: "https://github.com/versyxdigital/vigil/releases/tag/v1.3.0".into(),
-        published_at: Some("2026-12-20T17:08:44Z".into()),
+        html_url: "https://github.com/versyxdigital/vigil/releases/tag/v1.4.0".into(),
+        published_at: Some("2026-12-20T19:32:33Z".into()),
         asset_name: "vigil.exe".into(),
-        asset_size: 16 * 1024 * 1024,
+        asset_size: 17_897_472,
         asset_download_url:
-            "https://github.com/versyxdigital/vigil/releases/download/v1.3.0/vigil.exe".into(),
+            "https://github.com/versyxdigital/vigil/releases/download/v1.4.0/vigil.exe".into(),
         checksums_download_url:
-            "https://github.com/versyxdigital/vigil/releases/download/v1.3.0/SHA256SUMS.txt".into(),
+            "https://github.com/versyxdigital/vigil/releases/download/v1.4.0/SHA256SUMS.txt".into(),
     };
 
     let mut shown = Shown::new(420, 740, 1.0, true, ABOUT);
@@ -1082,9 +1082,23 @@ fn updates_panel_renders_all_states_and_emits_requests() {
     shown.paint();
     shown.save("settings-about-update-available");
     assert_eq!(shown.form().get_update_phase(), 3);
-    assert_eq!(shown.form().get_update_version(), "1.3.0");
+    assert_eq!(shown.form().get_update_version(), "1.4.0");
     assert!(shown.form().get_update_can_install());
     assert!(shown.form().get_update_badge());
+    // Regression check: wrapped multi-line release notes must expand the notes
+    // box rather than covering or pushing the primary "Download & update"
+    // button across the bottom border of the Updates panel.
+    let primary_violet = [0x8b_u8, 0x5c, 0xf6];
+    let has_download_btn = (500..570).any(|y| {
+        let p = shown.at(50.0, y as f32);
+        p[0].abs_diff(primary_violet[0]) < 25
+            && p[1].abs_diff(primary_violet[1]) < 25
+            && p[2].abs_diff(primary_violet[2]) < 25
+    });
+    assert!(
+        has_download_btn,
+        "Download & update button must remain visible below wrapped release notes"
+    );
 
     shown.form().invoke_download_update();
     shown.form().invoke_skip_update();
@@ -1093,7 +1107,7 @@ fn updates_panel_renders_all_states_and_emits_requests() {
         shown.asked(),
         vec![
             Request::DownloadUpdate,
-            Request::SkipUpdate("1.3.0".into()),
+            Request::SkipUpdate("1.4.0".into()),
             Request::CheckOnLaunch(false),
         ]
     );
