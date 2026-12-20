@@ -22,6 +22,10 @@ use crate::config::{MAX_PROBES, Settings, TempThresholds, UsageThresholds};
 use crate::log::Line;
 use crate::native::ui::{Check, Form, LogRow, Note, ServerVerdict, SettingsWindow, Verdict};
 use crate::server::control::{Changed, OpenTarget, ServerAction, StatusBody};
+use crate::updater::{
+    DownloadStage, EligibilityKind, SemVer, UpdatePhase, UpdateSnapshot, format_bytes,
+    format_release_date, short_sha256,
+};
 
 /// How long "Saved." and the like stay beside a button.
 const NOTE_FOR: Duration = Duration::from_secs(4);
@@ -80,6 +84,14 @@ pub enum Request {
     Hotkey(String),
     /// Copy a privacy-safe Markdown diagnostics summary to the clipboard.
     CopyDiagnostics,
+    /// Self-updater requests.
+    CheckUpdates,
+    DownloadUpdate,
+    CancelUpdate,
+    InstallUpdate,
+    SkipUpdate(String),
+    CheckOnLaunch(bool),
+    OpenUpdateFolder,
     /// Open a web address in the browser.
     Link(String),
     Minimize,
@@ -158,6 +170,184 @@ impl View {
 
     pub fn ui(&self) -> &SettingsWindow {
         &self.ui
+    }
+
+    /// Switches to the given tab index (``0`` Server … ``5`` About).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn set_tab(&self, tab: i32) {
+        self.ui.global::<Form>().set_tab(tab);
+    }
+
+    /// Mirrors ``snapshot`` into the native Updates panel on the About tab.
+    pub fn show_update(&self, snapshot: &UpdateSnapshot) {
+        let form = self.ui.global::<Form>();
+        let phase_code = match snapshot.phase {
+            UpdatePhase::Idle => 0,
+            UpdatePhase::Checking => 1,
+            UpdatePhase::UpToDate => 2,
+            UpdatePhase::Available => 3,
+            UpdatePhase::Downloading => 4,
+            UpdatePhase::Ready => 5,
+            UpdatePhase::Installing => 6,
+            UpdatePhase::Error => 7,
+        };
+        form.set_update_phase(phase_code);
+        form.set_update_check_on_launch(snapshot.check_on_launch);
+        form.set_update_url(snapshot.releases_url.as_str().into());
+        form.set_update_can_install(snapshot.eligibility == EligibilityKind::Supported);
+        form.set_update_has_folder(snapshot.staged.is_some());
+        form.set_update_badge(snapshot.has_actionable_update());
+
+        let (pill, pill_kind) = match snapshot.phase {
+            UpdatePhase::Idle => (String::new(), 0),
+            UpdatePhase::Checking => ("CHECKING".into(), 0),
+            UpdatePhase::UpToDate => ("UP TO DATE".into(), 1),
+            UpdatePhase::Available => (
+                snapshot
+                    .release
+                    .as_ref()
+                    .map(|r| format!("v{} AVAILABLE", r.version))
+                    .unwrap_or_else(|| "AVAILABLE".into()),
+                2,
+            ),
+            UpdatePhase::Downloading => ("DOWNLOADING".into(), 2),
+            UpdatePhase::Ready => ("READY".into(), 1),
+            UpdatePhase::Installing => ("INSTALLING".into(), 2),
+            UpdatePhase::Error => ("ERROR".into(), 4),
+        };
+        form.set_update_pill(pill.into());
+        form.set_update_pill_kind(pill_kind);
+
+        if let Some(release) = snapshot.release.as_ref() {
+            form.set_update_version(release.version.as_str().into());
+            let name = release.name.trim();
+            let distinct_title = !name.is_empty()
+                && !name.eq_ignore_ascii_case(&release.tag_name)
+                && !name.eq_ignore_ascii_case(&release.version)
+                && !name.eq_ignore_ascii_case(&format!("v{}", release.version))
+                && !name.eq_ignore_ascii_case(&format!("Vigil v{}", release.version));
+            form.set_update_title(if distinct_title { name } else { "" }.into());
+
+            let mut meta = Vec::new();
+            if let Some(date) = format_release_date(release.published_at.as_deref()) {
+                meta.push(date);
+            }
+            if release.asset_size > 0 {
+                meta.push(format_bytes(release.asset_size));
+            }
+            form.set_update_meta(meta.join(" · ").into());
+            form.set_update_notes(tidy_release_notes(&release.body).into());
+        } else {
+            form.set_update_version(SharedString::default());
+            form.set_update_title(SharedString::default());
+            form.set_update_meta(SharedString::default());
+            form.set_update_notes(SharedString::default());
+        }
+
+        if let Some(staged) = snapshot.staged.as_ref() {
+            form.set_update_sha256(format!("sha256: {}", short_sha256(&staged.sha256_hex)).into());
+            if form.get_update_meta().is_empty() {
+                form.set_update_meta(format_bytes(staged.size_bytes).into());
+            }
+        } else {
+            form.set_update_sha256(SharedString::default());
+        }
+
+        let (status_text, progress_ratio, progress_label) = match snapshot.phase {
+            UpdatePhase::Idle => (
+                "Checks GitHub Releases (versyxdigital/vigil) for newer stable builds.".into(),
+                0.0,
+                String::new(),
+            ),
+            UpdatePhase::UpToDate => (
+                format!(
+                    "Vigil v{} is up to date with the latest stable release.",
+                    snapshot.current_version
+                ),
+                0.0,
+                String::new(),
+            ),
+            UpdatePhase::Downloading => {
+                let prog = snapshot.progress;
+                let stage = prog
+                    .map(|p| p.stage)
+                    .unwrap_or(DownloadStage::FetchingChecksums);
+                let label = match stage {
+                    DownloadStage::FetchingChecksums => "Fetching SHA256SUMS.txt…",
+                    DownloadStage::DownloadingBinary => "Downloading vigil.exe…",
+                    DownloadStage::VerifyingChecksum => "Verifying Windows PE header & SHA-256…",
+                    DownloadStage::ReadyToInstall => "Finalising verified executable…",
+                };
+                let (ratio, bytes_label) = match prog {
+                    Some(p) => {
+                        let ratio = match p.stage {
+                            DownloadStage::FetchingChecksums => 0.06,
+                            DownloadStage::VerifyingChecksum | DownloadStage::ReadyToInstall => 1.0,
+                            DownloadStage::DownloadingBinary => match p.total_bytes {
+                                Some(total) if total > 0 => {
+                                    (p.downloaded_bytes as f64 / total as f64).clamp(0.0, 1.0)
+                                        as f32
+                                }
+                                _ => 0.25,
+                            },
+                        };
+                        let bytes = match p.total_bytes {
+                            Some(total) if total > 0 => {
+                                let pct = ((p.downloaded_bytes as f64 / total as f64) * 100.0)
+                                    .clamp(0.0, 100.0);
+                                format!(
+                                    "{} / {} ({pct:.0}%)",
+                                    format_bytes(p.downloaded_bytes),
+                                    format_bytes(total)
+                                )
+                            }
+                            _ if p.downloaded_bytes > 0 => {
+                                format!("{} downloaded", format_bytes(p.downloaded_bytes))
+                            }
+                            _ => "Preparing download…".into(),
+                        };
+                        (ratio, bytes)
+                    }
+                    None => (0.05, "Preparing download…".into()),
+                };
+                (label.into(), ratio, bytes_label)
+            }
+            _ => (String::new(), 0.0, String::new()),
+        };
+        form.set_update_status_text(status_text.into());
+        form.set_update_progress(progress_ratio);
+        form.set_update_progress_label(progress_label.into());
+        form.set_update_error(snapshot.error.as_deref().unwrap_or_default().into());
+
+        let notice = match snapshot.phase {
+            UpdatePhase::UpToDate => snapshot
+                .latest_version
+                .as_deref()
+                .and_then(|lv| {
+                    let cur = SemVer::parse(&snapshot.current_version)?;
+                    let lat = SemVer::parse(lv)?;
+                    (lat > cur).then(|| {
+                        format!(
+                            "Tag v{lv} exists on GitHub, but vigil.exe and SHA256SUMS.txt are still being published."
+                        )
+                    })
+                })
+                .unwrap_or_default(),
+            UpdatePhase::Available | UpdatePhase::Ready => match snapshot.eligibility {
+                EligibilityKind::Supported => String::new(),
+                EligibilityKind::CargoCheckout => {
+                    "Running from a Cargo development build: updates download and verify cleanly, then open the folder for manual replacement.".into()
+                }
+                EligibilityKind::ReadOnlyDirectory => {
+                    "Vigil's folder is read-only: updates download and verify cleanly, then open the folder so you can copy vigil.exe in place.".into()
+                }
+                EligibilityKind::UnsupportedPlatform => {
+                    "In-place self-updating is only available on Windows; open GitHub Releases to download builds for this platform.".into()
+                }
+            },
+            _ => String::new(),
+        };
+        form.set_update_notice(notice.into());
     }
 
     /// Shows whether the compact window follows the readings live.
@@ -919,6 +1109,21 @@ fn listen(ui: &SettingsWindow, inner: &Rc<Inner>) {
         inner.job(ui, Section::About, "", Work::Open(OpenTarget::Settings));
     }));
     form.on_copy_diagnostics(with(|_, inner| (inner.send)(Request::CopyDiagnostics)));
+    form.on_check_updates(with(|_, inner| (inner.send)(Request::CheckUpdates)));
+    form.on_download_update(with(|_, inner| (inner.send)(Request::DownloadUpdate)));
+    form.on_cancel_update(with(|_, inner| (inner.send)(Request::CancelUpdate)));
+    form.on_install_update(with(|_, inner| (inner.send)(Request::InstallUpdate)));
+    form.on_skip_update(with(|ui, inner| {
+        let ver = ui.global::<Form>().get_update_version().to_string();
+        if !ver.is_empty() {
+            (inner.send)(Request::SkipUpdate(ver));
+        }
+    }));
+    form.on_set_check_on_launch({
+        let inner = inner.clone();
+        move |on| (inner.send)(Request::CheckOnLaunch(on))
+    });
+    form.on_open_update_folder(with(|_, inner| (inner.send)(Request::OpenUpdateFolder)));
     form.on_open_link({
         let inner = inner.clone();
         move |address| (inner.send)(Request::Link(address.to_string()))
@@ -929,4 +1134,40 @@ fn listen(ui: &SettingsWindow, inner: &Rc<Inner>) {
 
     form.on_minimize(with(|_, inner| (inner.send)(Request::Minimize)));
     form.on_close(with(|_, inner| (inner.send)(Request::Close)));
+}
+
+/// Condenses Markdown release notes into clean, readable plain text for the
+/// compact native Slint Updates panel (up to ~650 characters).
+fn tidy_release_notes(raw: &str) -> String {
+    let mut lines = Vec::new();
+    let mut total = 0usize;
+    const LIMIT: usize = 650;
+    let mut truncated = false;
+
+    for raw_line in raw.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed == "---" || trimmed == "***" {
+            continue;
+        }
+        let cleaned = trimmed
+            .trim_start_matches('#')
+            .trim()
+            .replace("**", "")
+            .replace('`', "");
+        if cleaned.is_empty() {
+            continue;
+        }
+        let next_len = total + cleaned.len() + usize::from(!lines.is_empty());
+        if next_len > LIMIT && !lines.is_empty() {
+            truncated = true;
+            break;
+        }
+        total = next_len;
+        lines.push(cleaned);
+    }
+
+    if truncated {
+        lines.push("… Open Release notes for the full changelog.".into());
+    }
+    lines.join("\n")
 }

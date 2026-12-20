@@ -37,6 +37,13 @@
 //! | ``GET /control/logs?after=N`` | log lines newer than line ``N`` |
 //! | ``POST /control/open/{logs,settings,browser}`` | show the log folder, the settings file, or the dashboard in the browser |
 //! | ``POST /control/alerts/test`` | send a test notification through desktop and/or webhook sinks |
+//! | ``GET /control/update`` | current updater status, release metadata, download progress, and preferences |
+//! | ``POST /control/update/check`` | check GitHub Releases for a newer stable version |
+//! | ``POST /control/update/download`` | stream and verify ``vigil.exe`` against ``SHA256SUMS.txt`` |
+//! | ``POST /control/update/cancel`` | cancel an active update download |
+//! | ``POST /control/update/install`` | atomically swap the verified binary, relaunch Vigil, and quit |
+//! | ``PUT /control/update/prefs`` | update ``check_on_launch`` or ``skip_version`` preferences |
+//! | ``POST /control/update/open-folder`` | open the folder holding a verified staged update |
 //! | ``POST /control/quit`` | exit Vigil |
 
 use std::sync::Arc;
@@ -66,6 +73,7 @@ use crate::diagnostics;
 use crate::sampler::CachedJson;
 use crate::sampler::{Footprint, SamplerStats};
 use crate::supervisor::{Command, Reply, Status};
+use crate::updater::{UpdateManager, UpdateSnapshot};
 
 const COOKIE: &str = "vigil_session";
 
@@ -84,6 +92,7 @@ pub struct Panel {
     pub alerts: Arc<AlertEngine>,
     #[cfg(any(windows, test))]
     pub probes: Arc<ProbeRunner>,
+    pub updater: Arc<UpdateManager>,
     pub started: Instant,
 }
 
@@ -257,6 +266,66 @@ impl Panel {
         )
     }
 
+    /// Current self-updater status, release metadata, download progress, and
+    /// preferences.
+    pub fn update_status(&self) -> UpdateSnapshot {
+        self.updater.snapshot()
+    }
+
+    /// Checks GitHub Releases for a newer stable release.
+    pub async fn check_updates(&self, manual: bool) -> UpdateSnapshot {
+        self.updater.check(manual).await
+    }
+
+    /// Starts streaming and SHA-256 verifying the currently available release.
+    pub fn start_update_download(&self) -> Result<UpdateSnapshot, Refusal> {
+        self.updater
+            .start_download()
+            .map_err(|msg| Refusal::new(StatusCode::CONFLICT, msg))
+    }
+
+    /// Cancels an active update download.
+    pub fn cancel_update_download(&self) -> UpdateSnapshot {
+        self.updater.cancel_download()
+    }
+
+    /// Applies the verified staged binary, relaunches Vigil, and shuts this
+    /// process down gracefully.
+    pub async fn install_update(&self) -> Result<UpdateSnapshot, Refusal> {
+        self.updater
+            .install_and_restart(&self.commands)
+            .await
+            .map_err(|msg| Refusal::new(StatusCode::CONFLICT, msg))
+    }
+
+    /// Persists update preferences (``check_on_launch`` and/or skipped version).
+    pub fn set_update_prefs(
+        &self,
+        check_on_launch: Option<bool>,
+        skip_version: Option<Option<String>>,
+    ) -> UpdateSnapshot {
+        self.updater.update_prefs(check_on_launch, skip_version)
+    }
+
+    /// Opens the folder containing the verified staged update in the OS file
+    /// manager (useful when the install directory is read-only or a Cargo
+    /// checkout).
+    pub fn open_update_folder(&self) -> Result<(), Refusal> {
+        let dir = self.updater.staged_folder().ok_or_else(|| {
+            Refusal::new(
+                StatusCode::CONFLICT,
+                "No downloaded update folder is available yet.",
+            )
+        })?;
+        let what = dir.display().to_string();
+        open_with_system(&what).map_err(|e| {
+            Refusal::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Couldn't open {what}: {e}."),
+            )
+        })
+    }
+
     /// Stops everything and exits.
     pub fn quit(&self) {
         let _ = self.commands.send(Command::Quit);
@@ -365,6 +434,13 @@ pub fn routes(control: Control) -> Router {
         .route("/control/logs", get(logs))
         .route("/control/open/{target}", post(open))
         .route("/control/alerts/test", post(test_alert))
+        .route("/control/update", get(update_status))
+        .route("/control/update/check", post(update_check))
+        .route("/control/update/download", post(update_download))
+        .route("/control/update/cancel", post(update_cancel))
+        .route("/control/update/install", post(update_install))
+        .route("/control/update/prefs", axum::routing::put(update_prefs))
+        .route("/control/update/open-folder", post(update_open_folder))
         .route("/control/quit", post(quit))
         .with_state(control)
 }
@@ -561,6 +637,66 @@ async fn test_alert(State(control): State<Control>, body: Bytes) -> Response {
     }
 }
 
+fn deserialize_double_option<'de, T, D>(de: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(de).map(Some)
+}
+
+#[derive(Deserialize)]
+struct UpdatePrefsBody {
+    #[serde(default)]
+    check_on_launch: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    skip_version: Option<Option<String>>,
+}
+
+async fn update_status(State(control): State<Control>) -> Response {
+    json_response(&control.panel.update_status())
+}
+
+async fn update_check(State(control): State<Control>) -> Response {
+    json_response(&control.panel.check_updates(true).await)
+}
+
+async fn update_download(State(control): State<Control>) -> Response {
+    match control.panel.start_update_download() {
+        Ok(snapshot) => json_response(&snapshot),
+        Err(refusal) => refused(&refusal),
+    }
+}
+
+async fn update_cancel(State(control): State<Control>) -> Response {
+    json_response(&control.panel.cancel_update_download())
+}
+
+async fn update_install(State(control): State<Control>) -> Response {
+    match control.panel.install_update().await {
+        Ok(snapshot) => json_response(&snapshot),
+        Err(refusal) => refused(&refusal),
+    }
+}
+
+async fn update_prefs(
+    State(control): State<Control>,
+    Json(body): Json<UpdatePrefsBody>,
+) -> Response {
+    json_response(
+        &control
+            .panel
+            .set_update_prefs(body.check_on_launch, body.skip_version),
+    )
+}
+
+async fn update_open_folder(State(control): State<Control>) -> Response {
+    match control.panel.open_update_folder() {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(refusal) => refused(&refusal),
+    }
+}
+
 async fn quit(State(control): State<Control>) -> Response {
     control.panel.quit();
     StatusCode::ACCEPTED.into_response()
@@ -592,6 +728,7 @@ mod tests {
                 probes: Arc::new(ProbeRunner::new(
                     crate::server::probes_client().expect("probes client"),
                 )),
+                updater: UpdateManager::for_tests(),
                 started: Instant::now(),
             },
         }
@@ -651,5 +788,35 @@ mod tests {
         )));
         assert!(report.contains("## System"));
         assert!(report.contains("## Hardware"));
+    }
+
+    #[test]
+    fn update_prefs_round_trip_through_panel() {
+        let c = control();
+        let initial = c.panel.update_status();
+        assert!(initial.check_on_launch);
+        assert_eq!(initial.skipped_version, None);
+
+        let updated = c
+            .panel
+            .set_update_prefs(Some(false), Some(Some("v2.0.0".into())));
+        assert!(!updated.check_on_launch);
+        assert_eq!(updated.skipped_version.as_deref(), Some("2.0.0"));
+
+        let cleared = c.panel.set_update_prefs(Some(true), Some(None));
+        assert!(cleared.check_on_launch);
+        assert_eq!(cleared.skipped_version, None);
+
+        // Absent field vs explicit JSON null must distinguish "leave alone" from "clear".
+        let omitted: UpdatePrefsBody =
+            serde_json::from_str(r#"{"check_on_launch":false}"#).unwrap();
+        assert_eq!(omitted.check_on_launch, Some(false));
+        assert_eq!(omitted.skip_version, None);
+        let cleared_json: UpdatePrefsBody =
+            serde_json::from_str(r#"{"skip_version":null}"#).unwrap();
+        assert_eq!(cleared_json.skip_version, Some(None));
+        let set_json: UpdatePrefsBody =
+            serde_json::from_str(r#"{"skip_version":"1.3.0"}"#).unwrap();
+        assert_eq!(set_json.skip_version, Some(Some("1.3.0".to_string())));
     }
 }

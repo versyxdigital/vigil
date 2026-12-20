@@ -86,3 +86,70 @@ export interface LogLine {
 
 export type ServerAction = "start" | "stop" | "restart";
 export type OpenTarget = "logs" | "settings" | "browser";
+
+export type UpdatePhase =
+  | "idle"
+  | "checking"
+  | "up_to_date"
+  | "available"
+  | "downloading"
+  | "ready"
+  | "installing"
+  | "error";
+
+export type DownloadStage =
+  | "fetching_checksums"
+  | "downloading_binary"
+  | "verifying_checksum"
+  | "ready_to_install";
+
+export type EligibilityKind =
+  | "supported"
+  | "cargo_checkout"
+  | "read_only_directory"
+  | "unsupported_platform";
+
+export interface UpdateReleaseInfo {
+  version: string;
+  tag_name: string;
+  name: string;
+  body: string;
+  html_url: string;
+  published_at?: string;
+  asset_name: string;
+  asset_size: number;
+}
+
+export interface DownloadProgress {
+  downloaded_bytes: number;
+  total_bytes: number | null;
+  stage: DownloadStage;
+}
+
+export interface StagedUpdate {
+  version: string;
+  staged_path: string;
+  sha256_hex: string;
+  size_bytes: number;
+}
+
+export interface UpdateSnapshot {
+  phase: UpdatePhase;
+  current_version: string;
+  latest_version?: string;
+  release?: UpdateReleaseInfo;
+  progress?: DownloadProgress;
+  staged?: StagedUpdate;
+  eligibility: EligibilityKind;
+  exe_path?: string;
+  check_on_launch: boolean;
+  skipped_version?: string;
+  error?: string;
+  checked_at?: number;
+  releases_url: string;
+}
+
+export interface UpdatePrefsRequest {
+  check_on_launch?: boolean;
+  skip_version?: string | null;
+}

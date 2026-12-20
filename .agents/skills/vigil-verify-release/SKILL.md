@@ -68,12 +68,19 @@ Check every modified file and matching doc against Vigil's rules:
    - Confirm no temporary PNG previews, test scratch files, or stray binaries
      are left untracked in the repository.
 
-### 3. Release-only checks (when bumping version)
+### 3. Release-only checks (before pushing to `develop` or cutting a release)
 
-1. Align version strings across `Cargo.toml`, `web/package.json`,
-   `web/package-lock.json`, and `web/src/version.ts` (and verify `build.rs`
-   embeds `VITE_APP_VERSION` and `VS_VERSIONINFO` cleanly).
-2. Run `-Previews -Smoke -E2e` and verify the release binary's `/system`,
-   `/network`, `POST /worker`, `/`, fingerprinted `/assets/index-*.js`, and
-   `/control/status` (`404`) responses match CI's smoke test.
-3. Inspect `git status` and `git diff --stat` before committing or tagging.
+1. Do **not** bump versions manually unless intentionally overriding automatic
+   SemVer detection: `.github/workflows/release-pr.yml` runs
+   `.github/scripts/bump_version.py` on pushes to `develop` to update all 7
+   version-bearing files (`Cargo.toml`, `Cargo.lock`, `web/package.json`,
+   `web/package-lock.json`, `web/src/version.ts`, `docs/the-dashboard.md`,
+   `web/README.md`) on `release/next`.
+2. Verify `cargo check --locked` passes so `Release`'s
+   `cargo build --locked --release` will not fail on lockfile drift.
+3. Run `-Previews -Smoke -E2e` and verify the release binary's `/system`,
+   `/network`, `/history`, `/events`, `/metrics`, `POST /worker`, `/`,
+   fingerprinted `/assets/index-*.js`, and `/control/status` (`404`) responses.
+4. Inspect `git status` and `git diff --stat` before committing; use the
+   `vigil-release-workflow` skill to push `develop`, review/merge the
+   `release/next` PR into `main`, and watch the Windows GitHub Release build.

@@ -38,7 +38,13 @@ src/
 │                        Start/Stop/Restart/Apply/Quit over one channel; moves the
 │                        listener (apply, move_to); publishes Status; run returns an
 │                        error when the server stops by itself and nothing can restart it
-├── cli.rs               clap flags: --address, --port, --foreground
+├── cli.rs               clap flags: --address, --port, --foreground, and hidden
+│                        --post-update-wait-pid <PID> (post-update relaunch handoff)
+├── updater.rs           GitHub Releases self-updater: SemVer 2.0.0 comparison, pinned
+│                        HTTPS/redirect host allowlist, ETag/304 caching, streaming
+│                        download + Windows PE & constant-time SHA-256 verification,
+│                        install eligibility, atomic .new/.old swap with rollback,
+│                        relaunch handoff and shared UpdateManager state machine
 ├── alerts.rs            sustained-breach alert engine (hysteresis, escalation, cooldowns,
 │                        probe outages and HTTPS TLS expiry alerts), bounded 100-entry
 │                        in-memory incident ring (GET /events), top-3 process capture at
@@ -49,7 +55,8 @@ src/
 │                        atomic save; utilisation & temperature thresholds, alert settings,
 │                        optional api_token; MIN_/MAX_PROBE_TIMEOUT;
 │                        window.json (private port, Compact/HUD/Full/Settings places,
-│                        theme, live, always-on-top pin, HUD mode, tray meter, hotkey)
+│                        theme, live, always-on-top pin, HUD mode, expanded panel states,
+│                        tray meter, hotkey, and updater preferences)
 ├── desktop.rs           Windows desktop & tray helpers: global hotkey parser, HKCU Run
 │                        startup registry helper, live tray tooltip formatter, 8-step
 │                        quantised CPU/RAM tray meter icon & alert badge renderer
@@ -60,10 +67,11 @@ src/
 │                        changed at run time; colour decisions
 ├── tray.rs              Windows: the launcher hand-off, the single-instance mutex, the
 │                        `tray` thread (icon, opt-in 8-step meter icon, live tooltip,
-│                        alert badges & NIF_INFO notifications, global hotkey, menu,
-│                        message loop) that opens and owns every window, and what each
-│                        opener falls back to; retries an icon the taskbar can't take;
-│                        holds a sign-out until Vigil stops
+│                        alert badges & NIF_INFO notifications, update menu item &
+│                        balloon click-through, global hotkey, menu, message loop) that
+│                        opens and owns every window, and what each opener falls back to;
+│                        retries an icon the taskbar can't take; holds a sign-out until
+│                        Vigil stops
 ├── frame.rs             Windows: what all the windows share (no title bar, remembered
 │                        place, always-on-top pin, mode switching, track bounds, DPI
 │                        changes, taskbar icons)
@@ -329,6 +337,9 @@ supervisor and start programs.
             +-- probe monitor -------- 30 s fallback task checking configured
             |                          probes when alerts are on and no viewer
             |                          has polled /probes recently
+            +-- startup update check - one-shot task 5 s after launch (when
+            |                          enabled); queries GitHub Releases with
+            |                          ETag and notifies the Windows tray on hit
             +-- webhook tasks -------- bounded (max 8) on-demand async POSTs
             |                          spawned when alerts fire or recover
             |
@@ -726,6 +737,7 @@ What the page and the window say to each other:
 | `minimize`, `maximize`, `close` | `ShowWindow` (`maximize` restores a maximised window), or posts `WM_CLOSE` |
 | `state` | answers with `vigil:window` |
 | `settings` | opens the Settings window (`tray::open_settings`) |
+| `updates` | opens the Settings window straight to the About / Updates panel (`tray::open_updates`) |
 | `theme:dark`, `theme:light` | `compact::theme_changed`: the compact window and Settings follow, and `window.json` keeps it |
 
 | Window → page | When |
@@ -752,6 +764,13 @@ failing test.
 | `GET /control/logs?after=N` | `{lines: [{seq, text}], newest}`: lines numbered above `N` from the in-memory buffer (the last 2000) |
 | `POST /control/open/{logs,settings,browser}` | Opens the log folder, the settings file, or the public dashboard in the default browser (with `explorer.exe`, `open` or `xdg-open`); 204 |
 | `POST /control/alerts/test` | Sends a synthetic test alert through the Windows tray and/or configured webhook (optional JSON overrides for unsaved form fields); 200 `{message}`, 400 invalid/no channels, 502 upstream webhook failure |
+| `GET /control/update` | Current `UpdateSnapshot` (phase, current/latest version, release info, progress, staged binary metadata, install eligibility, preferences, error) |
+| `POST /control/update/check` | Triggers a manual GitHub Releases check (deduplicated if already busy); 200 `UpdateSnapshot` |
+| `POST /control/update/download` | Starts streaming and verifying `SHA256SUMS.txt` and `vigil.exe` in the background; 200 `UpdateSnapshot`, 409 if no update is available |
+| `POST /control/update/cancel` | Aborts an active download and cleans up its `.part` file; 200 `UpdateSnapshot` |
+| `POST /control/update/install` | Re-verifies the staged executable, performs an atomic `.new`/`.old` swap with rollback on error, relaunches with `--post-update-wait-pid`, and sends `Command::Quit`; 200 `UpdateSnapshot`, 409 if not ready or ineligible |
+| `PUT /control/update/prefs` | Updates `check_on_launch` and/or `skip_version` (JSON `null` clears) and persists them to `window.json`; 200 `UpdateSnapshot` |
+| `POST /control/update/open-folder` | Opens the staged update folder in the OS file manager (for read-only directories or Cargo checkouts); 204, 409 if nothing is staged |
 | `POST /control/quit` | 202, then Vigil stops |
 
 Errors are `{"error": "..."}`, a sentence fit to show:
@@ -821,7 +840,10 @@ renderer, with no WebView2, no GPU and no windowing library.
   `watch` channel beside the JSON cache. A task on the runtime thread,
   spawned through `compact::Feed` and aborted when the window closes, posts
   the window `WM_READINGS` per reading, and the window reads the snapshot
-  itself. Service checks run on the runtime thread through the shared
+  itself. A second watch forwarder relays `UpdateManager` changes
+  (`WM_UPDATE`) to drive a slim top update banner (hidden in HUD mode and
+  suppressed when a version is skipped) whose click opens Settings → About.
+  Service checks run on the runtime thread through the shared
   `Arc<ProbeRunner>` (15 s TTL single-flight cache, reading the settings file
   on the blocking pool), at once on opening and then every 30 seconds, and
   come back over a channel and `WM_SERVICES`. The layout's buttons post
@@ -963,7 +985,13 @@ jobs; without one the tray opens the settings file instead.
 
 - **One way in.** `Panel` ([control.rs](../src/server/control.rs)) is what
   Settings shows and changes: status, `change`, `server`, `open`,
-  `test_alert`, `quit`.
+  `test_alert`, update operations (`update_status`, `check_updates`,
+  `start_update_download`, `cancel_update_download`, `install_update`,
+  `set_update_prefs`, `open_update_folder`), and `quit`. The Settings window
+  also subscribes to `UpdateManager` over `WM_UPDATE_CHANGED` so live download
+  progress and state transitions repaint immediately on the About tab (with a
+  violet dot on the About tab label whenever an unskipped update is ready or
+  available).
   The window calls it directly; the `/control` routes are thin wrappers
   around the same calls. So a change is validated, applied and saved the
   same way whichever asked for it. As it opens, the window reads
@@ -1037,7 +1065,8 @@ Windows; under systemd, the `HOME` of the unit's `User=`):
 | File | Holds |
 |---|---|
 | `~/.vigil/settings.json` | the settings below |
-| `~/.vigil/window.json` | Windows: where the windows (including HUD strip) were, the private listener's port, the compact window's theme, live mode, always-on-top pin and HUD mode, plus tray meter and global hotkey preferences |
+| `~/.vigil/window.json` | Windows (and updater prefs on every platform): where the windows (including HUD strip) were, the private listener's port, the compact window's theme, live mode, always-on-top pin, HUD mode and expanded panel states, tray meter and global hotkey preferences, and updater preferences (`no_update_check`, `skipped_update`) |
+| `~/.vigil/updates/` | Verified staged update downloads (`v<version>/vigil.exe`) and temporary `.part` staging files; pruned automatically on startup once superseded |
 | `~/.vigil-logs/app.log` | the log |
 | `%LOCALAPPDATA%\Vigil\WebView2` | Windows, builds with the full dashboard's window, once it has been opened: that window's WebView2 profile (its cache, and the page's `localStorage`, kept per origin: the theme and the live/static mode) |
 
@@ -1132,6 +1161,8 @@ can't read counts as empty.
 | `processes_all` | `true` while the compact window's Top Processes panel is expanded to View all (written only while true) |
 | `tray_meter` | `true` when the opt-in 8-step CPU/RAM tray meter icon is enabled (written only while true) |
 | `hotkey` | canonical global show/hide hotkey chord such as `"Ctrl+Shift+V"` (omitted when empty) |
+| `no_update_check` | `true` when automatic startup GitHub Releases checks are turned off (written only while true) |
+| `skipped_update` | normalised version string (e.g. `"1.3.0"`) skipped for automatic update notices (omitted when unset) |
 
 A place is `{x, y, width, height, maximized}`: the window's restored
 rectangle in the pixels of Win32's `WINDOWPLACEMENT`, given back with
@@ -1173,6 +1204,8 @@ in place of the settings' level, and the switch then decides only whether
 | `VIGIL_SKIP_WEB_BUILD` | build.rs | Set to anything: no npm; the existing `web/dist` is embedded, and the build fails if `web/dist/index.html` is missing |
 | `SOURCE_DATE_EPOCH` | build.rs (Windows targets) | The year in the .exe's copyright line, for reproducible builds |
 | `VIGIL_PREVIEW_DIR` | the compact and Settings tests | A folder, which must already exist, where they save what they draw as PNGs |
+| `VIGIL_DISABLE_STARTUP_UPDATE_CHECK` | `updater::startup_update_check_disabled` | Set to `1`, `true`, `yes` or `on`: skips the automatic 5-second post-launch GitHub Releases check |
+| `VIGIL_UPDATE_URL` | `updater.rs` | Overrides the GitHub Releases API URL (strictly GitHub HTTPS or loopback `http://127.0.0.1` / `http://localhost` for local testing) |
 | `VIGIL_COLLECTOR_URL` | web/vite.config.ts | Where `npm run dev` forwards the API; `http://127.0.0.1:4500` if unset |
 
 The dashboard's own build-time `VITE_*` values (build.rs sets
@@ -1210,7 +1243,8 @@ collector.
 | `supervisor.rs` | every platform | binds real `127.0.0.1` ports: stop and start, moving ports, a taken port leaving the server as it was, a live cap change, a CLI port holding until one is chosen, `run` answering commands; a server that stops by itself ending a run nothing else can end, and not one that stays up; in a searching copy, choosing the configured port or the one in use, and a new address keeping the port found; the same address by another name. It never starts the sampler |
 | `alerts.rs` | every platform | sustained breach timing, recovery hysteresis, cooldowns, top-3 process capture, webhook payload formatting (`generic`, `ntfy`, `discord`, `slack`), probe outage & HTTPS TLS expiry rules (including keeping active TLS alerts open while an expired-cert HTTPS probe is down) |
 | `diagnostics.rs` | every platform | privacy-safe Markdown snapshot rendering (token/webhook redaction, disk filtering/deduplication, failed HTTP status formatting, CPU process fallback) |
-| `server/mod.rs` (`bind_tests` & router tests), `server/auth.rs`, `server/control.rs`, `server/metrics_export.rs`, `server/probes.rs` | every platform | `resolve_addr`, `browsable`, the port search, route-layered public auth and `DELETE /auth` cookie clearing; constant-time token matching, multiple `Cookie` headers, conditional `Secure` attribute, `Cache-Control: no-store`; the `Host` and `Origin` allow-lists; Prometheus 0.0.4 exposition (label escaping, byte formatting, orphan header prevention, duplicate label deduplication, `vigil_probe_latency_seconds`); `ProbeRunner` timeout clamping, single-flight coalescing & leader-cancellation wakeup, `tcp://` & IPv6 probing, and X.509 ASN.1 `Validity.notAfter` DER parsing |
+| `updater.rs` | every platform | SemVer 2.0.0 parsing and ordering, pinned HTTPS and redirect downgrade allowlist, `SHA256SUMS.txt` parsing (BOM/CRLF/GNU `*`/conflicting-entry rejection), install eligibility detection, verified `.new`/`.old` swap and automatic rollback, `.old`/staging cleanup, and end-to-end mock loopback HTTP checks (ETag `304`, rate limits, streaming download, PE + SHA-256 verification and mismatch rejection) |
+| `server/mod.rs` (`bind_tests` & router tests), `server/auth.rs`, `server/control.rs`, `server/metrics_export.rs`, `server/probes.rs` | every platform | `resolve_addr`, `browsable`, the port search, route-layered public auth and `DELETE /auth` cookie clearing; constant-time token matching, multiple `Cookie` headers, conditional `Secure` attribute, `Cache-Control: no-store`; the `Host` and `Origin` allow-lists and `/control/update/*` preference/refusal paths; Prometheus 0.0.4 exposition (label escaping, byte formatting, orphan header prevention, duplicate label deduplication, `vigil_probe_latency_seconds`); `ProbeRunner` timeout clamping, single-flight coalescing & leader-cancellation wakeup, `tcp://` & IPv6 probing, and X.509 ASN.1 `Validity.notAfter` DER parsing |
 | `config.rs`, `log.rs` | every platform | `window.json` from older versions, partial settings, `validate` (HTTP/HTTPS/TCP/IPv6 addresses, cookie-safe `api_token`, thresholds and alerts), `is_web_address`, `is_probe_address`, `Debug` secret redaction, `merged`, the BOM, `peek_settings` never writing, each settings problem logged once; the log file written only while logging is on, the log buffer's numbering, the level directive |
 | `snapshot.rs` | every platform | the wire format: temperature 0, `gpu` null, `disks` and `io`, when `processes_by_gpu` and process `gpu` appear |
 | `metrics/` | every platform, except as noted | `temp_parse` (including corrupt-header overflow bounds), `gpu_counters` (multi-GPU ordering and counter sums), `gpu_nvidia_linux` (PCI display filter, bus ID normalisation, temperature plausibility), `smbios`, `mem` (swap conversions), `pressure` (`/proc/pressure` parser), `battery` (Windows status mapping and Linux sysfs/UPS/signed-current parsing), `disk` (block device stripping, hwmon & Windows temperature descriptor parsing; one volume-counter test on Windows only), CPU brand tidying, per-core sanitisation and Unix temperature plausibility, uptime wording, `without_marks`, GPU memory, process list tie-breaking and GPU ordering, network aggregate + per-adapter rates and link speeds; `gpu_linux` multi-GPU tests over a made-up `/sys/class/drm`, on Linux only; on Windows, `gpu_windows` smoke, TDR recovery and memory-counter retry tests, and `temp_windows` WMI naming and empty-namespace fallback |

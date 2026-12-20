@@ -101,10 +101,12 @@ enum Ask {
     /// The gear was pressed: open Settings, which is a window of its own
     /// (``settings/``).
     Settings,
+    /// An update pill was pressed: open Settings straight on the About / Updates tab.
+    Updates,
 }
 
 impl Ask {
-    const ALL: [Ask; 9] = [
+    const ALL: [Ask; 10] = [
         Ask::State,
         Ask::Minimize,
         Ask::Maximize,
@@ -114,6 +116,7 @@ impl Ask {
         Ask::ResizeTopLeft,
         Ask::ResizeTopRight,
         Ask::Settings,
+        Ask::Updates,
     ];
 
     /// The word the page sends for it.
@@ -128,6 +131,7 @@ impl Ask {
             Ask::ResizeTopLeft => "resize:top-left",
             Ask::ResizeTopRight => "resize:top-right",
             Ask::Settings => "settings",
+            Ask::Updates => "updates",
         }
     }
 
@@ -351,6 +355,7 @@ unsafe fn page_asked(hwnd: HWND, ask: Ask) {
             Ask::ResizeTopLeft => begin_move_or_size(hwnd, HTTOPLEFT),
             Ask::ResizeTopRight => begin_move_or_size(hwnd, HTTOPRIGHT),
             Ask::Settings => crate::tray::open_settings(),
+            Ask::Updates => crate::tray::open_updates(false),
         }
     }
 }

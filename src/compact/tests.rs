@@ -714,3 +714,53 @@ fn expanded_services_and_processes_emit_host_callbacks_and_restore() {
     restored.paint();
     assert!(restored.ui.get_services_open());
 }
+
+#[test]
+fn update_banner_renders_in_compact_mode_and_opens_updates() {
+    use crate::native::ui::Host;
+    use crate::updater::{InstallEligibility, UpdateManager, UpdatePhase, UpdateReleaseInfo};
+    use std::cell::Cell;
+    use std::path::PathBuf;
+
+    let mgr = UpdateManager::for_tests();
+    let release = UpdateReleaseInfo {
+        version: "1.3.0".into(),
+        tag_name: "v1.3.0".into(),
+        name: "Vigil v1.3.0".into(),
+        body: "Release notes".into(),
+        html_url: "https://github.com/versyxdigital/vigil/releases/tag/v1.3.0".into(),
+        published_at: Some("2026-12-20T17:08:44Z".into()),
+        asset_name: "vigil.exe".into(),
+        asset_size: 16 * 1024 * 1024,
+        asset_download_url:
+            "https://github.com/versyxdigital/vigil/releases/download/v1.3.0/vigil.exe".into(),
+        checksums_download_url:
+            "https://github.com/versyxdigital/vigil/releases/download/v1.3.0/SHA256SUMS.txt".into(),
+    };
+    mgr.set_test_state(
+        UpdatePhase::Available,
+        Some(release),
+        None,
+        None,
+        None,
+        InstallEligibility::Supported {
+            exe_path: PathBuf::from(r"C:\Apps\Vigil\vigil.exe"),
+        },
+    );
+
+    let mut shown = Shown::new(420, 666, 1.0, true);
+    let opened = Rc::new(Cell::new(false));
+    shown.ui.global::<Host>().on_open_updates({
+        let opened = opened.clone();
+        move || opened.set(true)
+    });
+    view::show_update(&shown.ui, &mgr.snapshot());
+    shown.paint();
+    shown.save("compact-update-banner");
+    assert_eq!(shown.ui.get_update_banner_text(), "Update v1.3.0 available");
+    assert_eq!(shown.ui.get_update_banner_action(), "Review");
+
+    // Click inside the 28 px top banner right under the 33 px title bar.
+    shown.click(200.0, 55.0);
+    assert!(opened.get());
+}

@@ -84,7 +84,7 @@ talks to whichever listener served it and has no API URL settings.
 |---|---|---|---|
 | `app.name` | `VITE_APP_NAME` | `Vigil` | Navbar eyebrow, the footer's "Powered by" link, the tab title suffix (`Host Overview \| Vigil`) |
 | `app.title` | `VITE_APP_TITLE` | `System Monitor` | Navbar title |
-| `app.version` | `VITE_APP_VERSION` (set by `build.rs` to the crate version), else `APP_VERSION` in `version.ts` | `1.2.1` | Footer pill `v…` |
+| `app.version` | `VITE_APP_VERSION` (set by `build.rs` to the crate version), else `APP_VERSION` in `version.ts` | `1.3.0` | Footer pill `v…` |
 | `app.deployment` | `VITE_DEPLOY_REGION`, `VITE_DEPLOY_INSTANCE` | empty | One navbar chip `REGION · INSTANCE` (upper-cased, hidden in the compact layout), and a footer pill each |
 | `api.connectionType` | `VITE_CONNECTION_TYPE` | `websocket` | The mode of a browser's first visit to that origin only (see [Stores](#stores)) |
 | `api.urls` | origin | — | `http`, `worker` (`/worker`), `websocket` (`ws(s)://…/connect`) |
@@ -93,7 +93,7 @@ talks to whichever listener served it and has no API URL settings.
 
 In the full dashboard's window the navbar's brand is the logo alone
 (`PageHeader` is left out), so neither name nor title appears there.
-Under `npm run dev` the footer shows `1.2.1` unless `VITE_APP_VERSION` is
+Under `npm run dev` the footer shows `1.3.0` unless `VITE_APP_VERSION` is
 set.
 
 ## Routing
@@ -504,6 +504,7 @@ browser. The other side is [window.rs](../src/window.rs).
 | `drag` | A press on an empty part of the bar | Starts a move, as a title bar would (`HTCAPTION`) |
 | `resize:top`, `resize:top-left`, `resize:top-right` | The 4 px top edge and 10 px top corners, while not maximised | Starts a resize (`HTTOP`, `HTTOPLEFT`, `HTTOPRIGHT`) |
 | `settings` | The gear | Opens the native Settings window |
+| `updates` | The navbar update chip (when an unskipped release is available, downloading or ready) | Opens the native Settings window straight to About / Updates |
 | `theme:dark`, `theme:light` | The theme switch | The compact window and Settings follow; the choice is saved in `window.json` |
 
 | Window to page | When | The page |
@@ -552,13 +553,23 @@ collector's count goes backwards, at most `MAX_LOG_LINES` = 2000, as the
 collector keeps), `open("logs" | "settings" | "browser")` (the folder
 that holds `app.log`, behind the Logs section's "Open log folder"; the
 settings file; the dashboard in the default browser), `testAlert(payload?)`
-(`POST /control/alerts/test`) and `quit()`.
+(`POST /control/alerts/test`), the updater actions (`refreshUpdate()`,
+`checkUpdates()`, `downloadUpdate()`, `cancelUpdate()`, `installUpdate()`,
+`setUpdatePrefs(payload)`, `openUpdateFolder()`, plus `hasActionableUpdate`
+getter that suppresses skipped versions), and `quit()`. `SiteNavbar.vue`
+refreshes update state once when `control.available` turns true (with one
+7 s follow-up after the collector's 5 s startup check) and shows a compact
+update chip beside the Settings button whenever an unskipped update is
+available, downloading or ready.
 
-**The page.** Seven sections: Server, Connections, Logs, Thresholds, Alerts
-& Notifications, Service checks, About. It polls status and logs every 2 s
-(`POLL_MS`), skipped while the page is hidden, and shows a banner when Vigil
-stops answering; if the initial load failed, the poll retries loading
-settings and filling the forms once Vigil answers again. Each form
+**The page.** Eight sections: Server, Connections, Logs, Thresholds, Alerts
+& Notifications, Service checks, About, and Updates (`#updates`, shown when
+`/control/update` answers). It polls status, logs and update state every 2 s
+(`POLL_MS`), skipped while the page is hidden, and polls `/control/update`
+every 300 ms strictly while an update check, download or install is active;
+it shows a banner when Vigil stops answering, and if the initial load failed,
+the poll retries loading settings and filling the forms once Vigil answers
+again. Each form
 is compared with the running status (Server) or the saved settings (the
 rest), and only changed keys are sent. Validation mirrors the collector's
 `validate` (port 1–65535, optional `api_token` cookie-safe printable ASCII
@@ -592,7 +603,8 @@ the back-off, failed `/system` and `POST /worker` calls, malformed
 non-object frames, the quiet-feed watchdog, switching modes, stopping,
 answers for an earlier try; auth: status check, `AuthGate` sign-in without
 corrupting `loading.loaded`, `POST`/`DELETE /auth`, error handling; control:
-detect deduplication and retry on transient errors, save, errors, logs;
+detect deduplication and retry on transient errors, save, errors, logs, and
+all updater actions + skipped-version suppression;
 theme: default, toggle, IPC, no echo; loading), `useCompactLayout`,
 `useProbes` (visibility pause/resume, 401 auth locking, unmount abort),
 `useEvents` (poll cadence, skew alignment, auth pause), the utilities
@@ -601,7 +613,8 @@ URL sanitisation, `hardware`, `format-size`, `format-rate`, `chart-window`),
 the live charts' readout arrows and unmount/intro lifecycle
 (`NetworkTrafficChart`, `DiskIoChart`, `RealtimeLineChart`, `BarChart`,
 `PieChart`), `SettingsView` (initial-load recovery, `WARN` normalisation,
-log scroll follow, stable check row keys, `api_token` & `tcp://` validation),
+log scroll follow, stable check row keys, `api_token` & `tcp://` validation,
+and the Updates card across available, downloading, ready and error states),
 and the components `CompactProcesses`, `CompactServices`, `CpuDetail`, `GpuDetail`,
 `UsageDetail`, `PlatformDetail`, `DiskList`, `StatCard`, `DataTable` (first order,
 column sort direction, a sort kept through new data, optional-key column

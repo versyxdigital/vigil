@@ -45,7 +45,16 @@ const DEFAULT_ALERTS: AlertSettings = {
   webhook_format: "auto",
 };
 
-type Section = "server" | "auth" | "connections" | "logs" | "checks" | "thresholds" | "alerts" | "about";
+type Section =
+  | "server"
+  | "auth"
+  | "connections"
+  | "logs"
+  | "checks"
+  | "thresholds"
+  | "alerts"
+  | "about"
+  | "updates";
 type Note = { kind: "ok" | "error"; text: string };
 
 const notes = reactive<Partial<Record<Section, Note>>>({});
@@ -636,14 +645,177 @@ async function quit() {
   confirmingQuit.value = false;
 }
 
+/* ---------- Updates ---------- */
+
+const update = computed(() => control.update);
+const updateRelease = computed(() => update.value?.release ?? null);
+const updateBusy = computed(() => {
+  const p = update.value?.phase;
+  return p === "checking" || p === "downloading" || p === "installing";
+});
+const updateCanInstall = computed(() => update.value?.eligibility === "supported");
+
+function formatUpdateBytes(bytes: number): string {
+  if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KiB`;
+  return `${bytes} B`;
+}
+
+function formatReleaseDate(iso?: string): string | null {
+  if (!iso) return null;
+  const date = iso.trim().split("T")[0];
+  return /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : null;
+}
+
+function shortSha256(hex: string): string {
+  const clean = hex.trim();
+  return clean.length >= 16 ? `${clean.slice(0, 8)}…${clean.slice(-6)}` : clean;
+}
+
+const updatePill = computed<{ label: string; cls: string }>(() => {
+  const u = update.value;
+  if (!u || u.phase === "idle") return { label: "Idle", cls: "state-off" };
+  switch (u.phase) {
+    case "checking":
+      return { label: "Checking", cls: "state-off" };
+    case "up_to_date":
+      return { label: "Up to date", cls: "state-on" };
+    case "available":
+      return {
+        label: u.release ? `v${u.release.version} available` : "Available",
+        cls: "state-accent",
+      };
+    case "downloading":
+      return { label: "Downloading", cls: "state-accent" };
+    case "ready":
+      return { label: "Ready", cls: "state-on" };
+    case "installing":
+      return { label: "Installing", cls: "state-accent" };
+    case "error":
+      return { label: "Error", cls: "state-failed" };
+  }
+});
+
+const updateMetaText = computed(() => {
+  const parts: string[] = [];
+  const rel = updateRelease.value;
+  const date = formatReleaseDate(rel?.published_at);
+  if (date) parts.push(date);
+  const size = rel?.asset_size || update.value?.staged?.size_bytes || 0;
+  if (size > 0) parts.push(formatUpdateBytes(size));
+  return parts.join(" · ");
+});
+
+const updateStageLabel = computed(() => {
+  const stage = update.value?.progress?.stage;
+  switch (stage) {
+    case "fetching_checksums":
+      return "Fetching SHA256SUMS.txt…";
+    case "downloading_binary":
+      return "Downloading vigil.exe…";
+    case "verifying_checksum":
+      return "Verifying Windows PE header & SHA-256…";
+    case "ready_to_install":
+      return "Finalising verified executable…";
+    default:
+      return "Preparing download…";
+  }
+});
+
+const updateProgressPct = computed(() => {
+  const p = update.value?.progress;
+  if (!p) return 5;
+  if (p.stage === "fetching_checksums") return 6;
+  if (p.stage === "verifying_checksum" || p.stage === "ready_to_install") return 100;
+  if (p.total_bytes && p.total_bytes > 0) {
+    return Math.min(100, Math.max(0, Math.round((p.downloaded_bytes / p.total_bytes) * 100)));
+  }
+  return 25;
+});
+
+const updateProgressLabel = computed(() => {
+  const p = update.value?.progress;
+  if (!p) return "Preparing download…";
+  if (p.total_bytes && p.total_bytes > 0) {
+    return `${formatUpdateBytes(p.downloaded_bytes)} / ${formatUpdateBytes(p.total_bytes)} (${updateProgressPct.value}%)`;
+  }
+  if (p.downloaded_bytes > 0) return `${formatUpdateBytes(p.downloaded_bytes)} downloaded`;
+  return "Preparing download…";
+});
+
+const updatePublishingNote = computed(() => {
+  const u = update.value;
+  if (!u || u.phase !== "up_to_date" || !u.latest_version) return "";
+  if (u.latest_version !== u.current_version) {
+    return `Tag v${u.latest_version} exists on GitHub, but vigil.exe and SHA256SUMS.txt are still being published.`;
+  }
+  return "";
+});
+
+const updateEligibilityNotice = computed(() => {
+  const u = update.value;
+  if (!u || (u.phase !== "available" && u.phase !== "ready")) return "";
+  switch (u.eligibility) {
+    case "cargo_checkout":
+      return "Running from a Cargo development build: updates download and verify cleanly, then open the folder for manual replacement.";
+    case "read_only_directory":
+      return "Vigil's folder is read-only: updates download and verify cleanly, then open the folder so you can copy vigil.exe in place.";
+    case "unsupported_platform":
+      return "In-place self-updating is only available on Windows; open GitHub Releases to download builds for this platform.";
+    default:
+      return "";
+  }
+});
+
+function checkUpdatesNow() {
+  return run("updates", "", () => control.checkUpdates());
+}
+
+function downloadUpdateNow() {
+  return run("updates", "", () => control.downloadUpdate());
+}
+
+function cancelUpdateNow() {
+  return run("updates", "", () => control.cancelUpdate());
+}
+
+async function installUpdateNow() {
+  await run("updates", "", () => control.installUpdate());
+  if (!notes.updates) lost.value = true;
+}
+
+function skipAvailableUpdate() {
+  const ver = updateRelease.value?.version;
+  if (!ver) return;
+  return run("updates", `Skipped automatic notices for v${ver}.`, () =>
+    control.setUpdatePrefs({ skip_version: ver }),
+  );
+}
+
+function toggleCheckOnLaunch(event: Event) {
+  const checked = (event.target as HTMLInputElement).checked;
+  return run("updates", "", () => control.setUpdatePrefs({ check_on_launch: checked }));
+}
+
+function openUpdateFolderNow() {
+  return run("updates", "", () => control.openUpdateFolder());
+}
+
 /* ---------- Keeping up to date ---------- */
 
 let timer: number | undefined;
+let fastUpdateTimer: number | undefined;
 let polling = false;
 let unmounted = false;
 
 async function loadInitial() {
-  await Promise.all([control.refreshStatus(), control.loadSettings(), control.pollLogs()]);
+  void control.refreshUpdate().catch(() => {});
+  await Promise.all([
+    control.refreshStatus(),
+    control.loadSettings(),
+    control.pollLogs(),
+  ]);
   if (unmounted) return;
   fillServerForm();
   fillAuthForm();
@@ -663,7 +835,11 @@ async function poll() {
     if (!ready.value) {
       await loadInitial();
     } else {
-      await Promise.all([control.refreshStatus(), control.pollLogs()]);
+      await Promise.all([
+        control.refreshStatus(),
+        control.pollLogs(),
+        control.refreshUpdate().catch(() => {}),
+      ]);
       if (!unmounted) lost.value = false;
     }
   } catch {
@@ -672,6 +848,22 @@ async function poll() {
     polling = false;
   }
 }
+
+watch(
+  updateBusy,
+  (active) => {
+    window.clearInterval(fastUpdateTimer);
+    fastUpdateTimer = undefined;
+    if (active && !unmounted) {
+      fastUpdateTimer = window.setInterval(() => {
+        if (!document.hidden && !unmounted) {
+          control.refreshUpdate().catch(() => {});
+        }
+      }, 300);
+    }
+  },
+  { immediate: true },
+);
 
 onMounted(async () => {
   polling = true;
@@ -688,6 +880,7 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   unmounted = true;
   window.clearInterval(timer);
+  window.clearInterval(fastUpdateTimer);
   Object.values(noteTimers).forEach((t) => window.clearTimeout(t));
 });
 
@@ -1725,6 +1918,248 @@ watch(
           </div>
         </div>
       </section>
+
+      <!-- Updates -->
+      <section v-if="update" id="updates" class="page-section">
+        <div class="row g-2">
+          <div class="col-12 d-flex">
+            <div class="card panel-card flex-fill">
+              <SectionHeader
+                title="Updates"
+                subtitle="Check GitHub Releases, verify SHA-256 and update Vigil"
+                icon="fa-solid fa-download"
+              >
+                <template #right>
+                  <span class="state-pill" :class="updatePill.cls">
+                    <span class="state-dot"></span>
+                    {{ updatePill.label }}
+                  </span>
+                </template>
+              </SectionHeader>
+              <div class="panel-body update-body">
+                <div class="update-top-row">
+                  <label class="s-switch">
+                    <input
+                      type="checkbox"
+                      class="form-check-input"
+                      :checked="update.check_on_launch"
+                      :disabled="update.phase === 'installing'"
+                      @change="toggleCheckOnLaunch"
+                    />
+                    <span>Check for updates on launch</span>
+                  </label>
+                  <a
+                    class="update-link mono"
+                    :href="update.releases_url"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >
+                    GitHub Releases
+                    <font-awesome-icon icon="fa-solid fa-up-right-from-square" />
+                  </a>
+                </div>
+
+                <!-- Idle / Up to date -->
+                <template v-if="update.phase === 'idle' || update.phase === 'up_to_date'">
+                  <div class="summary-text">
+                    <template v-if="update.phase === 'up_to_date'">
+                      Vigil <span class="mono">v{{ update.current_version }}</span> is up to date with the latest stable release.
+                    </template>
+                    <template v-else>
+                      Currently running <span class="mono">v{{ update.current_version }}</span>. Checks <span class="mono">versyxdigital/vigil</span> on GitHub Releases.
+                    </template>
+                  </div>
+                  <div v-if="updatePublishingNote" class="update-notice" role="status">
+                    {{ updatePublishingNote }}
+                  </div>
+                  <div class="s-actions">
+                    <button
+                      type="button"
+                      class="s-btn"
+                      :disabled="busy.updates"
+                      @click="checkUpdatesNow"
+                    >
+                      <font-awesome-icon icon="fa-solid fa-arrow-rotate-right" />
+                      {{ update.phase === "up_to_date" ? "Check again" : "Check for updates" }}
+                    </button>
+                  </div>
+                </template>
+
+                <!-- Checking -->
+                <template v-else-if="update.phase === 'checking'">
+                  <div class="update-stage-row" role="status">
+                    <font-awesome-icon icon="fa-solid fa-circle-notch" spin />
+                    <span>Checking GitHub Releases for updates…</span>
+                    <span class="mono update-muted">versyxdigital/vigil</span>
+                  </div>
+                </template>
+
+                <!-- Available -->
+                <template v-else-if="update.phase === 'available' && updateRelease">
+                  <div class="update-version-row">
+                    <div class="update-version-pair">
+                      <span class="mono update-muted">v{{ update.current_version }}</span>
+                      <span class="update-arrow" aria-hidden="true">→</span>
+                      <span class="update-version-badge mono">v{{ updateRelease.version }}</span>
+                    </div>
+                    <span v-if="updateMetaText" class="mono update-muted">{{ updateMetaText }}</span>
+                  </div>
+                  <div v-if="updateRelease.body.trim()" class="update-notes" tabindex="0">
+                    {{ updateRelease.body.trim() }}
+                  </div>
+                  <div v-if="updateEligibilityNotice" class="update-notice" role="status">
+                    {{ updateEligibilityNotice }}
+                  </div>
+                  <div class="s-actions">
+                    <button
+                      type="button"
+                      class="s-btn s-btn-primary"
+                      :disabled="busy.updates"
+                      @click="downloadUpdateNow"
+                    >
+                      <font-awesome-icon icon="fa-solid fa-download" />
+                      {{ updateCanInstall ? "Download & update" : "Download & verify" }}
+                    </button>
+                    <button
+                      type="button"
+                      class="s-btn s-btn-quiet"
+                      :disabled="busy.updates"
+                      @click="skipAvailableUpdate"
+                    >
+                      Skip v{{ updateRelease.version }}
+                    </button>
+                    <span
+                      v-if="notes.updates"
+                      class="s-note"
+                      :class="`s-note-${notes.updates.kind}`"
+                      role="status"
+                    >
+                      {{ notes.updates.text }}
+                    </span>
+                  </div>
+                </template>
+
+                <!-- Downloading -->
+                <template v-else-if="update.phase === 'downloading'">
+                  <div class="update-version-row">
+                    <div class="update-stage-row" role="status">
+                      <font-awesome-icon icon="fa-solid fa-circle-notch" spin />
+                      <span>{{ updateStageLabel }}</span>
+                    </div>
+                    <span v-if="updateRelease" class="mono update-version-badge">
+                      v{{ updateRelease.version }}
+                    </span>
+                  </div>
+                  <div
+                    class="update-progress-track"
+                    role="progressbar"
+                    aria-label="Update download progress"
+                    aria-valuemin="0"
+                    aria-valuemax="100"
+                    :aria-valuenow="updateProgressPct"
+                  >
+                    <div
+                      class="update-progress-fill"
+                      :style="{ width: `${updateProgressPct}%` }"
+                    ></div>
+                  </div>
+                  <div class="update-version-row mono update-muted">
+                    <span>{{ updateRelease?.asset_name || "vigil.exe" }}</span>
+                    <span>{{ updateProgressLabel }}</span>
+                  </div>
+                  <div class="field-help">
+                    Verifying Windows PE header and SHA-256 against GitHub Releases. Nothing restarts until you confirm.
+                  </div>
+                  <div class="s-actions">
+                    <button
+                      type="button"
+                      class="s-btn s-btn-quiet"
+                      :disabled="busy.updates"
+                      @click="cancelUpdateNow"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </template>
+
+                <!-- Ready -->
+                <template v-else-if="update.phase === 'ready' && update.staged">
+                  <div class="update-ready-box" role="status">
+                    <div class="update-ready-title">
+                      <font-awesome-icon icon="fa-solid fa-circle-check" />
+                      <span>Vigil v{{ update.staged.version }} verified and ready</span>
+                    </div>
+                    <div class="mono update-muted">
+                      sha256: {{ shortSha256(update.staged.sha256_hex) }}
+                      <template v-if="updateMetaText"> · {{ updateMetaText }}</template>
+                    </div>
+                  </div>
+                  <div v-if="updateEligibilityNotice" class="update-notice" role="status">
+                    {{ updateEligibilityNotice }}
+                  </div>
+                  <div class="s-actions">
+                    <button
+                      v-if="updateCanInstall"
+                      type="button"
+                      class="s-btn s-btn-primary"
+                      :disabled="busy.updates"
+                      @click="installUpdateNow"
+                    >
+                      <font-awesome-icon icon="fa-solid fa-download" /> Install &amp; restart
+                    </button>
+                    <button
+                      v-else
+                      type="button"
+                      class="s-btn s-btn-primary"
+                      :disabled="busy.updates"
+                      @click="openUpdateFolderNow"
+                    >
+                      <font-awesome-icon icon="fa-solid fa-folder-open" /> Open folder
+                    </button>
+                  </div>
+                </template>
+
+                <!-- Installing -->
+                <template v-else-if="update.phase === 'installing'">
+                  <div class="update-stage-row" role="status">
+                    <font-awesome-icon icon="fa-solid fa-circle-notch" spin />
+                    <span>Replacing vigil.exe and restarting Vigil…</span>
+                  </div>
+                  <div class="field-help">
+                    Vigil will close briefly and relaunch automatically.
+                  </div>
+                </template>
+
+                <!-- Error -->
+                <template v-else-if="update.phase === 'error'">
+                  <div class="update-error-box" role="alert">
+                    {{ update.error || "Update failed." }}
+                  </div>
+                  <div class="s-actions">
+                    <button
+                      type="button"
+                      class="s-btn"
+                      :disabled="busy.updates"
+                      @click="checkUpdatesNow"
+                    >
+                      <font-awesome-icon icon="fa-solid fa-arrow-rotate-right" /> Try again
+                    </button>
+                    <button
+                      v-if="updateRelease"
+                      type="button"
+                      class="s-btn s-btn-quiet"
+                      :disabled="busy.updates"
+                      @click="downloadUpdateNow"
+                    >
+                      <font-awesome-icon icon="fa-solid fa-download" /> Retry download
+                    </button>
+                  </div>
+                </template>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
     </template>
   </div>
 </template>
@@ -2151,6 +2586,110 @@ code {
   border-radius: 8px;
   border: 1px solid color-mix(in srgb, var(--s-crit) 40%, transparent);
   background: color-mix(in srgb, var(--s-crit) 8%, transparent);
+}
+
+/* ---------- Updates ---------- */
+.state-accent {
+  color: var(--s-accent);
+  background: color-mix(in srgb, var(--s-accent) 14%, transparent);
+}
+.update-body {
+  display: flex;
+  flex-direction: column;
+  gap: 0.7rem;
+}
+.update-top-row,
+.update-version-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+}
+.update-version-pair,
+.update-stage-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+.update-version-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.12rem 0.45rem;
+  border-radius: 5px;
+  font-size: var(--fs-caption);
+  font-weight: 600;
+  color: var(--s-accent);
+  background: color-mix(in srgb, var(--s-accent) 15%, transparent);
+  border: 1px solid color-mix(in srgb, var(--s-accent) 42%, transparent);
+}
+.update-arrow { color: var(--s-muted); }
+.update-muted { color: var(--s-muted); font-size: var(--fs-caption); }
+.update-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: var(--fs-caption);
+  color: var(--s-accent);
+  text-decoration: none;
+}
+.update-link:hover { text-decoration: underline; }
+.update-notes {
+  max-height: 11rem;
+  overflow-y: auto;
+  padding: 0.65rem 0.75rem;
+  border-radius: 7px;
+  border: 1px solid var(--s-border);
+  background: var(--s-input);
+  font-size: var(--fs-caption);
+  color: var(--s-text-2);
+  white-space: pre-wrap;
+  line-height: 1.45;
+}
+.update-notice {
+  padding: 0.55rem 0.7rem;
+  border-radius: 7px;
+  border: 1px solid color-mix(in srgb, var(--s-warn) 40%, transparent);
+  background: color-mix(in srgb, var(--s-warn) 10%, transparent);
+  font-size: var(--fs-caption);
+  color: var(--s-text-2);
+}
+.update-progress-track {
+  width: 100%;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--s-rule);
+  overflow: hidden;
+}
+.update-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent-primary, var(--s-accent));
+  transition: width 0.2s ease;
+}
+.update-ready-box {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  padding: 0.65rem 0.75rem;
+  border-radius: 7px;
+  border: 1px solid color-mix(in srgb, var(--s-ok) 40%, transparent);
+  background: color-mix(in srgb, var(--s-ok) 10%, transparent);
+}
+.update-ready-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-weight: 600;
+  color: var(--s-ok);
+}
+.update-error-box {
+  padding: 0.65rem 0.75rem;
+  border-radius: 7px;
+  border: 1px solid color-mix(in srgb, var(--s-crit) 40%, transparent);
+  background: color-mix(in srgb, var(--s-crit) 9%, transparent);
+  font-size: var(--fs-caption);
+  color: var(--s-text);
 }
 
 @media (max-width: 575.98px) {

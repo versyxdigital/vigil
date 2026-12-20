@@ -78,9 +78,11 @@ What Vigil watches:
 How you see it:
 
 - **On Windows, a desktop app**: a tray icon with a live telemetry hover
-  tooltip, opt-in CPU/RAM meter icon, Start with Windows, and global show/hide
-  hotkey; the compact [Vigil window](#the-vigil-window) (with always-on-top pin
-  and slim 36 px horizontal HUD strip mode) and a Settings window drawn with
+  tooltip, opt-in CPU/RAM meter icon, Start with Windows, global show/hide
+  hotkey, and built-in GitHub Releases updater (automatic launch check, live
+  progress, SHA-256 + Windows PE verification, and atomic in-place restart);
+  the compact [Vigil window](#the-vigil-window) (with always-on-top pin and
+  slim 36 px horizontal HUD strip mode) and a Settings window drawn with
   Slint and no browser; plus the full dashboard in its own WebView2 window.
 - **The web dashboard**, built into the binary: stat cards, gauges, live
   charts of network, disk I/O, CPU and memory, the service checks, the
@@ -289,6 +291,15 @@ compact dashboard. Right-click it for a menu:
   8-step CPU and memory bar icon that redraws only when utilisation shifts
   buckets), and a **Global hotkey** (`Off`, `Ctrl+Shift+V`, `Ctrl+Alt+V`, or
   `Alt+Shift+V`) that toggles the Vigil window from any app.
+- **Check for updates…** (changing to **Update available (vX.Y.Z)** or
+  **Install update (vX.Y.Z)** once a newer release is found or verified) opens
+  Settings → **About**, where Vigil checks `versyxdigital/vigil` on GitHub
+  Releases, displays release notes and download progress, verifies both the
+  Windows PE header and `SHA256SUMS.txt` SHA-256 digest, and atomically
+  replaces and relaunches `vigil.exe` (or opens the verified download folder
+  when running from a read-only folder or Cargo checkout). Automatic launch
+  checks run once 5 seconds after start and can be toggled in Settings or
+  disabled via `VIGIL_DISABLE_STARTUP_UPDATE_CHECK=1`.
 - Hovering the tray icon shows a live summary of CPU, RAM, and GPU readings
   beside the server URL (throttled to at most every 2 seconds) and any active
   alert count.
