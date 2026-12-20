@@ -143,6 +143,7 @@ fn raise(
         }
         hwnd
     };
+    frame::apply_chrome(hwnd, look.dark);
 
     let asked = Rc::new(RefCell::new(VecDeque::new()));
     let view = View::new(ui, panel.status(), saved, {
@@ -186,6 +187,7 @@ fn raise(
 pub fn theme_changed(dark: bool) {
     if let Some(open) = open() {
         open.view.ui().global::<Theme>().set_dark(dark);
+        frame::apply_chrome(open.shell.hwnd, dark);
     }
 }
 

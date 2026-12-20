@@ -922,8 +922,9 @@ pub enum WindowKind {
 }
 
 /// How the compact window was left: its theme, whether it was following the
-/// readings live, whether it stays above other windows, and whether it is
-/// collapsed to the horizontal HUD strip.
+/// readings live, whether it stays above other windows, whether it is
+/// collapsed to the horizontal HUD strip, and whether its Services and Top
+/// Processes panels were expanded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(dead_code)]
 pub struct WindowLook {
@@ -931,6 +932,8 @@ pub struct WindowLook {
     pub live: bool,
     pub always_on_top: bool,
     pub hud: bool,
+    pub services_open: bool,
+    pub processes_all: bool,
 }
 
 impl Default for WindowLook {
@@ -940,6 +943,8 @@ impl Default for WindowLook {
             live: true,
             always_on_top: false,
             hud: false,
+            services_open: false,
+            processes_all: false,
         }
     }
 }
@@ -981,6 +986,10 @@ struct WindowState {
     always_on_top: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     hud_mode: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    services_open: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    processes_all: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     tray_meter: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -1068,10 +1077,13 @@ pub fn window_look() -> WindowLook {
         live: !state.paused,
         always_on_top: state.always_on_top,
         hud: state.hud_mode,
+        services_open: state.services_open,
+        processes_all: state.processes_all,
     }
 }
 
-/// Remembers the theme, live state, always-on-top pin, and HUD mode.
+/// Remembers the theme, live state, always-on-top pin, HUD mode, and compact
+/// panel expansion state.
 #[allow(dead_code)]
 pub fn remember_window_look(look: WindowLook) {
     let mut state = window_state();
@@ -1079,11 +1091,15 @@ pub fn remember_window_look(look: WindowLook) {
         || state.paused == look.live
         || state.always_on_top != look.always_on_top
         || state.hud_mode != look.hud
+        || state.services_open != look.services_open
+        || state.processes_all != look.processes_all
     {
         state.light = !look.dark;
         state.paused = !look.live;
         state.always_on_top = look.always_on_top;
         state.hud_mode = look.hud;
+        state.services_open = look.services_open;
+        state.processes_all = look.processes_all;
         remember_window_state(&state);
     }
 }
@@ -1251,6 +1267,8 @@ mod tests {
             settings: Some(settings),
             light: true,
             paused: true,
+            services_open: true,
+            processes_all: true,
             ..WindowState::default()
         };
         let json = serde_json::to_string(&state).unwrap();
@@ -1258,6 +1276,8 @@ mod tests {
         assert_eq!(back.place, None);
         assert_eq!(back.full, Some(full));
         assert_eq!(back.settings, Some(settings));
+        assert!(back.services_open);
+        assert!(back.processes_all);
         assert!(back.light && back.paused);
         // Dark and live are what a file that says nothing means.
         let quiet: WindowState = serde_json::from_str(r#"{"port":1}"#).unwrap();

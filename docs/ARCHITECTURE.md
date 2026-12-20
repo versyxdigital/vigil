@@ -866,6 +866,8 @@ renderer, with no WebView2, no GPU and no windowing library.
   scrolls 48 layout pixels a notch.
 - **The frame** is shared with the other windows
   ([frame.rs](../src/frame.rs)): `WM_NCCALCSIZE` removes the title bar,
+  `apply_chrome` sets DWM immersive dark mode and a subtle theme-matched
+  window border colour (`#1f1f26` dark, `#dcdce2` light),
   `set_topmost` toggles `HWND_TOPMOST`, `track_bounds` enforces minimum size
   and fixed HUD client height (including native side/bottom border insets),
   and `resize_for_mode` transitions cleanly between Compact and HUD placements
@@ -1126,6 +1128,8 @@ can't read counts as empty.
 | `paused` | `true` while the compact window is static (written only while true) |
 | `always_on_top` | `true` while the compact/HUD window is pinned above other windows (written only while true) |
 | `hud_mode` | `true` while the compact window is collapsed into the 36 px HUD strip (written only while true) |
+| `services_open` | `true` while the compact window's Services panel is expanded (written only while true) |
+| `processes_all` | `true` while the compact window's Top Processes panel is expanded to View all (written only while true) |
 | `tray_meter` | `true` when the opt-in 8-step CPU/RAM tray meter icon is enabled (written only while true) |
 | `hotkey` | canonical global show/hide hotkey chord such as `"Ctrl+Shift+V"` (omitted when empty) |
 
@@ -1178,12 +1182,20 @@ The dashboard's own build-time `VITE_*` values (build.rs sets
 ## Tests
 
 `cargo test` runs what the platform compiles; CI
-([ci.yml](../.github/workflows/ci.yml)) runs it on Linux, Windows and
-macOS, with `cargo fmt --check` and clippy (warnings are errors), then
-starts the release binary with `--foreground --port 4599` and checks that
-`/system`, `/network`, `POST /worker`, the page and one asset answer and that
-`/control/status` is 404. The dashboard's tests are in
-[the-dashboard.md](./the-dashboard.md): CI runs its Vitest unit tests, but
+([ci.yml](../.github/workflows/ci.yml)) runs it on `main`, `develop` and
+pull requests across Linux, Windows and macOS, with `cargo fmt --check` and
+clippy (warnings are errors), then starts the release binary with
+`--foreground --port 4599` and checks that `/system`, `/network`,
+`POST /worker`, the page and one asset answer and that `/control/status` is
+404. Release preparation ([release-pr.yml](../.github/workflows/release-pr.yml),
+driven by [bump_version.py](../.github/scripts/bump_version.py)) bumps the
+version on `release/next` and opens or updates a PR from `develop` into
+`main`; merging into `main` triggers [release.yml](../.github/workflows/release.yml),
+which compiles `vigil.exe` on Windows, smoke-tests `/system`, `/network`,
+`/history`, `/events`, `/metrics`, `POST /worker`, the embedded dashboard and
+the `/control/status` 404 boundary, packages `vigil.exe` with
+`SHA256SUMS.txt`, and publishes the GitHub Release. The dashboard's tests are
+in [the-dashboard.md](./the-dashboard.md): CI runs its Vitest unit tests, but
 not its Playwright smoke test (`npm run test:e2e`, in `web/e2e`, Chromium
 only), which answers every API call in the browser and so needs no
 collector.

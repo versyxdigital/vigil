@@ -11,6 +11,9 @@
 //! which is the tray thread.
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Dwm::{
+    DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute,
+};
 use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
 };
@@ -27,6 +30,40 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::config::WindowPlace;
 use crate::tray::load_icon;
+
+/// Subtle DWM window border colours (Win32 ``COLORREF``, ``0x00BBGGRR``) so
+/// Windows 11 frames blend smoothly with Vigil's graphite and light themes
+/// instead of drawing a bright default accent/grey outline.
+const DARK_BORDER_COLORREF: u32 = 0x0026_1f1f; // #1f1f26
+const LIGHT_BORDER_COLORREF: u32 = 0x00e2_dcdc; // #dcdce2
+
+/// Configures DWM immersive dark mode and a subtle outer window border colour
+/// matching ``dark``. Fails silently on older Windows builds that do not
+/// support these attributes.
+pub fn apply_chrome(hwnd: HWND, dark: bool) {
+    let use_dark: i32 = i32::from(dark);
+    let border: u32 = if dark {
+        DARK_BORDER_COLORREF
+    } else {
+        LIGHT_BORDER_COLORREF
+    };
+    // SAFETY: plain DWM attribute writes on this thread's own live window with
+    // exact byte sizes for each attribute's documented value type.
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+            (&raw const use_dark).cast(),
+            std::mem::size_of::<i32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR as u32,
+            (&raw const border).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+    }
+}
 
 /// Pins or unpins a live window above ordinary windows without stealing focus.
 pub fn set_topmost(hwnd: HWND, on: bool) {

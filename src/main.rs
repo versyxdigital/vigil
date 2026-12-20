@@ -138,9 +138,11 @@ async fn main() -> anyhow::Result<()> {
         status: supervisor.status(),
         active_ws: active_ws.clone(),
         max_ws: supervisor.max_ws(),
+        #[cfg(any(windows, test))]
         sampler_json: supervisor.sampler_json(),
         stats: supervisor.sampler_stats(),
         alerts: supervisor.sampler_alerts(),
+        #[cfg(any(windows, test))]
         probes: supervisor.probes(),
         started: Instant::now(),
     };

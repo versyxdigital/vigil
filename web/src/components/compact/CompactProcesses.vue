@@ -11,11 +11,29 @@ import type { ProcessInformation } from "@/interfaces/SystemInformation";
 type SortBy = "cpu" | "gpu" | "mem";
 
 const FEW = 5;
+const STORAGE_KEY = "vigil:compact-processes-all";
+
+function readShowAll(): boolean {
+  try {
+    return window.localStorage.getItem(STORAGE_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
 
 const system = useSystemStore();
 // The order asked for; ``sortBy`` below is the one shown.
 const chosen = ref<SortBy>("cpu");
-const showAll = ref(false);
+const showAll = ref(readShowAll());
+
+function toggleShowAll() {
+  showAll.value = !showAll.value;
+  try {
+    window.localStorage.setItem(STORAGE_KEY, showAll.value ? "1" : "0");
+  } catch {
+    // Storage disabled or unavailable.
+  }
+}
 
 const source = computed(() => (system.live ? system.realtime : system.data));
 
@@ -105,7 +123,7 @@ const canShowMore = computed(() => listed.value.length > FEW);
         type="button"
         class="panel-link"
         :aria-expanded="showAll"
-        @click="showAll = !showAll"
+        @click="toggleShowAll"
       >
         {{ showAll ? "Show fewer" : "View all" }}
         <font-awesome-icon :icon="showAll ? 'fa-solid fa-arrow-up' : 'fa-solid fa-arrow-down'" />

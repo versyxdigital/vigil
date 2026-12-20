@@ -625,6 +625,7 @@ button.nav-button {
   flex: 0 0 auto;
   min-height: var(--bar-height);
   padding: 0;
+  border-bottom-color: rgba(255, 255, 255, 0.06);
   user-select: none;
   box-shadow: none !important;
 }
@@ -752,11 +753,27 @@ button.nav-button {
   width: 26px;
   height: 20px;
   font-size: 10px;
+  background: rgba(255, 255, 255, 0.035);
+  border-color: rgba(255, 255, 255, 0.06);
+}
+.is-compact .nav-button:hover,
+.is-compact .nav-button:focus-visible {
+  background: rgba(255, 255, 255, 0.09);
+  border-color: rgba(255, 255, 255, 0.14);
 }
 .is-compact .nav-toggle-track {
   width: 40px;
   height: 20px;
   padding: 0 5px;
+  background: rgba(255, 255, 255, 0.035);
+  border-color: rgba(255, 255, 255, 0.06);
+}
+.is-compact .nav-toggle:hover .nav-toggle-track {
+  background: rgba(255, 255, 255, 0.09);
+  border-color: rgba(167, 139, 250, 0.45);
+}
+.is-compact .nav-toggle input:checked ~ .nav-toggle-track {
+  border-color: rgba(167, 139, 250, 0.35);
 }
 .is-compact .track-icon { font-size: 8px; }
 .is-compact .nav-toggle-thumb {

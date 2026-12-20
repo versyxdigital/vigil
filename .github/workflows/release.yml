@@ -1,0 +1,313 @@
+name: Release
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-and-release:
+    name: Build Windows EXE & Publish Release
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Read crate version & check release tag
+        id: meta
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $toml = Get-Content -Path Cargo.toml -Raw
+          if ($toml -match '(?ms)^\[package\][^\[]*?^\s*version\s*=\s*"([^"]+)"') {
+            $version = $Matches[1].Trim()
+          } else {
+            throw "Could not parse [package] version from Cargo.toml"
+          }
+          $tag = "v$version"
+
+          $existingTag = git ls-remote --tags origin "refs/tags/$tag"
+          $alreadyReleased = -not [string]::IsNullOrWhiteSpace($existingTag)
+
+          if (-not $alreadyReleased) {
+            $prevEap = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try {
+              $null = & gh release view $tag 2>&1
+              if ($LASTEXITCODE -eq 0) {
+                $alreadyReleased = $true
+              }
+            } finally {
+              $ErrorActionPreference = $prevEap
+            }
+          }
+
+          Write-Output "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8NoBOM
+          Write-Output "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8NoBOM
+          Write-Output "already_released=$($alreadyReleased.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8NoBOM
+
+          Write-Host "Crate version: $version (tag: $tag, already_released: $alreadyReleased)"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-win64
+
+      - name: Build release executable
+        shell: pwsh
+        run: cargo build --locked --release
+
+      - name: Smoke test release binary
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bin = Join-Path $PWD 'target\release\vigil.exe'
+          if (-not (Test-Path $bin)) {
+            throw "Expected release binary missing: $bin"
+          }
+
+          $proc = Start-Process -FilePath $bin -ArgumentList '--foreground', '--port', '4599' -PassThru -NoNewWindow
+          try {
+            $ready = $false
+            for ($i = 0; $i -lt 30; $i++) {
+              try {
+                $null = Invoke-WebRequest -Uri 'http://127.0.0.1:4599/system' -UseBasicParsing -TimeoutSec 2
+                $ready = $true
+                break
+              } catch {
+                Start-Sleep -Seconds 1
+              }
+            }
+            if (-not $ready) {
+              throw 'Vigil did not become ready on port 4599 within 30s.'
+            }
+            Start-Sleep -Seconds 2
+
+            $sys = Invoke-RestMethod -Uri 'http://127.0.0.1:4599/system'
+            foreach ($k in @('cpu', 'gpu', 'mem', 'disk', 'disks', 'disk_io', 'network', 'user', 'platform', 'processes', 'processes_metric', 'processes_by_cpu', 'usage_thresholds')) {
+              if (-not ($sys.PSObject.Properties.Name -contains $k)) {
+                throw "/system missing key '$k'"
+              }
+            }
+            if ($sys.mem.total -le 0) { throw '/system mem.total <= 0' }
+            if ($sys.disk.total -le 0) { throw '/system disk.total <= 0' }
+            if ($sys.disks.Count -eq 0) { throw '/system disks is empty' }
+            if ($sys.processes.Count -eq 0) { throw '/system processes is empty' }
+
+            $net = Invoke-RestMethod -Uri 'http://127.0.0.1:4599/network'
+            if ($net.interfaces.Count -eq 0) { throw '/network interfaces is empty' }
+
+            $null = Invoke-RestMethod -Uri 'http://127.0.0.1:4599/history?points=10'
+            $null = Invoke-RestMethod -Uri 'http://127.0.0.1:4599/events'
+            $metrics = Invoke-WebRequest -Uri 'http://127.0.0.1:4599/metrics' -UseBasicParsing
+            if ($metrics.StatusCode -ne 200 -or $metrics.Content -notmatch 'vigil_cpu_usage_percent') {
+              throw '/metrics did not return expected Prometheus output'
+            }
+
+            $worker = Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:4599/worker'
+            if (-not $worker.id -or -not ($worker.url -like 'ws://*')) {
+              throw '/worker returned invalid payload'
+            }
+
+            $html = (Invoke-WebRequest -Uri 'http://127.0.0.1:4599/' -UseBasicParsing).Content
+            if ($html -notmatch '<div id="app">') { throw '/ missing #app mount' }
+            if ($html -match '(/assets/index-[^"]+\.js)') {
+              $assetResp = Invoke-WebRequest -Uri ('http://127.0.0.1:4599' + $Matches[1]) -UseBasicParsing
+              if ($assetResp.StatusCode -ne 200) { throw "Dashboard JS asset returned $($assetResp.StatusCode)" }
+            } else {
+              throw 'Could not find fingerprinted index-*.js asset in /'
+            }
+
+            $controlCode = 0
+            try {
+              $r = Invoke-WebRequest -Uri 'http://127.0.0.1:4599/control/status' -UseBasicParsing
+              $controlCode = $r.StatusCode
+            } catch {
+              if ($_.Exception.Response) {
+                $controlCode = [int]$_.Exception.Response.StatusCode
+              }
+            }
+            if ($controlCode -ne 404) {
+              throw "/control/status on public listener returned $controlCode (expected 404)"
+            }
+            Write-Host 'Release binary smoke test passed!'
+          } finally {
+            if (-not $proc.HasExited) {
+              Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+            }
+          }
+
+      - name: Package release binary & SHA-256 checksum
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dist = Join-Path $PWD 'dist'
+          if (Test-Path $dist) { Remove-Item -Recurse -Force $dist }
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+
+          $src = 'target\release\vigil.exe'
+          $dst = Join-Path $dist 'vigil.exe'
+          Copy-Item -Path $src -Destination $dst -Force
+
+          $hash = (Get-FileHash -Path $dst -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sizeMb = [math]::Round((Get-Item $dst).Length / 1MB, 2)
+          Write-Host "Packaged vigil.exe ($sizeMb MB) SHA256=$hash"
+
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          [System.IO.File]::WriteAllLines((Join-Path $dist 'SHA256SUMS.txt'), @("$hash  vigil.exe"), $utf8NoBom)
+
+      - name: Upload workflow build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vigil-windows-x64-${{ steps.meta.outputs.tag }}
+          path: dist/
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: steps.meta.outputs.already_released == 'false'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $repo = "${{ github.repository }}"
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $version = "${{ steps.meta.outputs.version }}"
+
+          function Remove-StaleDraftReleases {
+            param(
+              [string]$RepoName,
+              [string]$ReleaseTag
+            )
+            $rawJson = gh api --paginate --slurp "repos/$RepoName/releases"
+            if ($LASTEXITCODE -ne 0) {
+              throw "Failed listing releases for $RepoName (exit code $LASTEXITCODE)"
+            }
+            if ([string]::IsNullOrWhiteSpace($rawJson)) {
+              return
+            }
+            $pages = $rawJson | ConvertFrom-Json
+            $staleDrafts = @(
+              $pages |
+                ForEach-Object { $_ } |
+                Where-Object { $null -ne $_ -and $_.draft -eq $true -and $_.tag_name -eq $ReleaseTag }
+            )
+            foreach ($draft in $staleDrafts) {
+              Write-Host "Deleting stale draft release ID $($draft.id) for $ReleaseTag..."
+              gh api --method DELETE "repos/$RepoName/releases/$($draft.id)" | Out-Null
+              if ($LASTEXITCODE -ne 0) {
+                throw "Failed deleting stale draft release ID $($draft.id) (exit code $LASTEXITCODE)"
+              }
+            }
+          }
+
+          $headerLines = @(
+            '### Quick Start (Windows 10 / 11 x64)',
+            '',
+            '- Download **`vigil.exe`** and run it — Vigil starts in the system tray with the embedded web dashboard on `http://localhost:4500`, native compact monitor, 36 px HUD strip, and Settings.',
+            '- Verify download integrity against `SHA256SUMS.txt`.'
+          )
+          $body = $headerLines -join "`n"
+
+          $autoNotes = ''
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          try {
+            $rawNotes = & gh api "repos/$repo/releases/generate-notes" `
+              -f "tag_name=$tag" `
+              -f "target_commitish=${{ github.sha }}" `
+              --jq '.body' 2>$null
+            if ($LASTEXITCODE -eq 0 -and $rawNotes) {
+              $autoNotes = ($rawNotes -join "`n")
+            }
+          } catch {
+            Write-Host "Note: auto-generated notes skipped ($($_.Exception.Message))"
+          } finally {
+            $ErrorActionPreference = $prevEap
+          }
+          if (-not [string]::IsNullOrWhiteSpace($autoNotes)) {
+            $body = "$body`n`n---`n`n$autoNotes"
+          }
+
+          $notesFile = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          [System.IO.File]::WriteAllText($notesFile, $body, $utf8NoBom)
+
+          Remove-StaleDraftReleases -RepoName $repo -ReleaseTag $tag
+
+          # Create as a draft while uploading both assets, then publish atomically.
+          gh release create $tag `
+            dist/vigil.exe `
+            dist/SHA256SUMS.txt `
+            --draft `
+            --target "${{ github.sha }}" `
+            --title "Vigil $tag" `
+            --notes-file $notesFile
+          if ($LASTEXITCODE -ne 0) {
+            $createExit = $LASTEXITCODE
+            Write-Host "Draft creation failed (exit code $createExit); cleaning up any partial draft..."
+            try {
+              Remove-StaleDraftReleases -RepoName $repo -ReleaseTag $tag
+            } catch {
+              Write-Host "Warning: partial draft cleanup failed ($($_.Exception.Message))"
+            }
+            throw "Failed to create draft release $tag (exit code $createExit)"
+          }
+
+          gh release edit $tag --draft=false --latest
+          if ($LASTEXITCODE -ne 0) {
+            $publishExit = $LASTEXITCODE
+            Write-Host "Release publish failed (exit code $publishExit); cleaning up unpublished draft..."
+            try {
+              Remove-StaleDraftReleases -RepoName $repo -ReleaseTag $tag
+            } catch {
+              Write-Host "Warning: unpublished draft cleanup failed ($($_.Exception.Message))"
+            }
+            throw "Failed to publish release $tag (exit code $publishExit)"
+          }
+
+          @(
+            "## Published Vigil $tag",
+            '',
+            "- Version: ``$version``",
+            "- Commit: ``${{ github.sha }}``",
+            '- Assets: `vigil.exe`, `SHA256SUMS.txt`'
+          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8NoBOM
+
+      - name: Skip duplicate release notice
+        if: steps.meta.outputs.already_released == 'true'
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          Write-Host "Release $tag already exists. Binary was built and uploaded as a workflow artifact."
+          @(
+            "## Build Succeeded (Release $tag Already Published)",
+            '',
+            'The release executable was compiled, smoke-tested, and uploaded as a workflow artifact.',
+            'Push changes to `develop` (to open a bumped release PR) or bump `version` in `Cargo.toml` before merging to `main` to publish a new GitHub Release.'
+          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8NoBOM

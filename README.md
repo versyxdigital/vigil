@@ -1118,10 +1118,25 @@ VIGIL_CONTROL_PORT=4501 VIGIL_CONTROL_TOKEN=dev cargo run -- --foreground
 cd web && VIGIL_CONTROL_PORT=4501 VIGIL_CONTROL_TOKEN=dev npm run dev   # :8888/settings
 ```
 
-CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs the
-dashboard's checks and, on Linux, Windows and macOS, `cargo fmt --check`,
-clippy, the tests and a release build, then smoke-tests that binary; what
-it checks is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#tests).
+CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs on `main`,
+`develop` and pull requests: it runs the dashboard's checks and, on Linux,
+Windows and macOS, `cargo fmt --check`, clippy, the tests and a release
+build, then smoke-tests that binary; what it checks is in
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#tests).
+
+Releases are automated through two companion workflows:
+
+- **[Prepare Release PR](.github/workflows/release-pr.yml)** runs on pushes
+  to `develop` (and via `workflow_dispatch`), computes the next semantic
+  version from conventional commits since `main` (or an explicit manual
+  override) using [.github/scripts/bump_version.py](.github/scripts/bump_version.py),
+  updates the manifests, lockfiles and version references on the
+  `release/next` branch, and opens or updates a pull request into `main`.
+- **[Release](.github/workflows/release.yml)** runs when changes reach `main`
+  (and via `workflow_dispatch`), compiles `vigil.exe` on `windows-latest`,
+  smoke-tests the live endpoints, writes `SHA256SUMS.txt`, tags `v<version>`,
+  and publishes the GitHub Release (skipping publication if that tag already
+  exists).
 
 Platform-specific code is picked with `#[cfg(...)]`; which modules build
 where is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#platform-support),

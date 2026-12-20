@@ -6,8 +6,27 @@
 import { computed, ref } from "vue";
 import { serviceLabel, useProbes } from "@/composables/useProbes";
 
+const STORAGE_KEY = "vigil:compact-services-open";
+
+function readExpanded(): boolean {
+  try {
+    return window.localStorage.getItem(STORAGE_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
 const { state, overall } = useProbes();
-const open = ref(false);
+const open = ref(readExpanded());
+
+function toggleOpen() {
+  open.value = !open.value;
+  try {
+    window.localStorage.setItem(STORAGE_KEY, open.value ? "1" : "0");
+  } catch {
+    // Storage disabled or unavailable.
+  }
+}
 
 const shown = computed(() =>
   open.value ? state.value : state.value.filter((s) => s.status === "offline" || s.status === "slow"),
@@ -24,7 +43,7 @@ function isTcpUrl(url: string): boolean {
 
 <template>
   <section v-if="state.length > 0" class="compact-panel">
-    <button type="button" class="panel-head head-button" :aria-expanded="open" @click="open = !open">
+    <button type="button" class="panel-head head-button" :aria-expanded="open" @click="toggleOpen">
       <span class="panel-icon"><font-awesome-icon icon="fa-solid fa-heart-pulse" /></span>
       <span class="panel-title">Services</span>
       <span class="count">{{ state.length }}</span>
