@@ -7,6 +7,8 @@ import type {
   ServerAction,
   Settings,
   TestAlertRequest,
+  UpdatePrefsRequest,
+  UpdateSnapshot,
 } from "@/interfaces/Control";
 
 /** How many log lines the page keeps, to match what the collector keeps. */
@@ -67,9 +69,25 @@ export const useControlStore = defineStore("control", {
     available: <boolean | null>null,
     status: <ControlStatus | null>null,
     settings: <Settings | null>null,
+    update: <UpdateSnapshot | null>null,
     logs: <LogLine[]>[],
     newestLog: 0,
   }),
+  getters: {
+    hasActionableUpdate(state): boolean {
+      const u = state.update;
+      if (!u) return false;
+      if (u.phase === "downloading" || u.phase === "ready" || u.phase === "installing") {
+        return true;
+      }
+      if (u.phase === "available" && u.release) {
+        const skipped = u.skipped_version?.replace(/^v/i, "").trim().toLowerCase();
+        const ver = u.release.version.replace(/^v/i, "").trim().toLowerCase();
+        return !skipped || skipped !== ver;
+      }
+      return false;
+    },
+  },
   actions: {
     /**
      * Finds out whether the control API is here. It is only on the
@@ -146,6 +164,33 @@ export const useControlStore = defineStore("control", {
     async testAlert(payload?: TestAlertRequest): Promise<string> {
       const result = await send<{ message: string }>("/alerts/test", "POST", payload);
       return result?.message || "Test alert sent.";
+    },
+    async refreshUpdate(): Promise<UpdateSnapshot> {
+      this.update = await call<UpdateSnapshot>("/update");
+      return this.update;
+    },
+    async checkUpdates(): Promise<UpdateSnapshot> {
+      this.update = await send<UpdateSnapshot>("/update/check", "POST");
+      return this.update;
+    },
+    async downloadUpdate(): Promise<UpdateSnapshot> {
+      this.update = await send<UpdateSnapshot>("/update/download", "POST");
+      return this.update;
+    },
+    async cancelUpdate(): Promise<UpdateSnapshot> {
+      this.update = await send<UpdateSnapshot>("/update/cancel", "POST");
+      return this.update;
+    },
+    async installUpdate(): Promise<UpdateSnapshot> {
+      this.update = await send<UpdateSnapshot>("/update/install", "POST");
+      return this.update;
+    },
+    async setUpdatePrefs(payload: UpdatePrefsRequest): Promise<UpdateSnapshot> {
+      this.update = await send<UpdateSnapshot>("/update/prefs", "PUT", payload);
+      return this.update;
+    },
+    openUpdateFolder() {
+      return send<null>("/update/open-folder", "POST");
     },
     quit() {
       return send<null>("/quit", "POST");

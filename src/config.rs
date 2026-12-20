@@ -957,6 +957,41 @@ pub struct DesktopPrefs {
     pub hotkey: String,
 }
 
+/// Update preferences persisted alongside window state in ``window.json``
+/// so skipping a version or toggling launch checks never rewrites
+/// ``settings.json`` or restarts the public listener.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpdatePrefs {
+    pub check_on_launch: bool,
+    pub skipped_version: Option<String>,
+}
+
+impl Default for UpdatePrefs {
+    fn default() -> Self {
+        Self {
+            check_on_launch: true,
+            skipped_version: None,
+        }
+    }
+}
+
+impl UpdatePrefs {
+    pub fn normalise_version(raw: &str) -> Option<String> {
+        let cleaned = raw.trim().trim_start_matches(['v', 'V']);
+        (!cleaned.is_empty()).then(|| cleaned.to_string())
+    }
+
+    pub fn is_version_skipped(&self, version: &str) -> bool {
+        let Some(skipped) = self.skipped_version.as_deref() else {
+            return false;
+        };
+        let Some(norm_ver) = Self::normalise_version(version) else {
+            return false;
+        };
+        skipped.eq_ignore_ascii_case(&norm_ver)
+    }
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct WindowState {
     #[serde(default)]
@@ -994,6 +1029,12 @@ struct WindowState {
     tray_meter: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     hotkey: String,
+    /// Vigil checks for updates on launch unless turned off.
+    #[serde(default, skip_serializing_if = "is_false")]
+    no_update_check: bool,
+    /// Release version the user chose to skip automatic notices for.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    skipped_update: String,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -1121,6 +1162,31 @@ pub fn remember_desktop_prefs(prefs: &DesktopPrefs) {
     if state.tray_meter != prefs.tray_meter || state.hotkey != prefs.hotkey {
         state.tray_meter = prefs.tray_meter;
         state.hotkey = prefs.hotkey.clone();
+        remember_window_state(&state);
+    }
+}
+
+/// Update preferences remembered in ``window.json``.
+pub fn update_prefs() -> UpdatePrefs {
+    let state = window_state();
+    UpdatePrefs {
+        check_on_launch: !state.no_update_check,
+        skipped_version: UpdatePrefs::normalise_version(&state.skipped_update),
+    }
+}
+
+/// Persists update check and skipped-version preferences in ``window.json``.
+pub fn remember_update_prefs(prefs: &UpdatePrefs) {
+    let mut state = window_state();
+    let no_check = !prefs.check_on_launch;
+    let skipped = prefs
+        .skipped_version
+        .as_deref()
+        .and_then(UpdatePrefs::normalise_version)
+        .unwrap_or_default();
+    if state.no_update_check != no_check || state.skipped_update != skipped {
+        state.no_update_check = no_check;
+        state.skipped_update = skipped;
         remember_window_state(&state);
     }
 }
@@ -1637,5 +1703,43 @@ mod tests {
         let s = super::parse_settings("\u{feff}{\"port_number\": 4701}").unwrap();
         assert_eq!(s.port_number, 4701);
         assert!(serde_json::from_str::<Settings>("\u{feff}{}").is_err());
+    }
+
+    #[test]
+    fn update_prefs_normalise_and_round_trip_in_window_state() {
+        use super::UpdatePrefs;
+
+        assert_eq!(
+            UpdatePrefs::normalise_version("  v1.3.0  "),
+            Some("1.3.0".to_string())
+        );
+        assert_eq!(
+            UpdatePrefs::normalise_version("V2.0.1"),
+            Some("2.0.1".to_string())
+        );
+        assert_eq!(UpdatePrefs::normalise_version("   "), None);
+
+        let prefs = UpdatePrefs {
+            check_on_launch: false,
+            skipped_version: Some("1.3.0".into()),
+        };
+        assert!(prefs.is_version_skipped("v1.3.0"));
+        assert!(prefs.is_version_skipped("1.3.0"));
+        assert!(!prefs.is_version_skipped("1.4.0"));
+
+        let state = WindowState {
+            no_update_check: !prefs.check_on_launch,
+            skipped_update: prefs.skipped_version.clone().unwrap_or_default(),
+            ..Default::default()
+        };
+        let encoded = serde_json::to_string(&state).unwrap();
+        let decoded: WindowState = serde_json::from_str(&encoded).unwrap();
+        assert!(decoded.no_update_check);
+        assert_eq!(decoded.skipped_update, "1.3.0");
+
+        // Default WindowState omits update keys to keep window.json compact.
+        let empty = serde_json::to_string(&WindowState::default()).unwrap();
+        assert!(!empty.contains("no_update_check"));
+        assert!(!empty.contains("skipped_update"));
     }
 }

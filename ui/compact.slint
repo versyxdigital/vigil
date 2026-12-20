@@ -18,6 +18,7 @@ export global Host {
     // Open the full dashboard, or Settings, in their own window.
     callback open-full();
     callback open-settings();
+    callback open-updates();
     // Open a service's address in the browser.
     callback open-url(string);
     callback set-dark(bool);
@@ -1259,6 +1260,15 @@ export component CompactWindow inherits Window {
     in-out property <bool> hud;
     in-out property <bool> services-open;
     in-out property <bool> processes-all;
+    in property <string> update-banner-text;
+    in property <string> update-banner-action;
+    in property <bool> update-banner-ready;
+    property <bool> update-banner-shown: root.update-banner-text != "";
+    changed update-banner-shown => {
+        if !self.update-banner-shown {
+            Pointer.over-link = 0;
+        }
+    }
 
     in property <bool> platform-is-windows;
     in property <string> platform-name: "PLATFORM";
@@ -1378,6 +1388,64 @@ export component CompactWindow inherits Window {
                 padding: 8px;
                 spacing: 6px;
                 alignment: start;
+                if root.update-banner-text != "": Rectangle {
+                    height: 28px;
+                    border-radius: 8px;
+                    background: (root.update-banner-ready ? Theme.ok : Theme.primary).with-alpha(banner-area.has-hover ? 0.16 : 0.10);
+                    border-width: 1px;
+                    border-color: (root.update-banner-ready ? Theme.ok : Theme.primary).with-alpha(0.35);
+                    banner-area := TouchArea {
+                        changed has-hover => {
+                            Pointer.over-link = max(0, Pointer.over-link + (self.has-hover ? 1 : -1));
+                        }
+                        clicked => {
+                            Host.open-updates();
+                        }
+                    }
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 8px;
+                        spacing: 6px;
+                        VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 6px;
+                                height: 6px;
+                                border-radius: 3px;
+                                background: root.update-banner-ready ? Theme.ok : Theme.accent;
+                            }
+                        }
+                        Text {
+                            horizontal-stretch: 1;
+                            text: root.update-banner-text;
+                            font-size: 10.5px;
+                            font-weight: 500;
+                            color: Theme.text;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        if root.update-banner-action != "": VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                height: 18px;
+                                border-radius: 4px;
+                                background: (root.update-banner-ready ? Theme.ok : Theme.primary).with-alpha(0.22);
+                                HorizontalLayout {
+                                    padding-left: 7px;
+                                    padding-right: 7px;
+                                    Text {
+                                        text: root.update-banner-action;
+                                        font-family: Type.mono;
+                                        font-weight: 600;
+                                        font-size: 9.5px;
+                                        color: root.update-banner-ready ? Theme.ok : Theme.accent;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 Card {
                     title: root.platform-name;
                     windows-mark: root.platform-is-windows;

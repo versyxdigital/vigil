@@ -38,6 +38,7 @@ use crate::native::ui::{Charts, CompactWindow, Host, Theme};
 use crate::server::probes::{ProbeResult, ProbeRunner};
 use crate::snapshot::Snapshot;
 use crate::tray::open_external;
+use crate::updater::UpdateManager;
 
 const CLASS_NAME: &str = "VigilCompactWindow";
 /// The window's first size and its smallest, in pixels at 100% scaling.
@@ -69,6 +70,8 @@ const WM_SERVICES: u32 = WM_APP + 2;
 /// Slint is in the middle of handling the mouse, which is no time to
 /// minimise the window under it or open another.
 const WM_ASKED: u32 = WM_APP + 3;
+/// Posted when the shared ``UpdateManager`` changes state or download progress.
+const WM_UPDATE: u32 = WM_APP + 4;
 const SERVICES_TIMER: usize = FIRST_OWN_TIMER;
 /// Brings the readings up to date now and then while they aren't being
 /// followed live.
@@ -101,6 +104,8 @@ enum Ask {
     LeaveHud,
     /// Persist compact UI panel state (Services / Top Processes expansion).
     SaveLook,
+    /// Open Settings directly on the About / Updates tab.
+    Updates,
 }
 
 impl Ask {
@@ -115,6 +120,7 @@ impl Ask {
             Ask::EnterHud,
             Ask::LeaveHud,
             Ask::SaveLook,
+            Ask::Updates,
         ]
         .into_iter()
         .find(|ask| *ask as usize == wparam)
@@ -130,6 +136,7 @@ pub struct Feed {
     history: Arc<HistoryStore>,
     alerts: Arc<AlertEngine>,
     probes: Arc<ProbeRunner>,
+    updater: Arc<UpdateManager>,
     runtime: tokio::runtime::Handle,
 }
 
@@ -140,12 +147,14 @@ impl Feed {
         history: Arc<HistoryStore>,
         alerts: Arc<AlertEngine>,
         probes: Arc<ProbeRunner>,
+        updater: Arc<UpdateManager>,
     ) -> Feed {
         Feed {
             readings,
             history,
             alerts,
             probes,
+            updater,
             runtime: tokio::runtime::Handle::current(),
         }
     }
@@ -164,6 +173,8 @@ struct Open {
     feed: Feed,
     /// The task that posts ``WM_READINGS``.
     forward: JoinHandle<()>,
+    /// The task that posts ``WM_UPDATE`` when updater state changes.
+    updater_forward: JoinHandle<()>,
     /// Where finished service checks arrive, and the end handed to each
     /// run of them.
     checked: std_mpsc::Receiver<Vec<ProbeResult>>,
@@ -310,6 +321,19 @@ fn raise(feed: &Feed, look: WindowLook, place: Option<WindowPlace>) -> Result<Rc
             }
         }
     });
+    let updater_forward = feed.runtime.spawn({
+        let mut updates = feed.updater.subscribe();
+        let hwnd = hwnd as usize;
+        async move {
+            while updates.changed().await.is_ok() {
+                // SAFETY: posting to a window from another thread is allowed;
+                // once the window has gone it fails and this task ends.
+                if unsafe { PostMessageW(hwnd as HWND, WM_UPDATE, 0, 0) } == 0 {
+                    break;
+                }
+            }
+        }
+    });
     let (report, checked) = std_mpsc::channel();
     let open = Rc::new(Open {
         shell: Shell::new(hwnd, surface),
@@ -317,6 +341,7 @@ fn raise(feed: &Feed, look: WindowLook, place: Option<WindowPlace>) -> Result<Rc
         history,
         feed: feed.clone(),
         forward,
+        updater_forward,
         checked,
         report,
         checking: Cell::new(false),
@@ -327,6 +352,7 @@ fn raise(feed: &Feed, look: WindowLook, place: Option<WindowPlace>) -> Result<Rc
     drop(_creating_hud);
 
     open.fit();
+    view::show_update(&open.ui, &open.feed.updater.snapshot());
     let initial = open.feed.readings.borrow().clone();
     let seeded = open
         .history
@@ -387,6 +413,7 @@ fn listen(ui: &CompactWindow, hwnd: HWND, link: &Rc<RefCell<Option<String>>>) {
     });
     host.on_open_full(move || ask(Ask::Full));
     host.on_open_settings(move || ask(Ask::Settings));
+    host.on_open_updates(move || ask(Ask::Updates));
     host.on_open_url({
         let link = link.clone();
         move |url| {
@@ -489,6 +516,7 @@ pub fn close() {
 fn shut() -> Option<WindowPlace> {
     let open = OPEN.take()?;
     open.forward.abort();
+    open.updater_forward.abort();
     open.shell.destroy()
 }
 
@@ -556,6 +584,7 @@ impl Open {
             }
             Ask::Full => crate::tray::open_full(),
             Ask::Settings => crate::tray::open_settings(),
+            Ask::Updates => crate::tray::open_updates(false),
             Ask::Link => {
                 let link = self.link.borrow_mut().take();
                 if let Some(link) = link_to_open(link) {
@@ -730,6 +759,10 @@ unsafe extern "system" fn window_proc(
                 }
                 0
             }
+            WM_UPDATE => {
+                view::show_update(&open.ui, &open.feed.updater.snapshot());
+                0
+            }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
     }
@@ -790,6 +823,7 @@ mod tests {
             Ask::EnterHud,
             Ask::LeaveHud,
             Ask::SaveLook,
+            Ask::Updates,
         ] {
             assert_eq!(
                 Ask::from_wparam(ask as usize).map(|a| a as usize),
@@ -840,6 +874,7 @@ mod tests {
             probes: Arc::new(ProbeRunner::new(
                 crate::server::probes_client().expect("a client"),
             )),
+            updater: crate::updater::UpdateManager::for_tests(),
             runtime: handle_rx.recv().expect("the runtime's handle"),
         };
 

@@ -56,6 +56,7 @@ use crate::desktop::{
 use crate::server::control::Panel;
 use crate::settings;
 use crate::supervisor::Command as Request;
+use crate::updater::UpdatePhase;
 use crate::window;
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_HOTKEY_ALREADY_REGISTERED,
@@ -124,6 +125,7 @@ const ID_SETTINGS: usize = 8;
 /// "Stop serving" or "Start serving", whichever applies.
 const ID_SERVING: usize = 9;
 const ID_FULL: usize = 10;
+const ID_UPDATE: usize = 11;
 const WM_TRAY: u32 = WM_APP + 1;
 /// Posted by a second copy to the running one: open the Vigil window.
 const WM_OPEN_DASHBOARD: u32 = WM_APP + 2;
@@ -629,6 +631,7 @@ struct TrayAlert {
     title: String,
     body: String,
     info_flags: u32,
+    is_update: bool,
 }
 
 /// Bounded queue of native Windows alert balloons waiting for the tray thread.
@@ -742,6 +745,22 @@ impl TrayHandle {
             title: format!("Vigil — {}", note.title),
             body: note.body.clone(),
             info_flags,
+            is_update: false,
+        });
+        // SAFETY: parameterless wake-up posted to the tray window.
+        unsafe {
+            PostMessageW(self.hwnd as HWND, WM_ALERT_NOTIFY, 0, 0);
+        }
+    }
+
+    /// Shows a native Windows tray notification balloon announcing a new Vigil
+    /// release. Clicking the notification opens Settings on the About/Updates tab.
+    pub fn notify_update_available(&self, version: &str) {
+        self.pending_alerts.push(TrayAlert {
+            title: format!("Vigil v{version} available"),
+            body: "Click to open Settings, view release notes and update Vigil.".into(),
+            info_flags: NIIF_INFO,
+            is_update: true,
         });
         // SAFETY: parameterless wake-up posted to the tray window.
         unsafe {
@@ -827,6 +846,9 @@ struct State {
     /// Windows is signing out or shutting down: nothing opens again,
     /// and the icon stays away.
     ending: bool,
+    /// True when the most recent tray notification balloon announced an update
+    /// so clicking the balloon opens Settings -> About instead of the compact window.
+    last_balloon_is_update: bool,
 }
 
 thread_local! {
@@ -988,7 +1010,11 @@ fn server_changed(hwnd: HWND, url: Option<String>) {
 /// ``NIF_INFO`` set on ``State::icon`` (so later tooltip or icon updates
 /// never re-trigger an old alert).
 fn show_alert_balloon(alert: TrayAlert) {
-    let Some(mut balloon) = STATE.with_borrow(|state| state.as_ref().map(|s| s.icon)) else {
+    let Some(mut balloon) = STATE.with_borrow_mut(|state| {
+        let s = state.as_mut()?;
+        s.last_balloon_is_update = alert.is_update;
+        Some(s.icon)
+    }) else {
         return;
     };
     balloon.uFlags = NIF_INFO | NIF_SHOWTIP;
@@ -1365,6 +1391,7 @@ fn run(
             warned_settings: false,
             shut_down,
             ending: false,
+            last_balloon_is_update: false,
         }));
 
         show_icon(hwnd);
@@ -1422,6 +1449,7 @@ pub(crate) fn load_icon(size: i32) -> HICON {
 ///        Full dashboard
 ///        Open in browser
 ///        Settings
+///        Check for updates…          (or Update available / Install update)
 /// ──────────────────────────────────
 ///  (●)   Monitoring · 1 dashboard connected
 ///        http://127.0.0.1:4500       (greyed)
@@ -1436,13 +1464,14 @@ pub(crate) fn load_icon(size: i32) -> HICON {
 /// While the server is stopped the dot is grey, the status line says so,
 /// and there is no address or browser to open.
 unsafe fn show_menu(hwnd: HWND) {
-    let Some((connections, url, alert_level, alert_count)) = STATE.with_borrow(|s| {
+    let Some((connections, url, alert_level, alert_count, update_snap)) = STATE.with_borrow(|s| {
         s.as_ref().map(|s| {
             (
                 s.connections.load(Ordering::Acquire),
                 s.url.clone(),
                 s.alert_level,
                 s.alert_count,
+                s.panel.update_status(),
             )
         })
     }) else {
@@ -1453,6 +1482,7 @@ unsafe fn show_menu(hwnd: HWND) {
     let full = wide("Full dashboard");
     let browser = wide("Open in browser");
     let settings = wide("Settings");
+    let update_label = wide(update_menu_label(&update_snap));
     let status = wide(status_text(serving.then_some(connections), alert_count));
     let address = wide(url.unwrap_or_default());
     let toggle = wide(if serving {
@@ -1480,6 +1510,7 @@ unsafe fn show_menu(hwnd: HWND) {
             browser.as_ptr(),
         );
         AppendMenuW(menu, MF_STRING, ID_SETTINGS, settings.as_ptr());
+        AppendMenuW(menu, MF_STRING, ID_UPDATE, update_label.as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         // Not greyed, or Windows draws the dot grey too. Clicking it does
         // nothing.
@@ -1530,6 +1561,24 @@ unsafe fn show_menu(hwnd: HWND) {
                 DeleteObject(bitmap);
             }
         }
+    }
+}
+
+/// Label for the tray menu's update item.
+fn update_menu_label(snap: &crate::updater::UpdateSnapshot) -> String {
+    let version = snap
+        .release
+        .as_ref()
+        .map(|r| r.version.as_str())
+        .or_else(|| snap.staged.as_ref().map(|s| s.version.as_str()));
+    match (snap.phase, version) {
+        (UpdatePhase::Ready, Some(v)) => format!("Install update (v{v})"),
+        (UpdatePhase::Available, Some(v)) if !snap.is_skipped(v) => {
+            format!("Update available (v{v})")
+        }
+        (UpdatePhase::Downloading, Some(v)) => format!("Downloading update (v{v})…"),
+        (UpdatePhase::Installing, Some(v)) => format!("Installing update (v{v})…"),
+        _ => "Check for updates…".into(),
     }
 }
 
@@ -1619,11 +1668,27 @@ fn toggle_vigil() {
 /// Shows Settings: Vigil's own window. If that can't be opened, the
 /// settings file is opened in its editor instead.
 pub(crate) fn open_settings() {
+    open_settings_inner(None, false);
+}
+
+/// Opens Settings straight to the About / Updates tab and optionally kicks off
+/// an update check.
+pub(crate) fn open_updates(check_now: bool) {
+    open_settings_inner(Some(true), check_now);
+}
+
+fn open_settings_inner(updates_tab: Option<bool>, check_now: bool) {
     let state = STATE.with_borrow(|s| s.as_ref().map(|s| (s.panel.clone(), s.feed.clone())));
     // Nothing of STATE is borrowed while the window is made: making a
     // window calls back into this thread's window procedures.
     let shown = match state {
-        Some((panel, Some(feed))) => settings::show(&panel, feed.runtime()),
+        Some((panel, Some(feed))) => {
+            if updates_tab.unwrap_or(false) {
+                settings::show_updates(&panel, feed.runtime(), check_now)
+            } else {
+                settings::show(&panel, feed.runtime())
+            }
+        }
         _ => Err("it has no way to reach the collector".into()),
     };
     let Err(reason) = shown else {
@@ -1881,7 +1946,19 @@ unsafe extern "system" fn window_proc(
                 let event = (lparam as u32) & 0xFFFF;
                 match event {
                     WM_CONTEXTMENU | WM_RBUTTONUP => show_menu(hwnd),
-                    WM_LBUTTONDBLCLK | NIN_BALLOONUSERCLICK => open_vigil(),
+                    WM_LBUTTONDBLCLK => open_vigil(),
+                    NIN_BALLOONUSERCLICK => {
+                        let is_update = STATE.with_borrow_mut(|s| {
+                            s.as_mut().is_some_and(|s| {
+                                std::mem::replace(&mut s.last_balloon_is_update, false)
+                            })
+                        });
+                        if is_update {
+                            open_updates(false);
+                        } else {
+                            open_vigil();
+                        }
+                    }
                     _ => {}
                 }
                 0
@@ -1926,6 +2003,17 @@ unsafe extern "system" fn window_proc(
                     ID_FULL => open_full(),
                     ID_BROWSER => open_browser(),
                     ID_SETTINGS => open_settings(),
+                    ID_UPDATE => {
+                        let should_check = STATE.with_borrow(|s| {
+                            s.as_ref().is_some_and(|s| {
+                                matches!(
+                                    s.panel.update_status().phase,
+                                    UpdatePhase::Idle | UpdatePhase::UpToDate | UpdatePhase::Error
+                                )
+                            })
+                        });
+                        open_updates(should_check);
+                    }
                     ID_SERVING => {
                         let serving =
                             STATE.with_borrow(|s| s.as_ref().is_some_and(|s| s.url.is_some()));
@@ -2107,5 +2195,75 @@ mod tests {
             let a = p >> 24;
             assert!((p >> 16 & 0xff) <= a && (p >> 8 & 0xff) <= a && (p & 0xff) <= a);
         }
+    }
+
+    #[test]
+    fn update_menu_label_tracks_phase_and_skipped_version() {
+        use super::update_menu_label;
+        use crate::updater::UpdatePhase;
+
+        let mgr = crate::updater::UpdateManager::for_tests();
+        assert_eq!(update_menu_label(&mgr.snapshot()), "Check for updates…");
+
+        let release = crate::updater::UpdateReleaseInfo {
+            version: "1.3.0".into(),
+            tag_name: "v1.3.0".into(),
+            name: "Vigil v1.3.0".into(),
+            body: String::new(),
+            html_url: crate::updater::DEFAULT_RELEASES_PAGE_URL.into(),
+            published_at: None,
+            asset_name: crate::updater::ASSET_NAME.into(),
+            asset_size: 1024,
+            asset_download_url: String::new(),
+            checksums_download_url: String::new(),
+        };
+
+        mgr.set_test_state(
+            UpdatePhase::Available,
+            Some(release.clone()),
+            None,
+            None,
+            None,
+            crate::updater::InstallEligibility::UnsupportedPlatform,
+        );
+        assert_eq!(
+            update_menu_label(&mgr.snapshot()),
+            "Update available (v1.3.0)"
+        );
+
+        // Skipping the available version reverts the tray label to neutral.
+        mgr.update_prefs(None, Some(Some("v1.3.0".into())));
+        assert_eq!(update_menu_label(&mgr.snapshot()), "Check for updates…");
+
+        mgr.set_test_state(
+            UpdatePhase::Downloading,
+            Some(release.clone()),
+            None,
+            None,
+            None,
+            crate::updater::InstallEligibility::UnsupportedPlatform,
+        );
+        assert_eq!(
+            update_menu_label(&mgr.snapshot()),
+            "Downloading update (v1.3.0)…"
+        );
+
+        mgr.set_test_state(
+            UpdatePhase::Ready,
+            Some(release),
+            None,
+            Some(crate::updater::StagedUpdate {
+                version: "1.3.0".into(),
+                staged_path: std::path::PathBuf::from("vigil.exe"),
+                sha256_hex: "0".repeat(64),
+                size_bytes: 1024,
+            }),
+            None,
+            crate::updater::InstallEligibility::UnsupportedPlatform,
+        );
+        assert_eq!(
+            update_menu_label(&mgr.snapshot()),
+            "Install update (v1.3.0)"
+        );
     }
 }

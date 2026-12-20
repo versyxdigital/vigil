@@ -16,7 +16,7 @@ name = "vigil"
 path = "src/main.rs"
 
 [dependencies]
-tokio = { version = "1.54", features = ["rt", "macros", "signal", "time", "sync", "net"] }
+tokio = { version = "1.54", features = ["rt", "macros", "signal", "time", "sync", "net", "fs"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "query", "ws", "json"] }
 tower-http = { version = "0.7", features = ["cors"] }
 bytes = "1"
@@ -38,6 +38,8 @@ anyhow = "1"
 rust-embed = { version = "8", features = ["mime-guess"] }
 base64 = "0.23"
 getrandom = "0.4"
+sha2 = "0.10"
+url = "2"
 futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
 time = { version = "0.3", features = ["formatting", "macros", "local-offset"] }
 

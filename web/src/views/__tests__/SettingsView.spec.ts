@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mount } from "@vue/test-utils";
 import { createPinia, setActivePinia } from "pinia";
 import SettingsView from "../SettingsView.vue";
-import type { ControlStatus, Settings } from "@/interfaces/Control";
+import type { ControlStatus, Settings, UpdateSnapshot } from "@/interfaces/Control";
 
 function jsonResponse(body: unknown, status = 200) {
   return Promise.resolve(
@@ -293,6 +293,143 @@ describe("SettingsView", () => {
         String(init.body).includes("my-secret-token-42"),
     );
     expect(tokenPut).toBeTruthy();
+    wrapper.unmount();
+  });
+
+  it("renders the Updates card across available, downloading, ready and error states", async () => {
+    const release = {
+      version: "1.3.0",
+      tag_name: "v1.3.0",
+      name: "Vigil v1.3.0",
+      body: "## What's new\n- Self-update from GitHub Releases",
+      published_at: "2026-12-20T12:00:00Z",
+      html_url: "https://github.com/versyxdigital/vigil/releases/tag/v1.3.0",
+      asset_name: "vigil.exe",
+      asset_size: 8_388_608,
+    };
+
+    let currentUpdate: UpdateSnapshot = {
+      current_version: "1.2.1",
+      phase: "available",
+      check_on_launch: true,
+      eligibility: "supported",
+      releases_url: "https://github.com/versyxdigital/vigil/releases",
+      release,
+      latest_version: "1.3.0",
+      checked_at: 1797768300,
+    };
+
+    fetchMock.mockImplementation((url: string, init?: RequestInit) => {
+      if (url.endsWith("/control/status")) return jsonResponse(mockStatus);
+      if (url.endsWith("/control/settings")) return jsonResponse(mockSettings());
+      if (url.includes("/control/logs")) return jsonResponse({ lines: [], newest: 0 });
+      if (url.endsWith("/control/update")) return jsonResponse(currentUpdate);
+      if (url.endsWith("/control/update/download") && init?.method === "POST") {
+        currentUpdate = {
+          ...currentUpdate,
+          phase: "downloading",
+          progress: {
+            stage: "downloading_binary",
+            downloaded_bytes: 4_194_304,
+            total_bytes: 8_388_608,
+          },
+        };
+        return jsonResponse(currentUpdate);
+      }
+      if (url.endsWith("/control/update/cancel") && init?.method === "POST") {
+        currentUpdate = { ...currentUpdate, phase: "available", progress: undefined };
+        return jsonResponse(currentUpdate);
+      }
+      if (url.endsWith("/control/update/prefs") && init?.method === "PUT") {
+        const body = JSON.parse(String(init.body));
+        if (typeof body.check_on_launch === "boolean") {
+          currentUpdate = { ...currentUpdate, check_on_launch: body.check_on_launch };
+        }
+        if ("skip_version" in body) {
+          currentUpdate = {
+            ...currentUpdate,
+            skipped_version: body.skip_version ?? undefined,
+          };
+        }
+        return jsonResponse(currentUpdate);
+      }
+      if (url.endsWith("/control/update/open-folder") && init?.method === "POST") {
+        return jsonResponse(null, 204);
+      }
+      return jsonResponse({}, 404);
+    });
+
+    const wrapper = mountSettings();
+    await settle();
+
+    const section = wrapper.find("#updates");
+    expect(section.exists()).toBe(true);
+    expect(section.text()).toContain("v1.3.0");
+    expect(section.text()).toContain("Self-update from GitHub Releases");
+
+    // Start download and verify progressbar & bytes label render.
+    const downloadBtn = section
+      .findAll("button")
+      .find((b) => b.text().includes("Download & update"))!;
+    await downloadBtn.trigger("click");
+    await settle();
+
+    const bar = section.find('[role="progressbar"]');
+    expect(bar.exists()).toBe(true);
+    expect(bar.attributes("aria-valuenow")).toBe("50");
+    expect(section.text()).toContain("4.0 MiB / 8.0 MiB (50%)");
+
+    // Cancel returns to available.
+    const cancelBtn = section.findAll("button").find((b) => b.text().includes("Cancel"))!;
+    await cancelBtn.trigger("click");
+    await settle();
+    expect(section.find('[role="progressbar"]').exists()).toBe(false);
+
+    // Skip version persists via PUT /control/update/prefs.
+    const skipBtn = section.findAll("button").find((b) => b.text().includes("Skip v1.3.0"))!;
+    await skipBtn.trigger("click");
+    await settle();
+    const skipCall = fetchMock.mock.calls.find(
+      ([url, init]) => String(url).endsWith("/control/update/prefs") && init?.method === "PUT",
+    );
+    expect(skipCall).toBeTruthy();
+    expect(JSON.parse(String(skipCall![1].body))).toEqual({ skip_version: "1.3.0" });
+
+    // Ready state on a read-only folder offers Open folder and shows shortened SHA-256.
+    currentUpdate = {
+      ...currentUpdate,
+      phase: "ready",
+      eligibility: "read_only_directory",
+      staged: {
+        version: "1.3.0",
+        staged_path: "C:\\Users\\test\\.vigil\\updates\\v1.3.0\\vigil.exe",
+        sha256_hex: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        size_bytes: 8_388_608,
+      },
+    };
+    await vi.advanceTimersByTimeAsync(2_000);
+    await settle();
+
+    expect(section.text()).toContain("01234567…abcdef");
+    expect(section.text()).toContain("read-only");
+    const openBtn = section.findAll("button").find((b) => b.text().includes("Open folder"))!;
+    await openBtn.trigger("click");
+    await settle();
+    expect(
+      fetchMock.mock.calls.some(([url]) => String(url).endsWith("/control/update/open-folder")),
+    ).toBe(true);
+
+    // Error state surfaces the collector's error message.
+    currentUpdate = {
+      ...currentUpdate,
+      phase: "error",
+      staged: undefined,
+      error: "GitHub API rate limit reached.",
+    };
+    await vi.advanceTimersByTimeAsync(2_000);
+    await settle();
+    expect(section.find('[role="alert"]').text()).toContain("GitHub API rate limit reached.");
+
     wrapper.unmount();
   });
 });

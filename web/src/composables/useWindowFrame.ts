@@ -22,6 +22,7 @@ export type WindowAsk =
   | "resize:top-left"
   | "resize:top-right"
   | "settings"
+  | "updates"
   | "theme:dark"
   | "theme:light";
 

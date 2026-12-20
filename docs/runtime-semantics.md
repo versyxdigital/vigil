@@ -62,12 +62,18 @@ The tasks on it:
   spawned on demand by `AlertEngine` when an incident opens, escalates, or
   resolves and `alerts.webhook_url` is set; each sends a single HTTP POST
   (redirects disabled, 10 s timeout) without blocking the sampler tick.
+- **The startup update check and download tasks** — `main` spawns a one-shot
+  task that sleeps 5 s and calls `UpdateManager::check(false)` (aborted on
+  shutdown; zero CPU after completion). On-demand downloads run in a single
+  cancellable Tokio task owned by `UpdateManager` using `tokio::fs` streaming
+  writes, while directory preparation, verified renames, `.old` cleanup, and
+  atomic executable swaps run on the blocking pool via `spawn_blocking`.
 - **Work the tray thread hands over** (Windows tray) — spawned through the
   runtime `Handle` that `compact::Feed` carries: the compact window's
-  readings forwarder and its service checks
-  ([compact/host.rs](../src/compact/host.rs)), and the Settings window's
-  jobs that wait on the supervisor
-  ([settings/host.rs](../src/settings/host.rs)).
+  readings and update forwarders (`WM_READINGS`, `WM_UPDATE`) and its service
+  checks ([compact/host.rs](../src/compact/host.rs)), and the Settings
+  window's update forwarder (`WM_UPDATE_CHANGED`) and jobs that wait on the
+  supervisor or updater ([settings/host.rs](../src/settings/host.rs)).
 
 Why not the default multi-threaded runtime? The workload is one sampler
 tick per `ws_push_interval` (a second by default) plus a low double-digit
@@ -92,7 +98,11 @@ closure on a pool of OS threads kept for blocking work and returns a
 - host name lookups: `server::resolve_addr` calls `tokio::net::lookup_host`
   for a listen address that isn't `localhost` (in any letter case) or an
   IP address, at startup, Start, Restart and a change of address or port
-  from Settings. reqwest does the same for the service checks.
+  from Settings. reqwest does the same for the service checks;
+- updater filesystem work: startup cleanup of `.old` backups and superseded
+  `~/.vigil/updates/` folders, staging directory setup, `.part` cleanup,
+  persisting updater preferences to `window.json`, and the verified
+  `.new`/`.old` executable swap + relaunch (`apply_staged_update_and_relaunch`).
 
 Pool threads start on demand and leave after 10 s idle (tokio's default),
 so at the default 1 s tick one thread serves every tick.
@@ -221,11 +231,11 @@ The other way round, the runtime reaches the tray with
 |---|---|
 | `Arc<T>` | wherever state is shared |
 | `ArcSwap<T>` | the snapshot and three lazy JSON buffers in `CachedJson`; the hot-reloadable public `api_token` in `PublicAuth` |
-| `tokio::sync::watch` | `closing` (per server run), `auth_epoch` (public WS eviction on `api_token` change), the supervisor's `Status`, the sampler's `readings` and `period`, `AlertEngine`'s `AlertStateSummary` |
+| `tokio::sync::watch` | `closing` (per server run), `auth_epoch` (public WS eviction on `api_token` change), the supervisor's `Status`, the sampler's `readings` and `period`, `AlertEngine`'s `AlertStateSummary`, `UpdateManager`'s change counter |
 | `tokio::sync::Notify` | `Running.shutdown` (per public-server run), `window_stop`, the sampler's `stop`, `ProbeRunner`'s single-flight wakeup |
 | `tokio::sync::mpsc` (unbounded) and `oneshot` | `Command`s to the supervisor and their `Reply` |
 | `std::sync::mpsc` | answers from runtime tasks to the windows; the tray thread's ready signal |
-| `std::sync::Mutex` | `WorkerRegistry`, `HistoryStore`, `AlertEngine` (rules/ring & desktop sink), `ProbeRunner` (cache, 60-sample rolling history & hourly TLS expiry cache), the log buffer and log file, the Windows `gpu` and Linux `gpu-nvml` readers' latest values, `PEEK_PROBLEM`, the tray's `PendingUrl`, `PendingAlerts`, `PendingTelemetry` and `ShutDown` |
+| `std::sync::Mutex` | `WorkerRegistry`, `HistoryStore`, `AlertEngine` (rules/ring & desktop sink), `ProbeRunner` (cache, 60-sample rolling history & hourly TLS expiry cache), `UpdateManager` (brief state snapshot lock, never held across `.await`), the log buffer and log file, the Windows `gpu` and Linux `gpu-nvml` readers' latest values, `PEEK_PROBLEM`, the tray's `PendingUrl`, `PendingAlerts`, `PendingTelemetry` and `ShutDown` |
 | `std::sync::Condvar` | the tray's `ShutDown`, which holds a sign-out until `main` has shut down |
 | atomics | `active_ws`, `max_ws`, `push_interval_ms`, the CPU temperature as `f64` bits |
 | `thread_local!` | tray and window state on the tray thread, Slint's platform |
@@ -267,7 +277,7 @@ with `Interlocked.Exchange`. Readers that took the old one keep using it.
 A `watch` channel holds one value. The sender replaces it; each receiver
 can read the newest value (`borrow()`) or wait until it changes
 (`changed().await`). Values in between are not queued, so a slow receiver
-skips straight to the newest. In TS terms, a `BehaviorSubject`. Six are
+skips straight to the newest. In TS terms, a `BehaviorSubject`. Seven are
 in use:
 
 - **`closing`** ([server/mod.rs](../src/server/mod.rs)) — a
@@ -316,6 +326,12 @@ in use:
   whenever the worst active severity or active alert count changes. On
   Windows, the alert forwarder in `main` awaits `changed()` and updates
   the tray badge and tooltip via `TrayHandle::set_alert_state`.
+- **`UpdateManager::changed`** ([updater.rs](../src/updater.rs)) — a
+  `watch::Sender<u64>` revision counter bumped on every update phase,
+  preference, or download progress change (every 64 KiB). On Windows,
+  `compact::host` and `settings::host` subscribe to it and post `WM_UPDATE` /
+  `WM_UPDATE_CHANGED` so the compact banner and native Settings About tab
+  repaint live without polling.
 
 ### `tokio::sync::Notify`
 

@@ -22,7 +22,7 @@ mod view;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]
-pub use host::{close, show, theme_changed};
+pub use host::{close, show, show_updates, theme_changed};
 
 #[cfg(test)]
 mod tests;

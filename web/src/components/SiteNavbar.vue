@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { config } from "@/config";
 import { useThemeStore } from "@/stores/theme";
 import { useSystemStore } from "@/stores/system";
@@ -25,6 +25,34 @@ const exportOpen = ref(false);
 const exportCopied = ref(false);
 const exportBusy = ref(false);
 let copiedTimer: ReturnType<typeof setTimeout> | null = null;
+let updateFollowupTimer: ReturnType<typeof setTimeout> | null = null;
+
+const updatePillText = computed(() => {
+  const u = control.update;
+  if (!u || !control.hasActionableUpdate) return "";
+  const ver = u.release?.version || u.staged?.version || "";
+  if (u.phase === "ready") return ver ? `Install v${ver}` : "Install update";
+  if (u.phase === "downloading") return ver ? `Downloading v${ver}…` : "Downloading…";
+  return ver ? `v${ver}` : "Update";
+});
+
+watch(
+  () => control.available,
+  (avail) => {
+    if (!avail) return;
+    if (control.update === null) {
+      control.refreshUpdate().catch(() => {});
+    }
+    // One-shot follow-up right after the collector's 5 s startup update check.
+    if (updateFollowupTimer !== null) clearTimeout(updateFollowupTimer);
+    updateFollowupTimer = setTimeout(() => {
+      if (control.available && (!control.update || control.update.phase === "idle" || control.update.phase === "checking")) {
+        control.refreshUpdate().catch(() => {});
+      }
+    }, 7000);
+  },
+  { immediate: true },
+);
 
 const canExport = computed(() => Boolean(system.data?.cpu) && !auth.locked);
 
@@ -47,6 +75,7 @@ onBeforeUnmount(() => {
   document.removeEventListener("click", closeExportOnOutsideClick);
   document.removeEventListener("keydown", closeExportOnEscape);
   if (copiedTimer !== null) clearTimeout(copiedTimer);
+  if (updateFollowupTimer !== null) clearTimeout(updateFollowupTimer);
 });
 
 async function fetchSnapshotExtras(): Promise<{
@@ -327,6 +356,29 @@ const node = computed(() => {
             <font-awesome-icon icon="fa-solid fa-right-from-bracket" />
           </button>
 
+          <!-- Update badge (shown when control API reports an actionable release) -->
+          <button
+            v-if="control.available && control.hasActionableUpdate && frame.framed.value && $route.name !== 'settings'"
+            type="button"
+            class="update-chip"
+            :class="{ 'is-ready': control.update?.phase === 'ready' }"
+            :title="`Vigil update ${updatePillText}`"
+            @click="frame.ask('updates')"
+          >
+            <font-awesome-icon icon="fa-solid fa-download" />
+            <span v-if="!compact">{{ updatePillText }}</span>
+          </button>
+          <RouterLink
+            v-else-if="control.available && control.hasActionableUpdate && $route.name !== 'settings'"
+            class="update-chip"
+            :class="{ 'is-ready': control.update?.phase === 'ready' }"
+            to="/settings#updates"
+            :title="`Vigil update ${updatePillText}`"
+          >
+            <font-awesome-icon icon="fa-solid fa-download" />
+            <span v-if="!compact">{{ updatePillText }}</span>
+          </RouterLink>
+
           <!-- Settings: in the full dashboard's window, where it is a
                window of its own that the collector opens. -->
           <button
@@ -572,6 +624,35 @@ button.nav-button {
 .nav-button.is-copied {
   color: #34d399;
   border-color: #34d399;
+}
+
+.update-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  height: 24px;
+  padding: 0 0.55rem;
+  border-radius: 999px;
+  font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: var(--fs-micro);
+  font-weight: 600;
+  color: #c4b5fd;
+  background: rgba(139, 92, 246, 0.16);
+  border: 1px solid rgba(139, 92, 246, 0.42);
+  text-decoration: none;
+  cursor: pointer;
+  transition: background 0.2s ease, border-color 0.2s ease, color 0.2s ease;
+}
+.update-chip:hover,
+.update-chip:focus-visible {
+  color: #ffffff;
+  background: rgba(139, 92, 246, 0.28);
+  border-color: rgba(167, 139, 250, 0.75);
+}
+.update-chip.is-ready {
+  color: #34d399;
+  background: rgba(52, 211, 153, 0.14);
+  border-color: rgba(52, 211, 153, 0.45);
 }
 
 .export-wrap {

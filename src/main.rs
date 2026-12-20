@@ -24,6 +24,7 @@ mod snapshot;
 mod supervisor;
 #[cfg(windows)]
 mod tray;
+mod updater;
 #[cfg(all(windows, any(target_env = "msvc", feature = "window-on-mingw")))]
 mod window;
 #[cfg(all(windows, not(any(target_env = "msvc", feature = "window-on-mingw"))))]
@@ -67,6 +68,10 @@ const CONTROL_TOKEN_ENV: &str = "VIGIL_CONTROL_TOKEN";
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
     let args = Cli::parse();
+    // If launched by an earlier copy applying a self-update, wait for that
+    // process to exit before claiming the single-instance mutex or binding
+    // the listener port, and remove the replaced ``.old`` executable.
+    updater::handle_post_update_handoff(args.post_update_wait_pid);
 
     // On Windows the collector normally lives in the system tray. The
     // process started from a terminal (or by a double-click) hands over to
@@ -102,6 +107,7 @@ async fn main() -> anyhow::Result<()> {
     // reqwest is built without a bundled crypto provider (see Cargo.toml);
     // install ring as the process-wide default before any client exists.
     let _ = rustls::crypto::ring::default_provider().install_default();
+    updater::spawn_startup_cleanup();
 
     // Double-clicked on Windows with no --port: if the port is taken, use
     // the next free one rather than fail. A port given on the command line
@@ -128,6 +134,9 @@ async fn main() -> anyhow::Result<()> {
     let listener = supervisor.bind().await?;
     supervisor.start_sampler()?;
 
+    let relaunch_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let updater = updater::UpdateManager::new(relaunch_args, tray_mode);
+
     // Requests from the tray menu and Settings.
     let (commands, mut requests) = mpsc::unbounded_channel::<Command>();
     // What Settings shows and changes. The Settings window calls it
@@ -144,6 +153,7 @@ async fn main() -> anyhow::Result<()> {
         alerts: supervisor.sampler_alerts(),
         #[cfg(any(windows, test))]
         probes: supervisor.probes(),
+        updater: updater.clone(),
         started: Instant::now(),
     };
 
@@ -201,6 +211,7 @@ async fn main() -> anyhow::Result<()> {
             supervisor.sampler_history(),
             supervisor.sampler_alerts(),
             supervisor.probes(),
+            updater.clone(),
         ));
         let own = tray::Windows {
             feed,
@@ -314,10 +325,42 @@ async fn main() -> anyhow::Result<()> {
         })
     };
 
+    // Delayed, one-shot startup update check (5 s after launch so boot
+    // latency stays untouched and idle CPU stays zero afterwards).
+    let startup_update_task = {
+        let updater = updater.clone();
+        #[cfg(windows)]
+        let update_tray_handle = tray.as_ref().map(tray::Tray::handle);
+        tokio::spawn(async move {
+            if updater::startup_update_check_disabled() || !updater.snapshot().check_on_launch {
+                return;
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            if !updater.snapshot().check_on_launch {
+                return;
+            }
+            let snap = updater.check(false).await;
+            if snap.has_actionable_update()
+                && let Some(release) = snap.release.as_ref()
+            {
+                tracing::info!(
+                    "Vigil update available: v{} ({})",
+                    release.version,
+                    release.html_url
+                );
+                #[cfg(windows)]
+                if let Some(handle) = update_tray_handle {
+                    handle.notify_update_available(&release.version);
+                }
+            }
+        })
+    };
+
     let result = supervisor.run(&mut requests, wait_for_signal()).await;
     // Nothing more is taken: a request still queued, or sent from now on
     // (by Settings, say), is told at once that Vigil is shutting down.
     drop(requests);
+    startup_update_task.abort();
     probe_monitor_stop.notify_one();
     probe_monitor.abort();
 

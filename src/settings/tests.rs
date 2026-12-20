@@ -1041,3 +1041,126 @@ fn api_token_and_diagnostics_controls_emit_requests_and_render() {
         "Diagnostics copied to clipboard."
     );
 }
+
+#[test]
+fn updates_panel_renders_all_states_and_emits_requests() {
+    use crate::updater::{
+        DownloadProgress, DownloadStage, InstallEligibility, StagedUpdate, UpdateManager,
+        UpdatePhase, UpdateReleaseInfo,
+    };
+    use std::path::PathBuf;
+
+    let mgr = UpdateManager::for_tests();
+    let release = UpdateReleaseInfo {
+        version: "1.3.0".into(),
+        tag_name: "v1.3.0".into(),
+        name: "Vigil v1.3.0".into(),
+        body: "### Highlights\n- Self-updating from GitHub Releases\n- Verified SHA-256 downloads"
+            .into(),
+        html_url: "https://github.com/versyxdigital/vigil/releases/tag/v1.3.0".into(),
+        published_at: Some("2026-12-20T17:08:44Z".into()),
+        asset_name: "vigil.exe".into(),
+        asset_size: 16 * 1024 * 1024,
+        asset_download_url:
+            "https://github.com/versyxdigital/vigil/releases/download/v1.3.0/vigil.exe".into(),
+        checksums_download_url:
+            "https://github.com/versyxdigital/vigil/releases/download/v1.3.0/SHA256SUMS.txt".into(),
+    };
+
+    let mut shown = Shown::new(420, 740, 1.0, true, ABOUT);
+    mgr.set_test_state(
+        UpdatePhase::Available,
+        Some(release.clone()),
+        None,
+        None,
+        None,
+        InstallEligibility::Supported {
+            exe_path: PathBuf::from(r"C:\Apps\Vigil\vigil.exe"),
+        },
+    );
+    shown.view.show_update(&mgr.snapshot());
+    shown.paint();
+    shown.save("settings-about-update-available");
+    assert_eq!(shown.form().get_update_phase(), 3);
+    assert_eq!(shown.form().get_update_version(), "1.3.0");
+    assert!(shown.form().get_update_can_install());
+    assert!(shown.form().get_update_badge());
+
+    shown.form().invoke_download_update();
+    shown.form().invoke_skip_update();
+    shown.form().invoke_set_check_on_launch(false);
+    assert_eq!(
+        shown.asked(),
+        vec![
+            Request::DownloadUpdate,
+            Request::SkipUpdate("1.3.0".into()),
+            Request::CheckOnLaunch(false),
+        ]
+    );
+
+    mgr.set_test_state(
+        UpdatePhase::Downloading,
+        Some(release.clone()),
+        Some(DownloadProgress {
+            downloaded_bytes: 8 * 1024 * 1024,
+            total_bytes: Some(16 * 1024 * 1024),
+            stage: DownloadStage::DownloadingBinary,
+        }),
+        None,
+        None,
+        InstallEligibility::Supported {
+            exe_path: PathBuf::from(r"C:\Apps\Vigil\vigil.exe"),
+        },
+    );
+    shown.view.show_update(&mgr.snapshot());
+    shown.paint();
+    shown.save("settings-about-update-downloading");
+    assert_eq!(shown.form().get_update_phase(), 4);
+    assert!((shown.form().get_update_progress() - 0.5).abs() < 0.01);
+    assert!(shown.form().get_update_progress_label().contains("50%"));
+    shown.form().invoke_cancel_update();
+    assert_eq!(shown.asked(), vec![Request::CancelUpdate]);
+
+    mgr.set_test_state(
+        UpdatePhase::Ready,
+        Some(release.clone()),
+        None,
+        Some(StagedUpdate {
+            version: "1.3.0".into(),
+            staged_path: PathBuf::from(r"C:\Users\demo\.vigil\updates\v1.3.0\vigil.exe"),
+            sha256_hex: "328e1dd0c00dcd789c6225dbcdd502984610d62275fbe21ed9db3f181f8f1ec0".into(),
+            size_bytes: 16 * 1024 * 1024,
+        }),
+        None,
+        InstallEligibility::Supported {
+            exe_path: PathBuf::from(r"C:\Apps\Vigil\vigil.exe"),
+        },
+    );
+    shown.view.show_update(&mgr.snapshot());
+    shown.paint();
+    shown.save("settings-about-update-ready");
+    assert_eq!(shown.form().get_update_phase(), 5);
+    assert!(shown.form().get_update_sha256().contains("328e1dd0"));
+    shown.form().invoke_install_update();
+    assert_eq!(shown.asked(), vec![Request::InstallUpdate]);
+
+    mgr.set_test_state(
+        UpdatePhase::Error,
+        Some(release),
+        None,
+        None,
+        Some("GitHub API rate limit reached (HTTP 403).".into()),
+        InstallEligibility::ReadOnlyDirectory {
+            exe_path: PathBuf::from(r"C:\Program Files\Vigil\vigil.exe"),
+        },
+    );
+    shown.view.show_update(&mgr.snapshot());
+    shown.paint();
+    assert_eq!(shown.form().get_update_phase(), 7);
+    shown.form().invoke_check_updates();
+    shown.form().invoke_open_update_folder();
+    assert_eq!(
+        shown.asked(),
+        vec![Request::CheckUpdates, Request::OpenUpdateFolder]
+    );
+}

@@ -191,6 +191,36 @@ export global Form {
     callback open-link(string);
     callback quit();
 
+    // Updates (GitHub Releases).
+    // 0 Idle, 1 Checking, 2 UpToDate, 3 Available, 4 Downloading,
+    // 5 Ready, 6 Installing, 7 Error.
+    in property <int> update-phase;
+    in property <string> update-pill;
+    // 0 muted, 1 ok, 2 primary/violet, 3 warn, 4 crit.
+    in property <int> update-pill-kind;
+    in property <string> update-version;
+    in property <string> update-title;
+    in property <string> update-meta;
+    in property <string> update-notes;
+    in property <string> update-url: "https://github.com/versyxdigital/vigil/releases";
+    in property <string> update-status-text;
+    in property <string> update-notice;
+    in property <float> update-progress;
+    in property <string> update-progress-label;
+    in property <string> update-sha256;
+    in property <string> update-error;
+    in property <bool> update-can-install;
+    in property <bool> update-has-folder;
+    in property <bool> update-check-on-launch: true;
+    in property <bool> update-badge;
+    callback check-updates();
+    callback download-update();
+    callback cancel-update();
+    callback install-update();
+    callback skip-update();
+    callback set-check-on-launch(bool);
+    callback open-update-folder();
+
     // The window.
     callback minimize();
     callback close();
@@ -1917,6 +1947,393 @@ component AboutPanel inherits Panel {
     }
 }
 
+component UpdatesPanel inherits Panel {
+    property <int> phase: Form.update-phase;
+    changed phase => {
+        Pointer.over-link = 0;
+    }
+
+    title: "UPDATES";
+    glyph: Icons.download;
+    pill: Form.update-pill;
+    pill-color: Form.update-pill-kind == 1 ? Theme.ok
+        : Form.update-pill-kind == 2 ? Theme.accent
+        : Form.update-pill-kind == 3 ? Theme.warn
+        : Form.update-pill-kind == 4 ? Theme.crit
+        : Theme.muted;
+
+    Toggle {
+        on: Form.update-check-on-launch;
+        label: "Check for updates on launch";
+        enabled: Form.update-phase != 6;
+        toggled => {
+            Form.set-check-on-launch(!Form.update-check-on-launch);
+        }
+    }
+
+    // Idle (0) or UpToDate (2)
+    if Form.update-phase == 0 || Form.update-phase == 2: VerticalLayout {
+        spacing: 6px;
+        Help {
+            text: Form.update-status-text != ""
+                ? Form.update-status-text
+                : "Checks GitHub Releases (versyxdigital/vigil) for newer stable builds.";
+            color: Form.update-phase == 2 ? Theme.soft : Theme.muted;
+        }
+        if Form.update-notice != "": Rectangle {
+            border-radius: 6px;
+            background: Theme.warn.with-alpha(0.08);
+            border-width: 1px;
+            border-color: Theme.warn.with-alpha(0.35);
+            HorizontalLayout {
+                padding: 7px;
+                Text {
+                    text: Form.update-notice;
+                    font-size: 10px;
+                    color: Theme.soft;
+                    wrap: word-wrap;
+                }
+            }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            Button {
+                text: Form.update-phase == 2 ? "Check again" : "Check for updates";
+                glyph: Icons.arrow-rotate-right;
+                clicked => {
+                    Form.check-updates();
+                }
+            }
+            Rectangle {
+                horizontal-stretch: 1;
+            }
+            Link {
+                text: "GitHub Releases";
+                address: Form.update-url;
+            }
+        }
+    }
+
+    // Checking (1)
+    if Form.update-phase == 1: VerticalLayout {
+        spacing: 6px;
+        Text {
+            text: "Checking GitHub Releases for updates…";
+            font-size: 10.5px;
+            color: Theme.text;
+        }
+        Help {
+            text: "versyxdigital/vigil";
+            color: Theme.muted;
+        }
+    }
+
+    // Available (3)
+    if Form.update-phase == 3: VerticalLayout {
+        spacing: 8px;
+        HorizontalLayout {
+            spacing: 6px;
+            Text {
+                text: "v" + Form.version;
+                font-family: Type.mono;
+                font-size: 10.5px;
+                color: Theme.muted;
+                vertical-alignment: center;
+            }
+            Text {
+                text: "→";
+                font-size: 10.5px;
+                color: Theme.dim;
+                vertical-alignment: center;
+            }
+            Rectangle {
+                height: 18px;
+                border-radius: 4px;
+                background: Theme.primary.with-alpha(0.16);
+                border-width: 1px;
+                border-color: Theme.primary.with-alpha(0.45);
+                HorizontalLayout {
+                    padding-left: 6px;
+                    padding-right: 6px;
+                    Text {
+                        text: "v" + Form.update-version;
+                        font-family: Type.mono-semibold;
+                        font-size: 10px;
+                        color: Theme.accent;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+            Rectangle {
+                horizontal-stretch: 1;
+            }
+            if Form.update-meta != "": Text {
+                text: Form.update-meta;
+                font-family: Type.mono;
+                font-size: 9.5px;
+                color: Theme.dim;
+                vertical-alignment: center;
+            }
+        }
+        if Form.update-title != "": Text {
+            text: Form.update-title;
+            font-size: 10.5px;
+            font-weight: 600;
+            color: Theme.text;
+            overflow: elide;
+        }
+        if Form.update-notes != "": Rectangle {
+            border-radius: 6px;
+            background: Theme.field;
+            border-width: 1px;
+            border-color: Theme.border;
+            VerticalLayout {
+                padding: 8px;
+                Text {
+                    text: Form.update-notes;
+                    font-size: 10px;
+                    color: Theme.soft;
+                    wrap: word-wrap;
+                }
+            }
+        }
+        if Form.update-notice != "": Rectangle {
+            border-radius: 6px;
+            background: Theme.warn.with-alpha(0.08);
+            border-width: 1px;
+            border-color: Theme.warn.with-alpha(0.35);
+            HorizontalLayout {
+                padding: 7px;
+                Text {
+                    text: Form.update-notice;
+                    font-size: 10px;
+                    color: Theme.soft;
+                    wrap: word-wrap;
+                }
+            }
+        }
+        HorizontalLayout {
+            spacing: 6px;
+            Button {
+                text: Form.update-can-install ? "Download & update" : "Download & verify";
+                glyph: Icons.download;
+                kind: 1;
+                clicked => {
+                    Form.download-update();
+                }
+            }
+            Button {
+                text: "Skip";
+                kind: 3;
+                clicked => {
+                    Form.skip-update();
+                }
+            }
+            Rectangle {
+                horizontal-stretch: 1;
+            }
+            Link {
+                text: "Release notes";
+                address: Form.update-url;
+            }
+        }
+    }
+
+    // Downloading (4)
+    if Form.update-phase == 4: VerticalLayout {
+        spacing: 7px;
+        HorizontalLayout {
+            spacing: 6px;
+            Text {
+                horizontal-stretch: 1;
+                text: Form.update-status-text;
+                font-size: 10.5px;
+                font-weight: 500;
+                color: Theme.text;
+                overflow: elide;
+            }
+            Text {
+                text: "v" + Form.update-version;
+                font-family: Type.mono;
+                font-size: 10px;
+                color: Theme.accent;
+            }
+        }
+        Rectangle {
+            height: 6px;
+            border-radius: 3px;
+            background: Theme.track;
+            clip: true;
+            Rectangle {
+                x: 0;
+                y: 0;
+                height: parent.height;
+                width: parent.width * clamp(Form.update-progress, 0.0, 1.0);
+                border-radius: 3px;
+                background: Theme.primary;
+            }
+        }
+        HorizontalLayout {
+            spacing: 6px;
+            Text {
+                text: "vigil.exe";
+                font-family: Type.mono;
+                font-size: 9.5px;
+                color: Theme.muted;
+            }
+            Rectangle {
+                horizontal-stretch: 1;
+            }
+            Text {
+                text: Form.update-progress-label;
+                font-family: Type.mono;
+                font-size: 9.5px;
+                color: Theme.muted;
+            }
+        }
+        Help {
+            text: "Verifying Windows PE header and SHA-256 against GitHub Releases. Nothing restarts until you confirm.";
+        }
+        HorizontalLayout {
+            alignment: start;
+            Button {
+                text: "Cancel";
+                clicked => {
+                    Form.cancel-update();
+                }
+            }
+        }
+    }
+
+    // Ready (5)
+    if Form.update-phase == 5: VerticalLayout {
+        spacing: 8px;
+        Rectangle {
+            border-radius: 6px;
+            background: Theme.ok.with-alpha(0.09);
+            border-width: 1px;
+            border-color: Theme.ok.with-alpha(0.35);
+            VerticalLayout {
+                padding: 8px;
+                spacing: 3px;
+                Text {
+                    text: "Vigil v" + Form.update-version + " verified and ready";
+                    font-size: 10.5px;
+                    font-weight: 600;
+                    color: Theme.ok;
+                }
+                Text {
+                    text: Form.update-sha256 + (Form.update-meta != "" ? " · " + Form.update-meta : "");
+                    font-family: Type.mono;
+                    font-size: 9.5px;
+                    color: Theme.soft;
+                    overflow: elide;
+                }
+            }
+        }
+        if Form.update-notice != "": Rectangle {
+            border-radius: 6px;
+            background: Theme.warn.with-alpha(0.08);
+            border-width: 1px;
+            border-color: Theme.warn.with-alpha(0.35);
+            HorizontalLayout {
+                padding: 7px;
+                Text {
+                    text: Form.update-notice;
+                    font-size: 10px;
+                    color: Theme.soft;
+                    wrap: word-wrap;
+                }
+            }
+        }
+        HorizontalLayout {
+            spacing: 6px;
+            if Form.update-can-install: Button {
+                text: "Install & restart";
+                glyph: Icons.download;
+                kind: 1;
+                clicked => {
+                    Form.install-update();
+                }
+            }
+            if !Form.update-can-install && Form.update-has-folder: Button {
+                text: "Open folder";
+                glyph: Icons.folder-open;
+                kind: 1;
+                clicked => {
+                    Form.open-update-folder();
+                }
+            }
+            Rectangle {
+                horizontal-stretch: 1;
+            }
+            Link {
+                text: "GitHub Releases";
+                address: Form.update-url;
+            }
+        }
+    }
+
+    // Installing (6)
+    if Form.update-phase == 6: VerticalLayout {
+        spacing: 4px;
+        Text {
+            text: "Replacing vigil.exe and restarting Vigil…";
+            font-size: 10.5px;
+            font-weight: 600;
+            color: Theme.text;
+        }
+        Help {
+            text: "Vigil will close briefly and relaunch automatically as v" + Form.update-version + ".";
+        }
+    }
+
+    // Error (7)
+    if Form.update-phase == 7: VerticalLayout {
+        spacing: 8px;
+        Rectangle {
+            border-radius: 6px;
+            background: Theme.crit.with-alpha(0.08);
+            border-width: 1px;
+            border-color: Theme.crit.with-alpha(0.4);
+            HorizontalLayout {
+                padding: 8px;
+                Text {
+                    text: Form.update-error;
+                    font-size: 10px;
+                    color: Theme.text;
+                    wrap: word-wrap;
+                }
+            }
+        }
+        HorizontalLayout {
+            spacing: 6px;
+            Button {
+                text: "Try again";
+                glyph: Icons.arrow-rotate-right;
+                clicked => {
+                    Form.check-updates();
+                }
+            }
+            if Form.update-version != "": Button {
+                text: "Retry download";
+                glyph: Icons.download;
+                kind: 3;
+                clicked => {
+                    Form.download-update();
+                }
+            }
+            Rectangle {
+                horizontal-stretch: 1;
+            }
+            Link {
+                text: "GitHub Releases";
+                address: Form.update-url;
+            }
+        }
+    }
+}
+
 component DiagnosticsPanel inherits Panel {
     title: "DIAGNOSTICS";
     glyph: Icons.clipboard;
@@ -2028,6 +2445,14 @@ component Tabs inherits Rectangle {
                 color: cell.active ? Theme.accent : area.has-hover ? Theme.text : Theme.muted;
                 horizontal-alignment: center;
                 vertical-alignment: center;
+            }
+            if index == 5 && Form.update-badge: Rectangle {
+                x: (parent.width + label.preferred-width) / 2 + 3px;
+                y: 8px;
+                width: 5px;
+                height: 5px;
+                border-radius: 2.5px;
+                background: Form.update-phase == 5 ? Theme.ok : Theme.accent;
             }
             if cell.active: Rectangle {
                 y: parent.height - 2px;
@@ -2147,6 +2572,7 @@ export component SettingsWindow inherits Window {
         y: root.top;
         height: root.height - root.top;
         AboutPanel { }
+        UpdatesPanel { }
         DiagnosticsPanel { }
     }
 }

@@ -19,6 +19,7 @@ use crate::history::HistoryPoints;
 use crate::native::ui::{Charts, CompactWindow, DiskRow, ProcessRow, ReadingBand, ServiceRow};
 use crate::server::probes::ProbeResult;
 use crate::snapshot::{DiskInfo, Snapshot};
+use crate::updater::{UpdatePhase, UpdateSnapshot};
 
 /// A response slower than this, in milliseconds, counts as slow (the web
 /// dashboard's ``config.services.thresholds.slow``).
@@ -72,6 +73,47 @@ impl Series {
         .into_iter()
         .find(|series| series.index() == index)
     }
+}
+
+/// Reflects an actionable update (available, downloading, or verified & ready)
+/// into the compact window's slim top banner. Hidden when up to date or skipped.
+pub fn show_update(ui: &CompactWindow, snapshot: &UpdateSnapshot) {
+    if !snapshot.has_actionable_update() {
+        ui.set_update_banner_text(SharedString::default());
+        ui.set_update_banner_action(SharedString::default());
+        ui.set_update_banner_ready(false);
+        return;
+    }
+
+    let version = snapshot
+        .release
+        .as_ref()
+        .map(|r| r.version.as_str())
+        .or_else(|| snapshot.staged.as_ref().map(|s| s.version.as_str()))
+        .unwrap_or_default();
+
+    let (text, action, ready) = match snapshot.phase {
+        UpdatePhase::Available => (format!("Update v{version} available"), "Review", false),
+        UpdatePhase::Downloading => {
+            let suffix = snapshot
+                .progress
+                .and_then(|p| {
+                    let total = p.total_bytes.filter(|&t| t > 0)?;
+                    let pct =
+                        ((p.downloaded_bytes as f64 / total as f64) * 100.0).clamp(0.0, 100.0);
+                    Some(format!(" ({pct:.0}%)"))
+                })
+                .unwrap_or_default();
+            (format!("Downloading v{version}…{suffix}"), "View", false)
+        }
+        UpdatePhase::Ready => (format!("Vigil v{version} ready"), "Install", true),
+        UpdatePhase::Installing => (format!("Installing v{version}…"), "", true),
+        _ => (String::new(), "", false),
+    };
+
+    ui.set_update_banner_text(text.into());
+    ui.set_update_banner_action(action.into());
+    ui.set_update_banner_ready(ready);
 }
 
 /// The last ``HISTORY`` readings, oldest first: a minute at the usual one

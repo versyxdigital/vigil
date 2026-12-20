@@ -15,6 +15,7 @@ use std::sync::mpsc as std_mpsc;
 use std::time::Instant;
 
 use slint::ComponentHandle;
+use tokio::task::JoinHandle;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, GetWindowRect, HTCLIENT, IDC_HAND, IDC_IBEAM, LoadCursorW, PostMessageW,
@@ -48,6 +49,9 @@ const FIRST_NUDGE: i32 = 40;
 const WM_ASKED: u32 = WM_APP + 1;
 /// Posted by the collector's thread: a job has come back.
 const WM_FINISHED: u32 = WM_APP + 2;
+/// Posted when the shared ``UpdateManager`` changes state or download progress.
+const WM_UPDATE_CHANGED: u32 = WM_APP + 3;
+const ABOUT_TAB: i32 = 5;
 const LOOK_TIMER: usize = FIRST_OWN_TIMER;
 /// How often the window looks at where things stand and at the log.
 const LOOK_EVERY_MS: u32 = 1000;
@@ -71,6 +75,8 @@ struct Open {
     /// Where finished jobs arrive, and the end handed to each.
     finished: std_mpsc::Receiver<Finished>,
     report: std_mpsc::Sender<Finished>,
+    /// Background task waking this window when ``Panel::updater`` changes.
+    updater_forward: JoinHandle<()>,
 }
 
 thread_local! {
@@ -88,17 +94,48 @@ fn open() -> Option<Rc<Open>> {
 /// to the front. ``runtime`` is the collector's thread. An error means
 /// there is no window to show.
 pub fn show(panel: &Panel, runtime: &tokio::runtime::Handle) -> Result<(), String> {
-    if let Some(open) = open() {
+    show_tab(panel, runtime, None, false)
+}
+
+/// Opens Settings straight to the About / Updates tab and optionally kicks off
+/// an immediate update check.
+pub fn show_updates(
+    panel: &Panel,
+    runtime: &tokio::runtime::Handle,
+    check_now: bool,
+) -> Result<(), String> {
+    show_tab(panel, runtime, Some(ABOUT_TAB), check_now)
+}
+
+fn show_tab(
+    panel: &Panel,
+    runtime: &tokio::runtime::Handle,
+    tab: Option<i32>,
+    check_now: bool,
+) -> Result<(), String> {
+    let open = if let Some(open) = open() {
         frame::bring_forward(open.shell.hwnd);
-        return Ok(());
+        open
+    } else {
+        raise(
+            panel,
+            runtime,
+            config::window_look(),
+            config::window_place(WindowKind::Settings),
+            config::peek_settings(),
+        )?
+    };
+    if let Some(tab) = tab {
+        open.view.set_tab(tab);
     }
-    raise(
-        panel,
-        runtime,
-        config::window_look(),
-        config::window_place(WindowKind::Settings),
-        config::peek_settings(),
-    )?;
+    open.view.show_update(&open.panel.update_status());
+    if check_now {
+        let panel = open.panel.clone();
+        open.runtime.spawn(async move {
+            let _ = panel.check_updates(true).await;
+        });
+    }
+    open.shell.keep_time();
     Ok(())
 }
 
@@ -163,6 +200,20 @@ fn raise(
         &live.hotkey,
         live.hotkey_registered,
     );
+    view.show_update(&panel.update_status());
+    let updater_forward = runtime.spawn({
+        let mut updates = panel.updater.subscribe();
+        let hwnd = hwnd as usize;
+        async move {
+            while updates.changed().await.is_ok() {
+                // SAFETY: posting to a window from another thread is allowed;
+                // once the window has gone it fails and this task ends.
+                if unsafe { PostMessageW(hwnd as HWND, WM_UPDATE_CHANGED, 0, 0) } == 0 {
+                    break;
+                }
+            }
+        }
+    });
     let (report, finished) = std_mpsc::channel();
     let open = Rc::new(Open {
         shell: Shell::new(hwnd, surface),
@@ -172,6 +223,7 @@ fn raise(
         asked,
         finished,
         report,
+        updater_forward,
     });
     OPEN.set(Some(open.clone()));
 
@@ -203,6 +255,7 @@ pub fn close() {
 /// Takes the window off the screen and apart, and says where it was.
 fn shut() -> Option<WindowPlace> {
     let open = OPEN.take()?;
+    open.updater_forward.abort();
     open.shell.destroy()
 }
 
@@ -267,6 +320,39 @@ impl Open {
                 let result = crate::native::clipboard::set(&markdown)
                     .map(|()| "Diagnostics copied to clipboard.");
                 self.view.diagnostics_result(result, Instant::now());
+            }
+            Request::CheckUpdates => {
+                let panel = self.panel.clone();
+                self.runtime.spawn(async move {
+                    let _ = panel.check_updates(true).await;
+                });
+            }
+            Request::DownloadUpdate => {
+                let panel = self.panel.clone();
+                self.runtime.spawn(async move {
+                    let _ = panel.start_update_download();
+                });
+            }
+            Request::CancelUpdate => {
+                let snap = self.panel.cancel_update_download();
+                self.view.show_update(&snap);
+            }
+            Request::InstallUpdate => {
+                let panel = self.panel.clone();
+                self.runtime.spawn(async move {
+                    let _ = panel.install_update().await;
+                });
+            }
+            Request::SkipUpdate(version) => {
+                let snap = self.panel.set_update_prefs(None, Some(Some(version)));
+                self.view.show_update(&snap);
+            }
+            Request::CheckOnLaunch(enabled) => {
+                let snap = self.panel.set_update_prefs(Some(enabled), None);
+                self.view.show_update(&snap);
+            }
+            Request::OpenUpdateFolder => {
+                let _ = self.panel.open_update_folder();
             }
             // The addresses are the layout's own; only web addresses go
             // to the browser all the same.
@@ -461,6 +547,11 @@ unsafe extern "system" fn window_proc(
                 open.shell.keep_time();
                 0
             }
+            WM_UPDATE_CHANGED => {
+                open.view.show_update(&open.panel.update_status());
+                open.shell.keep_time();
+                0
+            }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
     }
@@ -553,6 +644,7 @@ mod tests {
             probes: Arc::new(crate::server::probes::ProbeRunner::new(
                 crate::server::probes_client().expect("probes client"),
             )),
+            updater: crate::updater::UpdateManager::for_tests(),
             started: Instant::now(),
         };
         let runtime = handle_rx.recv().expect("the runtime's handle");

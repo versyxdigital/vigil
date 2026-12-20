@@ -18,8 +18,14 @@ $ vigil --port 4500
 1. `#[tokio::main(flavor = "current_thread")]` builds a single-threaded
    runtime and enters [`async fn main`](../src/main.rs).
 2. [`Cli::parse()`](../src/cli.rs) reads the flags: `--address` and
-   `--port`, each overriding settings.json for this run, and
-   `--foreground`, which only has an effect on Windows.
+   `--port`, each overriding settings.json for this run, `--foreground`
+   (which only has an effect on Windows), and the hidden
+   `--post-update-wait-pid <PID>` flag passed when an updated `vigil.exe`
+   relaunches itself. When that flag is present,
+   [`updater::handle_post_update_handoff`](../src/updater.rs) runs before
+   the launcher/single-instance check: it waits up to 15 s for the replaced
+   PID to exit so `Global\VigilCollector` and the port are free, then cleans
+   up `vigil.exe.old` and staged binaries under `~/.vigil/updates/`.
 3. **Windows: the launcher hand-off.** [`tray::mode`](../src/tray.rs)
    picks one of three modes:
    - `Tray` when `VIGIL_TRAY_CHILD=1`: this is the background copy.
@@ -189,7 +195,13 @@ $ vigil --port 4500
     `supervisor.readings()` for the live hover tooltip and opt-in meter icon.
     On every platform, `main` also spawns a 30 s background probe-alert monitor
     that checks configured probes only when alerts are on and no viewer has
-    polled `/probes` recently.
+    polled `/probes` recently, a one-shot background startup cleanup for stale
+    `.old` backups and superseded `~/.vigil/updates/` folders, and (when
+    `check_on_launch` is enabled and `VIGIL_DISABLE_STARTUP_UPDATE_CHECK` is
+    unset) a one-shot GitHub Releases update check 5 seconds after launch.
+    When that check discovers an unskipped newer stable release on Windows
+    tray mode, it sends a native tray notification whose click opens Settings
+    straight to the About tab.
 19. [`supervisor.run(&mut requests, wait_for_signal())`](../src/supervisor.rs)
     is the run loop. It `select!`s over three things: the signal future,
     the next `Command`, and the running server's `JoinHandle`. Commands
@@ -630,6 +642,41 @@ Start, Stop and Restart, from the tray menu or Settings
 (`Panel::server`), are `Command`s on the same channel. Restart is
 `stop`, then `adopt(config::read_settings())`, then `start`, so it also
 picks up a hand edit of settings.json.
+
+## Checking for and installing an update
+
+1. A check starts either automatically 5 s after launch (once, silently
+   ignoring transient network errors so offline hosts never see a red error)
+   or manually from Settings → About, the tray menu, or
+   `POST /control/update/check`. [`UpdateManager`](../src/updater.rs) queries
+   `https://api.github.com/repos/versyxdigital/vigil/releases/latest` over
+   pinned TLS 1.2+ with a strict GitHub host/redirect allowlist and
+   `If-None-Match` ETag caching (`304 Not Modified`), requiring both
+   `vigil.exe` and `SHA256SUMS.txt` assets before advertising a release.
+2. When the user starts a download (native Settings button or
+   `POST /control/update/download`), `UpdateManager` spawns an async task that
+   fetches `SHA256SUMS.txt` (capped at 64 KiB), streams `vigil.exe` (capped at
+   256 MiB) into a unique `~/.vigil/updates/v<version>/vigil.exe.<rand>.part`
+   file guarded by `PartFileGuard`, publishes `DownloadProgress` every 64 KiB
+   over its `watch<u64>` change counter (waking the native Settings window via
+   `WM_UPDATE_CHANGED` and the compact banner via `WM_UPDATE`, while the web
+   Settings page polls every 300 ms only while busy), verifies both the Windows
+   PE `MZ` header and constant-time SHA-256 digest, and atomically renames the
+   verified file to `vigil.exe`. Cancelling aborts the task and deletes the
+   `.part` file.
+3. Clicking **Install & restart** (or `POST /control/update/install`) on a
+   supported Windows install runs `apply_staged_update_and_relaunch` on the
+   blocking pool: it re-verifies the staged file from disk (refusing symlinks
+   and NTFS reparse points), copies and fsyncs it beside the running binary as
+   `<exe>.new`, moves the running binary to `<exe>.old`, promotes `<exe>.new`
+   into place, and launches the new executable directly (zero shell scripts)
+   with `--post-update-wait-pid <pid>` (preserving `VIGIL_TRAY_CHILD=1` in
+   tray mode or the original CLI arguments in foreground mode). Any failure
+   rolls `<exe>.old` back into place immediately without quitting; on success,
+   `UpdateManager` sends `Command::Quit` so the old copy exits cleanly while
+   the new copy waits on its PID and takes over. On read-only directories or
+   Cargo development builds, Vigil still downloads and verifies the binary and
+   offers **Open folder** instead of in-place replacement.
 
 ## Shutdown
 

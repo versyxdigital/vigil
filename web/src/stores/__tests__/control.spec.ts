@@ -142,4 +142,72 @@ describe("Control Store", () => {
 
     expect(control.logs.map((line) => line.text)).toEqual(["new"]);
   });
+
+  it("tracks update state across check, download, cancel, install, prefs and open-folder", async () => {
+    const baseSnapshot = {
+      current_version: "1.2.1",
+      phase: "available" as const,
+      check_on_launch: true,
+      eligibility: "supported" as const,
+      releases_url: "https://github.com/versyxdigital/vigil/releases",
+      release: {
+        version: "1.3.0",
+        tag_name: "v1.3.0",
+        name: "Vigil v1.3.0",
+        body: "Release notes",
+        published_at: "2026-12-20T00:00:00Z",
+        html_url: "https://github.com/versyxdigital/vigil/releases/tag/v1.3.0",
+        asset_name: "vigil.exe",
+        asset_size: 4_000_000,
+      },
+      latest_version: "1.3.0",
+      checked_at: 1797724800,
+    };
+
+    fetchMock
+      .mockReturnValueOnce(answer(200, baseSnapshot))
+      .mockReturnValueOnce(answer(200, { ...baseSnapshot, phase: "checking" }))
+      .mockReturnValueOnce(answer(200, { ...baseSnapshot, phase: "downloading" }))
+      .mockReturnValueOnce(answer(200, { ...baseSnapshot, phase: "available" }))
+      .mockReturnValueOnce(
+        answer(200, { ...baseSnapshot, skipped_version: "1.3.0", check_on_launch: false }),
+      )
+      .mockReturnValueOnce(answer(200, { ...baseSnapshot, phase: "installing" }))
+      .mockReturnValueOnce(answer(204));
+
+    const control = useControlStore();
+    expect(control.hasActionableUpdate).toBe(false);
+
+    await control.refreshUpdate();
+    expect(control.hasActionableUpdate).toBe(true);
+    expect(fetchMock.mock.calls[0][0]).toMatch(/\/control\/update$/);
+
+    await control.checkUpdates();
+    expect(fetchMock.mock.calls[1][0]).toMatch(/\/control\/update\/check$/);
+    expect(fetchMock.mock.calls[1][1].method).toBe("POST");
+
+    await control.downloadUpdate();
+    expect(fetchMock.mock.calls[2][0]).toMatch(/\/control\/update\/download$/);
+    expect(control.hasActionableUpdate).toBe(true);
+
+    await control.cancelUpdate();
+    expect(fetchMock.mock.calls[3][0]).toMatch(/\/control\/update\/cancel$/);
+
+    await control.setUpdatePrefs({ check_on_launch: false, skip_version: "1.3.0" });
+    expect(fetchMock.mock.calls[4][0]).toMatch(/\/control\/update\/prefs$/);
+    expect(fetchMock.mock.calls[4][1].method).toBe("PUT");
+    expect(JSON.parse(fetchMock.mock.calls[4][1].body)).toEqual({
+      check_on_launch: false,
+      skip_version: "1.3.0",
+    });
+    // Skipping the available version suppresses the actionable badge.
+    expect(control.hasActionableUpdate).toBe(false);
+
+    await control.installUpdate();
+    expect(fetchMock.mock.calls[5][0]).toMatch(/\/control\/update\/install$/);
+
+    await control.openUpdateFolder();
+    expect(fetchMock.mock.calls[6][0]).toMatch(/\/control\/update\/open-folder$/);
+    expect(fetchMock.mock.calls[6][1].method).toBe("POST");
+  });
 });
