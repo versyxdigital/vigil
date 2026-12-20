@@ -71,3 +71,23 @@ export function formatMinutes(mins: number): string {
   if (m === 0) return `${h}h`;
   return `${h}h ${m}m`;
 }
+
+/** Formats negotiated link speed ("1 Gbps", "2.5 Gbps", "100 Mbps"), or null when unknown. */
+export function formatLinkSpeed(mbps?: number | null): string | null {
+  if (!mbps || !Number.isFinite(mbps) || mbps <= 0) return null;
+  if (mbps >= 1000) {
+    const gbps = mbps / 1000;
+    return `${Number.isInteger(gbps) ? gbps.toFixed(0) : gbps.toFixed(1)} Gbps`;
+  }
+  return `${Math.round(mbps)} Mbps`;
+}
+
+/** Formats non-zero interface drop / error counts for compact badges. */
+export function formatNetIssue(drops: number, errors: number): string | null {
+  const d = Number.isFinite(drops) && drops > 0 ? Math.round(drops) : 0;
+  const e = Number.isFinite(errors) && errors > 0 ? Math.round(errors) : 0;
+  if (d > 0 && e > 0) return `${d} drop · ${e} err`;
+  if (d > 0) return `${d} drop`;
+  if (e > 0) return `${e} err`;
+  return null;
+}

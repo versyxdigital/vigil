@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { diskName, diskThroughput, gpuModel, memoryName, shownDisks } from "../hardware";
+import {
+  diskName,
+  diskThroughput,
+  formatLinkSpeed,
+  formatNetIssue,
+  gpuModel,
+  memoryName,
+  shownDisks,
+} from "../hardware";
 
 describe("hardware names", () => {
   it("leaves a graphics card's maker off its model", () => {
@@ -65,5 +73,20 @@ describe("disks", () => {
     expect(diskThroughput(quiet, [busy, quiet], io(5000, 0))).toBeNull();
     // An only disk does all of the machine's reading and writing.
     expect(diskThroughput(quiet, [quiet], io(5000, 0))).toBe(5000);
+  });
+});
+
+describe("network helpers", () => {
+  it("formats link speeds and non-zero drop or error badges", () => {
+    expect(formatLinkSpeed(undefined)).toBeNull();
+    expect(formatLinkSpeed(0)).toBeNull();
+    expect(formatLinkSpeed(100)).toBe("100 Mbps");
+    expect(formatLinkSpeed(1000)).toBe("1 Gbps");
+    expect(formatLinkSpeed(2500)).toBe("2.5 Gbps");
+
+    expect(formatNetIssue(0, 0)).toBeNull();
+    expect(formatNetIssue(3, 0)).toBe("3 drop");
+    expect(formatNetIssue(0, 2)).toBe("2 err");
+    expect(formatNetIssue(3, 2)).toBe("3 drop · 2 err");
   });
 });

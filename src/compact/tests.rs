@@ -764,3 +764,106 @@ fn update_banner_renders_in_compact_mode_and_opens_updates() {
     shown.click(200.0, 55.0);
     assert!(opened.get());
 }
+
+#[test]
+fn expandable_cpu_cores_and_network_interfaces_render_and_persist() {
+    use crate::native::ui::Host;
+    use crate::snapshot::NetInterface;
+
+    fn rich(second: u32) -> Snapshot {
+        let mut s = snapshot(second);
+        s.cpu.per_core = vec![
+            14.2, 42.8, 86.0, 97.4, 8.5, 23.1, 31.0, 5.2, 62.4, 19.8, 11.0, 4.1, 28.6, 51.2, 3.0,
+            0.0,
+        ];
+        s.network_interfaces = vec![
+            NetInterface {
+                name: "Ethernet".into(),
+                rx_bytes_per_sec: 937_500,
+                tx_bytes_per_sec: 392_600,
+                speed_mbps: Some(2500),
+                error_in: 0,
+                error_out: 0,
+                dropin: 0,
+                dropout: 0,
+            },
+            NetInterface {
+                name: "Wi-Fi".into(),
+                rx_bytes_per_sec: 12_400,
+                tx_bytes_per_sec: 4_800,
+                speed_mbps: Some(866),
+                error_in: 0,
+                error_out: 0,
+                dropin: 0,
+                dropout: 0,
+            },
+            NetInterface {
+                name: "Tailscale".into(),
+                rx_bytes_per_sec: 2_100,
+                tx_bytes_per_sec: 1_050,
+                speed_mbps: None,
+                error_in: 0,
+                error_out: 0,
+                dropin: 3,
+                dropout: 0,
+            },
+        ];
+        s
+    }
+
+    let mut shown = Shown::of(rich, 420, 820, 1.0, true);
+    assert!(shown.ui.get_cpu_has_cores());
+    assert_eq!(shown.ui.get_network_interface_count(), 3);
+    // While collapsed, neither model is populated (zero per-tick overhead).
+    assert_eq!(shown.ui.get_cpu_cores().row_count(), 0);
+    assert_eq!(shown.ui.get_net_interfaces().row_count(), 0);
+
+    let cpu_events = Rc::new(RefCell::new(Vec::new()));
+    let net_events = Rc::new(RefCell::new(Vec::new()));
+    let host = shown.ui.global::<Host>();
+    let ui_weak_cpu = shown.ui.as_weak();
+    host.on_set_cpu_cores_open({
+        let log = cpu_events.clone();
+        move |v| {
+            log.borrow_mut().push(v);
+            if v && let Some(ui) = ui_weak_cpu.upgrade() {
+                view::show_cpu_cores(&ui, &rich(59));
+            }
+        }
+    });
+    let ui_weak_net = shown.ui.as_weak();
+    host.on_set_net_interfaces_open({
+        let log = net_events.clone();
+        move |v| {
+            log.borrow_mut().push(v);
+            if v && let Some(ui) = ui_weak_net.upgrade() {
+                view::show_net_interfaces(&ui, &rich(59));
+            }
+        }
+    });
+
+    // Hovering the CPU card asks for the hand cursor; clicking toggles open.
+    let cpu_y = 33.0 + 8.0 + 46.0 + 6.0 + 23.0;
+    shown.point(200.0, cpu_y);
+    assert!(shown.ui.get_over_link());
+    shown.click(200.0, cpu_y);
+    assert!(shown.ui.get_cpu_cores_open());
+    assert_eq!(*cpu_events.borrow(), vec![true]);
+    assert_eq!(shown.ui.get_cpu_cores().row_count(), 16);
+
+    // Expand the Network card too and save dark + light previews.
+    shown.ui.set_net_interfaces_open(true);
+    view::show_net_interfaces(&shown.ui, &rich(59));
+    shown.paint();
+    assert_eq!(shown.ui.get_net_interfaces().row_count(), 3);
+    shown.save("compact-cpu-cores-and-net-dark");
+
+    shown.ui.global::<Theme>().set_dark(false);
+    shown.paint();
+    shown.save("compact-cpu-cores-and-net-light");
+
+    // Clicking the CPU card header again collapses it cleanly.
+    shown.click(200.0, cpu_y);
+    assert!(!shown.ui.get_cpu_cores_open());
+    assert_eq!(*cpu_events.borrow(), vec![true, false]);
+}

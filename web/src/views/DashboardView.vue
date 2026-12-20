@@ -26,7 +26,7 @@ import { useCompactLayout } from "@/composables/useCompactLayout";
 import { useWindowFrame } from "@/composables/useWindowFrame";
 import { useEvents } from "@/composables/useEvents";
 import { usageBand } from "@/utilities/usage";
-import { memoryName } from "@/utilities/hardware";
+import { formatLinkSpeed as formatSpeed, memoryName } from "@/utilities/hardware";
 import { zipSeries } from "@/utilities/chart-window";
 import { formatRate } from "@/utilities/format-rate";
 
@@ -66,14 +66,7 @@ const formatAdapterRate = (bytes: number) => {
   const r = formatRate(bytes);
   return `${r.value} ${r.unit}`;
 };
-const formatLinkSpeed = (mbps?: number) => {
-  if (!mbps || !Number.isFinite(mbps) || mbps <= 0) return "–";
-  if (mbps >= 1000) {
-    const gbps = mbps / 1000;
-    return `${Number.isInteger(gbps) ? gbps.toFixed(0) : gbps.toFixed(1)} Gbps`;
-  }
-  return `${Math.round(mbps)} Mbps`;
-};
+const formatLinkSpeed = (mbps?: number) => formatSpeed(mbps) ?? "–";
 
 const bands = computed(() => {
   const metrics = activeSource.value;
