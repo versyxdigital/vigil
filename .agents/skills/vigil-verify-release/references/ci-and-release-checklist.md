@@ -31,12 +31,17 @@ Update the corresponding docs in the same commit as code changes:
 | `src/main.rs`, `src/supervisor.rs`, `src/server/*`, `src/config.rs`, `src/log.rs` | `docs/ARCHITECTURE.md`, `docs/how-it-flows.md`, `docs/runtime-semantics.md`, `README.md` (Configuration, HTTP/WS API) |
 | `src/tray.rs`, `src/frame.rs`, `src/window.rs`, `src/native/*`, `src/compact/*`, `src/settings/*`, `ui/*` | `docs/ARCHITECTURE.md` (Window / Compact / Settings sections), `docs/how-it-flows.md`, `docs/runtime-semantics.md`, `README.md` (System tray / Vigil window), `web/BRANDING.md` |
 | `web/src/*`, `web/e2e/*`, `web/vite.config.ts` | `docs/the-dashboard.md`, `web/README.md`, `web/BRANDING.md` |
-| `build.rs`, `Cargo.toml`, `.github/workflows/ci.yml`, `systemd/*` | `README.md` (Building / Development / Running), `docs/ARCHITECTURE.md` |
+| `build.rs`, `Cargo.toml`, `.github/workflows/*.yml`, `.github/scripts/*`, `systemd/*` | `README.md` (Building / Development / Running), `docs/ARCHITECTURE.md` |
 
 ## 3. Release Version & Asset Alignment
 
-- `Cargo.toml` (`package.version`) — feeds `build.rs` (`VITE_APP_VERSION` and Windows `VS_VERSIONINFO`) and `/control/status`'s `version`.
+Automated by `.github/scripts/bump_version.py` via `.github/workflows/release-pr.yml`
+(see the `vigil-release-workflow` skill for the full `develop` → `release/next`
+→ `main` → GitHub Release runbook):
+
+- `Cargo.toml` (`[package].version`) + `Cargo.lock` (`vigil` package entry) — feeds `build.rs` (`VITE_APP_VERSION` and Windows `VS_VERSIONINFO`), `/control/status`'s `version`, and `cargo build --locked --release`.
 - `web/package.json` + `web/package-lock.json` + `web/src/version.ts` — fallback version under `npm run dev`.
+- `docs/the-dashboard.md` + `web/README.md` — documented fallback version examples kept in sync by `bump_version.py`.
 - `web/public/favicon.ico` — embedded by `build.rs` as the Windows `.exe` icon and parsed by `src/ico.rs` for the tray/window icons.
 - `ui/fonts/` — keep `ui/fonts/OFL.txt` and `ui/fonts/README.md` accurate if embedded TTF files change.
 - `README.md` — preserve the "Made with Slint" badge required by Slint's royalty-free licence.
