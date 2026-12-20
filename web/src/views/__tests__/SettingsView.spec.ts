@@ -47,7 +47,7 @@ function mockSettings(overrides: Partial<Settings> = {}): Settings {
 }
 
 async function settle() {
-  for (let i = 0; i < 15; i++) await Promise.resolve();
+  for (let i = 0; i < 40; i++) await Promise.resolve();
 }
 
 describe("SettingsView", () => {

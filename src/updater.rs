@@ -992,18 +992,17 @@ fn random_hex_suffix() -> String {
 // ─── Filesystem Safety & Streaming Download ──────────────────────────
 
 fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return true;
-        }
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
     }
-    false
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
 }
 
 fn reject_symlink_or_reparse_point(path: &Path) -> Result<(), String> {
@@ -1501,7 +1500,7 @@ fn is_cargo_checkout_exe(exe_path: &Path) -> bool {
     false
 }
 
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 fn probe_directory_writable(dir: &Path) -> bool {
     if !dir.is_dir() {
         return false;

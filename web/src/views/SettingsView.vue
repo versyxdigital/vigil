@@ -810,11 +810,11 @@ let polling = false;
 let unmounted = false;
 
 async function loadInitial() {
+  void control.refreshUpdate().catch(() => {});
   await Promise.all([
     control.refreshStatus(),
     control.loadSettings(),
     control.pollLogs(),
-    control.refreshUpdate().catch(() => {}),
   ]);
   if (unmounted) return;
   fillServerForm();
