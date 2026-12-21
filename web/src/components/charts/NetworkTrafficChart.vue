@@ -87,7 +87,7 @@ const draw = () => {
   rxData = seedSeries(props.getInitialRx?.() ?? props.initialRx, seededAt, windowMs, sampleMs);
   txData = seedSeries(props.getInitialTx?.() ?? props.initialTx, seededAt, windowMs, sampleMs);
 
-  const margin = { top: 48, bottom: 28, left: 54, right: 10 };
+  const margin = { top: 6, bottom: 22, left: 54, right: 10 };
   const width = resizeState.dimensions.width - margin.left - margin.right;
   const height = resizeState.dimensions.height - margin.top - margin.bottom;
   if (width <= 0 || height <= 0) return;
@@ -434,43 +434,60 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="net-chart-wrapper" ref="resizeRef">
-    <div class="net-readout">
-      <span
-        class="net-readout-row"
-        :style="{ color: RX_TONE }"
-      >
-        <font-awesome-icon icon="fa-solid fa-arrow-down" class="arrow" aria-hidden="true" />
-        <span class="label">IN</span>
-        <span class="value">{{ fmtRx.value }}</span>
-        <span class="unit">{{ fmtRx.unit }}</span>
-      </span>
-      <span
-        class="net-readout-row"
-        :style="{ color: TX_TONE }"
-      >
-        <font-awesome-icon icon="fa-solid fa-arrow-up" class="arrow" aria-hidden="true" />
-        <span class="label">OUT</span>
-        <span class="value">{{ fmtTx.value }}</span>
-        <span class="unit">{{ fmtTx.unit }}</span>
-      </span>
+  <div class="net-chart-wrapper">
+    <div class="net-header">
+      <div class="net-readout">
+        <span
+          class="net-readout-row"
+          :style="{ color: RX_TONE }"
+        >
+          <font-awesome-icon icon="fa-solid fa-arrow-down" class="arrow" aria-hidden="true" />
+          <span class="label">IN</span>
+          <span class="value">{{ fmtRx.value }}</span>
+          <span class="unit">{{ fmtRx.unit }}</span>
+        </span>
+        <span
+          class="net-readout-row"
+          :style="{ color: TX_TONE }"
+        >
+          <font-awesome-icon icon="fa-solid fa-arrow-up" class="arrow" aria-hidden="true" />
+          <span class="label">OUT</span>
+          <span class="value">{{ fmtTx.value }}</span>
+          <span class="unit">{{ fmtTx.unit }}</span>
+        </span>
+      </div>
+      <div v-if="peakText" class="net-meta-row">
+        <span class="chart-stats">{{ peakText }}</span>
+      </div>
     </div>
-    <div v-if="peakText" class="chart-stats">{{ peakText }}</div>
-    <svg ref="svgRef"></svg>
+    <div class="chart-canvas" ref="resizeRef">
+      <svg ref="svgRef"></svg>
+    </div>
   </div>
 </template>
 
 <style scoped>
 .net-chart-wrapper {
-  position: relative;
+  display: flex;
+  flex-direction: column;
   width: 100%;
-  /* Fill the panel-body when the card is stretched (flex-fill column);
-     otherwise fall back to the 180px floor so non-flex contexts still
-     render at a sensible size. */
   height: 100%;
   min-height: 180px;
 }
-.net-chart-wrapper > svg {
+.net-header {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+  padding: 0.4rem 0.75rem 0.1rem;
+  pointer-events: none;
+}
+.chart-canvas {
+  position: relative;
+  flex: 1 1 auto;
+  width: 100%;
+  min-height: 118px;
+}
+.chart-canvas > svg {
   height: 100%;
   width: 100%;
   display: block;
@@ -478,15 +495,10 @@ onUnmounted(() => {
 }
 
 .net-readout {
-  position: absolute;
-  top: 0.6rem;
-  right: 0.9rem;
   display: flex;
   flex-direction: column;
   gap: 0.2rem;
   align-items: flex-end;
-  z-index: 1;
-  pointer-events: none;
   font-family: "Lato", system-ui, sans-serif;
   font-weight: 200;
   letter-spacing: -0.01em;
@@ -495,37 +507,40 @@ onUnmounted(() => {
 .net-readout-row {
   display: inline-flex;
   align-items: baseline;
-  gap: 0.45rem;
-  font-size: 1.1rem;
+  gap: 0.4rem;
+  font-size: 1.05rem;
+  white-space: nowrap;
 }
 .net-readout-row .arrow {
-  font-size: 0.75rem;
+  font-size: 0.72rem;
   align-self: center;
 }
 .net-readout-row .label {
-  font-size: 0.65rem;
+  font-size: 0.62rem;
   font-weight: 700;
   letter-spacing: 0.12em;
   align-self: center;
 }
 .net-readout-row .value { font-variant-numeric: tabular-nums; }
 .net-readout-row .unit {
-  font-size: 0.65rem;
+  font-size: 0.62rem;
   font-weight: 400;
   opacity: 0.7;
   letter-spacing: 0.06em;
 }
+.net-meta-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  min-height: 13px;
+}
 .chart-stats {
-  position: absolute;
-  top: 0.72rem;
-  left: 0.75rem;
-  z-index: 1;
-  pointer-events: none;
   font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 9.5px;
   color: var(--text-dim);
   font-variant-numeric: tabular-nums;
   letter-spacing: 0.03em;
+  white-space: nowrap;
 }
 :deep(.crosshair-line) {
   stroke: var(--text-muted);

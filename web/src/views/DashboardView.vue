@@ -497,6 +497,20 @@ onBeforeMount(async () => {
               <font-awesome-icon icon="fa-solid fa-download" />
               <span>CSV</span>
             </button>
+            <button
+              v-if="networkInterfaces.length > 0"
+              type="button"
+              class="adapters-toggle"
+              :class="{ active: showAdapters }"
+              :aria-expanded="showAdapters"
+              @click="showAdapters = !showAdapters"
+            >
+              <span>Adapters ({{ networkInterfaces.length }})</span>
+              <font-awesome-icon
+                :icon="showAdapters ? 'fa-solid fa-chevron-up' : 'fa-solid fa-chevron-down'"
+                class="adapters-chevron"
+              />
+            </button>
           </div>
           <div class="chart-actions-right">
             <span class="chart-range-label">Timeframe</span>
@@ -521,30 +535,14 @@ onBeforeMount(async () => {
           </div>
         </div>
         <div class="row g-2">
-          <div :class="chartColumn">
-            <div class="card panel-card">
+          <div :class="[chartColumn, 'd-flex']">
+            <div class="card panel-card flex-fill d-flex flex-column">
               <SectionHeader
                 title="Network Traffic"
                 :subtitle="`Live in/out · ${chartWindowLabel}`"
                 icon="fa-solid fa-tower-broadcast"
-              >
-                <template v-if="networkInterfaces.length > 0" #right>
-                  <button
-                    type="button"
-                    class="adapters-toggle"
-                    :class="{ active: showAdapters }"
-                    :aria-expanded="showAdapters"
-                    @click="showAdapters = !showAdapters"
-                  >
-                    <span>Adapters ({{ networkInterfaces.length }})</span>
-                    <font-awesome-icon
-                      :icon="showAdapters ? 'fa-solid fa-chevron-up' : 'fa-solid fa-chevron-down'"
-                      class="adapters-chevron"
-                    />
-                  </button>
-                </template>
-              </SectionHeader>
-              <div class="panel-body p-0">
+              />
+              <div class="panel-body p-0 flex-fill d-flex flex-column">
                 <NetworkTrafficChart
                   :rx="system.realtime.network?.rx_bytes_per_sec ?? 0"
                   :tx="system.realtime.network?.tx_bytes_per_sec ?? 0"
@@ -557,14 +555,14 @@ onBeforeMount(async () => {
               </div>
             </div>
           </div>
-          <div :class="chartColumn">
-            <div class="card panel-card">
+          <div :class="[chartColumn, 'd-flex']">
+            <div class="card panel-card flex-fill d-flex flex-column">
               <SectionHeader
                 title="Disk I/O"
                 :subtitle="`Live read/write · ${chartWindowLabel}`"
                 icon="fa-solid fa-hard-drive"
               />
-              <div class="panel-body p-0">
+              <div class="panel-body p-0 flex-fill d-flex flex-column">
                 <DiskIoChart
                   :read="system.realtime.disk_io?.read_bytes_per_sec ?? 0"
                   :write="system.realtime.disk_io?.write_bytes_per_sec ?? 0"
@@ -582,14 +580,14 @@ onBeforeMount(async () => {
               </div>
             </div>
           </div>
-          <div :class="chartColumn">
-            <div class="card panel-card">
+          <div :class="[chartColumn, 'd-flex']">
+            <div class="card panel-card flex-fill d-flex flex-column">
               <SectionHeader
                 :title="activeChartMode === 'temps' ? 'CPU Temp' : 'CPU Usage'"
                 :subtitle="`Last ${chartWindowLabel} · ${activeChartMode === 'temps' ? '°C' : '%'}`"
                 :icon="activeChartMode === 'temps' ? 'fa-solid fa-temperature-half' : 'fa-solid fa-wave-square'"
               />
-              <div class="panel-body p-0">
+              <div class="panel-body p-0 flex-fill d-flex flex-column">
                 <RealtimeLineChart
                   :data-point="activeChartMode === 'temps' ? (system.realtime.cpu.temp ?? 0) : system.realtime.cpu.usage"
                   :band="activeChartMode === 'temps' ? cpuTempBand : bands.cpu"
@@ -604,14 +602,14 @@ onBeforeMount(async () => {
               </div>
             </div>
           </div>
-          <div v-if="gpu" :class="chartColumn">
-            <div class="card panel-card">
+          <div v-if="gpu" :class="[chartColumn, 'd-flex']">
+            <div class="card panel-card flex-fill d-flex flex-column">
               <SectionHeader
                 :title="activeChartMode === 'temps' ? 'GPU Temp' : 'GPU Usage'"
                 :subtitle="`Last ${chartWindowLabel} · ${activeChartMode === 'temps' ? '°C' : '%'}`"
                 :icon="activeChartMode === 'temps' ? 'fa-solid fa-temperature-half' : 'fa-solid fa-gpu-card'"
               />
-              <div class="panel-body p-0">
+              <div class="panel-body p-0 flex-fill d-flex flex-column">
                 <RealtimeLineChart
                   :data-point="activeChartMode === 'temps' ? (system.realtime.gpu?.temp ?? 0) : (system.realtime.gpu?.usage ?? 0)"
                   :band="activeChartMode === 'temps' ? gpuTempBand : bands.gpu"
@@ -626,14 +624,14 @@ onBeforeMount(async () => {
               </div>
             </div>
           </div>
-          <div :class="chartColumn">
-            <div class="card panel-card">
+          <div :class="[chartColumn, 'd-flex']">
+            <div class="card panel-card flex-fill d-flex flex-column">
               <SectionHeader
                 title="Memory Usage"
                 :subtitle="`System total · ${chartWindowLabel} · GiB`"
                 icon="fa-solid fa-wave-square"
               />
-              <div class="panel-body p-0">
+              <div class="panel-body p-0 flex-fill d-flex flex-column">
                 <RealtimeLineChart
                   :data-point="system.realtime.mem.used"
                   :band="bands.memory"
@@ -950,6 +948,7 @@ onBeforeMount(async () => {
   font-weight: 600;
   letter-spacing: 0.06em;
   text-transform: uppercase;
+  white-space: nowrap;
   cursor: pointer;
 }
 .adapters-toggle:hover {
