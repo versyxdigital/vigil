@@ -57,6 +57,14 @@ fn plausible_temp(raw: u32) -> f64 {
     if PLAUSIBLE_C.contains(&c) { c } else { 0.0 }
 }
 
+/// Converts an NVML milliwatt power reading into watts, filtering out zero or
+/// implausible sentinel values.
+#[cfg(any(target_os = "linux", test))]
+fn plausible_power_mw(milliwatts: u32) -> Option<f64> {
+    let watts = super::round1(f64::from(milliwatts) / 1000.0);
+    (0.5..=2000.0).contains(&watts).then_some(watts)
+}
+
 #[cfg(target_os = "linux")]
 pub struct Reader {
     latest: Arc<Mutex<Vec<crate::snapshot::Gpu>>>,
@@ -263,6 +271,9 @@ struct Nvml {
         std::ffi::c_uint,
         *mut std::ffi::c_uint,
     ) -> std::ffi::c_int,
+    device_get_power_usage: Option<
+        unsafe extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_uint) -> std::ffi::c_int,
+    >,
 }
 
 #[cfg(target_os = "linux")]
@@ -341,6 +352,11 @@ impl Nvml {
             // zeroed ``NvmlPciInfoV3`` buffer is valid for ``v2``.
             unsafe { std::mem::transmute::<*mut c_void, PciFn>(ptr) }
         });
+        type PowerFn = unsafe extern "C" fn(*mut c_void, *mut c_uint) -> c_int;
+        let device_get_power_usage = raw_sym(c"nvmlDeviceGetPowerUsage").map(|ptr| {
+            // SAFETY: matches NVML ``nvmlDeviceGetPowerUsage`` C ABI.
+            unsafe { std::mem::transmute::<*mut c_void, PowerFn>(ptr) }
+        });
 
         // SAFETY: standard NVML initialisation before any device queries.
         if unsafe { init() } != 0 {
@@ -360,6 +376,7 @@ impl Nvml {
             device_get_utilization,
             device_get_memory,
             device_get_temp,
+            device_get_power_usage,
         })
     }
 
@@ -501,6 +518,8 @@ impl Nvml {
                     usage: 0.0,
                     temp: 0.0,
                     mem: super::gpu::memory(dev.total_vram, 0),
+                    power_watts: None,
+                    fan_rpm: None,
                 });
                 continue;
             }
@@ -551,6 +570,16 @@ impl Nvml {
                 0.0
             };
 
+            let power_watts = self.device_get_power_usage.and_then(|get_power| {
+                let mut mw: c_uint = 0;
+                // SAFETY: ``dev.handle`` and ``mw`` are valid.
+                if unsafe { get_power(dev.handle, &mut mw) } == 0 {
+                    plausible_power_mw(mw)
+                } else {
+                    None
+                }
+            });
+
             if any_ok {
                 awake_succeeded += 1;
             }
@@ -560,6 +589,8 @@ impl Nvml {
                 usage,
                 temp,
                 mem: memory,
+                power_watts,
+                fan_rpm: None,
             });
         }
         (out, awake_queried, awake_succeeded)
@@ -579,7 +610,9 @@ impl Drop for Nvml {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_nvidia_display_controller, normalise_pci_bus_id, plausible_temp};
+    use super::{
+        is_nvidia_display_controller, normalise_pci_bus_id, plausible_power_mw, plausible_temp,
+    };
 
     #[test]
     fn filters_nvidia_pci_functions_to_display_controllers() {
@@ -610,5 +643,13 @@ mod tests {
         assert_eq!(plausible_temp(62), 62.0);
         assert_eq!(plausible_temp(125), 125.0);
         assert_eq!(plausible_temp(255), 0.0);
+    }
+
+    #[test]
+    fn plausible_power_filters_invalid_nvml_readings() {
+        assert_eq!(plausible_power_mw(0), None);
+        assert_eq!(plausible_power_mw(200), None);
+        assert_eq!(plausible_power_mw(142_650), Some(142.7));
+        assert_eq!(plausible_power_mw(2_500_000), None);
     }
 }

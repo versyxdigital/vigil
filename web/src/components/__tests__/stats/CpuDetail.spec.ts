@@ -60,4 +60,20 @@ describe("CpuDetail", () => {
     expect(cells[0].text()).toContain("13%");
     expect(cells[3].classes()).toContain("usage-critical");
   });
+
+  it("shows physical/logical core split and temperature source tooltip when provided", () => {
+    const testSubject = mount(CpuDetail, {
+      props: {
+        detail: {
+          ...testProps.detail,
+          cores: 16,
+          physical_cores: 8,
+          temp_source: "HWiNFO",
+        },
+      },
+      global: { stubs: { "font-awesome-icon": true } },
+    });
+    expect(testSubject.text()).toContain("8C / 16T");
+    expect(testSubject.html()).toContain('title="Source: HWiNFO"');
+  });
 });

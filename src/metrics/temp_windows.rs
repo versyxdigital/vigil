@@ -12,7 +12,7 @@
 //! keeps WMI's COM state on one thread, and keeps a slow or hung WMI query
 //! from stalling the sampler.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -40,12 +40,13 @@ const ZONES_REOPEN_AFTER: u32 = 3;
 const MAX_SHARED_MEMORY: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
 enum Source {
-    HwInfo,
-    Afterburner,
-    LibreHardwareMonitor,
-    OpenHardwareMonitor,
-    ThermalZone,
+    HwInfo = 1,
+    Afterburner = 2,
+    LibreHardwareMonitor = 3,
+    OpenHardwareMonitor = 4,
+    ThermalZone = 5,
 }
 
 impl Source {
@@ -58,19 +59,49 @@ impl Source {
             Source::ThermalZone => "the ACPI thermal zone",
         }
     }
+
+    fn label(self) -> &'static str {
+        match self {
+            Source::HwInfo => "HWiNFO",
+            Source::Afterburner => "MSI Afterburner",
+            Source::LibreHardwareMonitor => "LibreHardwareMonitor",
+            Source::OpenHardwareMonitor => "OpenHardwareMonitor",
+            Source::ThermalZone => "ACPI Thermal Zone",
+        }
+    }
+
+    fn from_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Source::HwInfo),
+            2 => Some(Source::Afterburner),
+            3 => Some(Source::LibreHardwareMonitor),
+            4 => Some(Source::OpenHardwareMonitor),
+            5 => Some(Source::ThermalZone),
+            _ => None,
+        }
+    }
 }
 
-/// The latest CPU temperature, kept fresh by a background thread that
-/// stops once this is dropped.
-pub struct CpuTemp {
+struct Shared {
     /// °C as ``f64`` bits; NaN when no source has a reading.
-    latest: Arc<AtomicU64>,
+    temp_bits: AtomicU64,
+    /// Encoded ``Source`` discriminant (0 = none).
+    source: AtomicU8,
+}
+
+/// The latest CPU temperature and its active sensor source, kept fresh by a
+/// background thread that stops once this is dropped.
+pub struct CpuTemp {
+    shared: Arc<Shared>,
 }
 
 impl CpuTemp {
     pub fn start() -> Self {
-        let latest = Arc::new(AtomicU64::new(f64::NAN.to_bits()));
-        let weak = Arc::downgrade(&latest);
+        let shared = Arc::new(Shared {
+            temp_bits: AtomicU64::new(f64::NAN.to_bits()),
+            source: AtomicU8::new(0),
+        });
+        let weak = Arc::downgrade(&shared);
         if let Err(e) = std::thread::Builder::new()
             .name("cpu-temp".into())
             .spawn(move || poll(weak))
@@ -80,16 +111,20 @@ impl CpuTemp {
                 e
             );
         }
-        Self { latest }
+        Self { shared }
     }
 
     pub fn read(&self) -> Option<f64> {
-        let v = f64::from_bits(self.latest.load(Ordering::Relaxed));
+        let v = f64::from_bits(self.shared.temp_bits.load(Ordering::Relaxed));
         (!v.is_nan()).then_some(v)
+    }
+
+    pub fn source_name(&self) -> Option<&'static str> {
+        Source::from_code(self.shared.source.load(Ordering::Relaxed)).map(Source::label)
     }
 }
 
-fn poll(latest: Weak<AtomicU64>) {
+fn poll(latest: Weak<Shared>) {
     let mut wmi = Wmi::default();
     let mut zones: Option<(Pdh, f64)> = None;
     let mut last_zones_attempt: Option<Instant> = None;
@@ -160,7 +195,9 @@ fn poll(latest: Weak<AtomicU64>) {
             current = Some(source);
         }
         let value = reading.map_or(f64::NAN, |(_, c)| c);
-        out.store(value.to_bits(), Ordering::Relaxed);
+        out.temp_bits.store(value.to_bits(), Ordering::Relaxed);
+        out.source
+            .store(source.map_or(0, |s| s as u8), Ordering::Relaxed);
         drop(out);
 
         std::thread::sleep(POLL_EVERY);

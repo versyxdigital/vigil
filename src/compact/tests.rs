@@ -34,6 +34,8 @@ pub(super) fn snapshot(second: u32) -> Snapshot {
             free: 8.0 - used,
             percent: used / 8.0 * 100.0,
         },
+        power_watts: None,
+        fan_rpm: None,
     });
     // Who is using it, which the same machine can tell.
     let share = |name: &str| match name {
@@ -124,6 +126,7 @@ pub(super) fn without_a_graphics_card(second: u32) -> Snapshot {
             cpu: *cpu,
             mem: *mem,
             gpu: None,
+            count: None,
         })
         .collect();
     let mut by_memory: Vec<_> = names.to_vec();
@@ -138,6 +141,7 @@ pub(super) fn without_a_graphics_card(second: u32) -> Snapshot {
             mem: *mem,
             cpu: *cpu,
             gpu: None,
+            count: None,
         })
         .collect();
     s

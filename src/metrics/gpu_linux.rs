@@ -83,19 +83,24 @@ impl Reader {
                         usage: 0.0,
                         temp: 0.0,
                         mem: memory(total, 0),
+                        power_watts: None,
+                        fan_rpm: None,
                     }
                 } else {
                     let Some(busy) = number(&device.join("gpu_busy_percent")) else {
                         continue;
                     };
+                    let (temp, power_watts, fan_rpm) = hwmon_sensors(&device);
                     Gpu {
                         name,
                         usage: busy.min(100) as f64,
-                        temp: temperature(&device).unwrap_or(0.0),
+                        temp: temp.unwrap_or(0.0),
                         mem: memory(
                             total,
                             number(&device.join("mem_info_vram_used")).unwrap_or(0),
                         ),
+                        power_watts,
+                        fan_rpm,
                     }
                 };
                 entries.push((total, card, gpu));
@@ -133,14 +138,40 @@ fn number(path: &Path) -> Option<u64> {
     fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
-/// The first of the card's sensors with a plausible reading, in °C.
-fn temperature(device: &Path) -> Option<f64> {
-    let sensors = fs::read_dir(device.join("hwmon")).ok()?;
-    first_plausible(
-        sensors
-            .flatten()
-            .filter_map(|sensor| number(&sensor.path().join("temp1_input"))),
-    )
+/// Reads the card's temperature (°C), power draw (W) and cooling fan (RPM)
+/// from a single scan of its ``hwmon`` directory.
+fn hwmon_sensors(device: &Path) -> (Option<f64>, Option<f64>, Option<u32>) {
+    let Ok(sensors) = fs::read_dir(device.join("hwmon")) else {
+        return (None, None, None);
+    };
+    let mut temps = Vec::new();
+    let mut power_watts = None;
+    let mut fan_rpm = None;
+    for sensor in sensors.flatten() {
+        let dir = sensor.path();
+        if let Some(milli) = number(&dir.join("temp1_input")) {
+            temps.push(milli);
+        }
+        if power_watts.is_none() {
+            power_watts = number(&dir.join("power1_average"))
+                .or_else(|| number(&dir.join("power1_input")))
+                .and_then(plausible_power_uw);
+        }
+        if fan_rpm.is_none() {
+            fan_rpm = number(&dir.join("fan1_input")).and_then(plausible_fan_rpm);
+        }
+    }
+    (first_plausible(temps), power_watts, fan_rpm)
+}
+
+fn plausible_power_uw(microwatts: u64) -> Option<f64> {
+    let watts = super::round1(microwatts as f64 / 1_000_000.0);
+    (0.5..=2000.0).contains(&watts).then_some(watts)
+}
+
+fn plausible_fan_rpm(rpm: u64) -> Option<u32> {
+    let rpm = u32::try_from(rpm).ok()?;
+    (1..=20_000).contains(&rpm).then_some(rpm)
 }
 
 /// The first of some readings, in thousandths of a °C, that a card could
@@ -280,12 +311,16 @@ mod tests {
         let cards = Cards::new("reads");
         cards.card("card0", 37, 16, 4);
         cards.write("card0/device/hwmon/hwmon3/temp1_input", "61500\n");
+        cards.write("card0/device/hwmon/hwmon3/power1_average", "142600000\n");
+        cards.write("card0/device/hwmon/hwmon3/fan1_input", "1450\n");
         // One of its outputs, which is not a card.
         cards.write("card0-DP-1/status", "connected\n");
         let gpu = Reader::over(cards.path()).read().expect("a card");
         assert_eq!(gpu.name, "AMD graphics");
         assert_eq!(gpu.usage, 37.0);
         assert_eq!(gpu.temp, 61.5);
+        assert_eq!(gpu.power_watts, Some(142.6));
+        assert_eq!(gpu.fan_rpm, Some(1450));
         assert_eq!(
             (gpu.mem.total, gpu.mem.used, gpu.mem.percent),
             (16.0, 4.0, 25.0)

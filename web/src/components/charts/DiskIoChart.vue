@@ -21,6 +21,9 @@ const props = withDefaults(
     write: number;
     readIops: number;
     writeIops: number;
+    busyPercent?: number;
+    avgAwaitMs?: number;
+    queueDepth?: number;
     windowMs?: number;
     initialRead?: RealtimeDataPoint[];
     initialWrite?: RealtimeDataPoint[];
@@ -45,6 +48,25 @@ const liveRead = ref(0);
 const liveWrite = ref(0);
 const fmtRead = computed(() => formatRate(liveRead.value));
 const fmtWrite = computed(() => formatRate(liveWrite.value));
+const saturationSummary = computed(() => {
+  const parts: string[] = [];
+  if (typeof props.busyPercent === "number" && Number.isFinite(props.busyPercent)) {
+    parts.push(`${Math.round(props.busyPercent)}% busy`);
+  }
+  if (typeof props.avgAwaitMs === "number" && Number.isFinite(props.avgAwaitMs) && props.avgAwaitMs > 0) {
+    parts.push(`${props.avgAwaitMs.toFixed(1)} ms`);
+  }
+  if (typeof props.queueDepth === "number" && Number.isFinite(props.queueDepth) && props.queueDepth > 0) {
+    parts.push(`Q${Math.round(props.queueDepth)}`);
+  }
+  return parts.length > 0 ? parts.join(" · ") : null;
+});
+const saturationTone = computed(() => {
+  const b = props.busyPercent ?? 0;
+  if (b >= 90) return "crit";
+  if (b >= 75) return "warn";
+  return "";
+});
 
 const svgRef = ref<SVGSVGElement | null>(null);
 const { resizeRef, resizeState } = useResizeObserver();
@@ -329,6 +351,11 @@ onUnmounted(() => {
         <span class="unit">{{ fmtWrite.unit }}</span>
         <span class="iops">{{ writeIops }} IOPS</span>
       </span>
+      <span
+        v-if="saturationSummary"
+        class="dio-saturation"
+        :class="saturationTone && `sat-${saturationTone}`"
+      >{{ saturationSummary }}</span>
     </div>
     <svg ref="svgRef"></svg>
   </div>
@@ -393,6 +420,16 @@ onUnmounted(() => {
   opacity: 0.65;
   margin-left: 0.25rem;
 }
+.dio-saturation {
+  font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.6rem;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.dio-saturation.sat-warn { color: var(--status-warn); }
+.dio-saturation.sat-crit { color: var(--status-crit); }
 
 :deep(.rt-axis path.domain) { stroke: none; }
 :deep(.rt-axis line) {

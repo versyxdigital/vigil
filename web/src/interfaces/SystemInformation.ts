@@ -8,6 +8,10 @@ export interface CpuInformation {
   temp: number;
   usage: number;
   cores: number;
+  /** Physical core count when reported separately from logical threads. */
+  physical_cores?: number;
+  /** Active CPU temperature sensor source (e.g. "HWiNFO", "ACPI Thermal Zone"). */
+  temp_source?: string;
   /** Per-logical-core usage in percent. Left out by older collectors. */
   per_core?: number[];
 }
@@ -24,6 +28,11 @@ export interface MemoryInformation extends UsageInformation {
    *  empty where the machine's firmware doesn't say or can't be read. */
   type?: string;
   manufacturer?: string;
+  /** Configured memory speed in MT/s from SMBIOS Type 17, when reported. */
+  speed_mts?: number;
+  /** Populated and total DIMM slots from SMBIOS Type 17, when reported. */
+  slots_used?: number;
+  slots_total?: number;
   /** Swap / pagefile capacity and usage in GiB (0 when absent). */
   swap_total?: number;
   swap_used?: number;
@@ -39,6 +48,10 @@ export interface GpuInformation {
   temp: number;
   /** Its video memory, GiB. */
   mem: UsageInformation;
+  /** Board power draw in watts when reported by the driver. */
+  power_watts?: number;
+  /** Cooling fan speed in RPM when reported by the driver. */
+  fan_rpm?: number;
 }
 
 export interface DiskUsageInformation extends UsageInformation {
@@ -91,6 +104,12 @@ export interface DiskIoInformation {
   write_bytes_per_sec: number;
   read_iops: number;
   write_iops: number;
+  /** Share of the interval the drive spent servicing I/O (0..100). */
+  busy_percent?: number;
+  /** Mean I/O completion latency across completed reads and writes, in ms. */
+  avg_await_ms?: number;
+  /** Instantaneous in-flight I/O queue depth. */
+  queue_depth?: number;
 }
 
 export interface PlatformInformation {
@@ -111,6 +130,8 @@ export interface ProcessInformation {
   /** Percent of the graphics card. Only from a collector that can tell
    *  it apart by process (Windows). */
   gpu?: number;
+  /** Number of grouped processes sharing this name when more than one. */
+  count?: number;
 }
 
 export interface SystemMetrics {

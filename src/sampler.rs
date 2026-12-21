@@ -139,6 +139,7 @@ struct SamplerState {
     gpu: metrics::gpu::Reader,
     users: Users,
     cores: u32,
+    physical_cores: Option<u32>,
     /// The processor's model and the memory fitted: read when the state
     /// is built, as neither changes while the machine runs.
     cpu_name: String,
@@ -250,6 +251,10 @@ impl SamplerState {
         let users = Users::new()?;
         let sensors = Sensors::new();
         let cores = sys.cpus().len() as u32;
+        let physical_cores = System::physical_core_count()
+            .ok()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&n| n > 0);
         let cpu_name = metrics::cpu::model(&sys);
         Ok(Self {
             sys,
@@ -259,6 +264,7 @@ impl SamplerState {
             gpu: metrics::gpu::Reader::start(),
             users,
             cores,
+            physical_cores,
             cpu_name,
             modules: metrics::smbios::modules(),
             disk_io_prev: None,
@@ -419,7 +425,13 @@ impl SamplerState {
 
         self.tick = self.tick.wrapping_add(1);
 
-        let cpu = metrics::cpu::collect(&self.sys, &self.sensors, self.cores, &self.cpu_name);
+        let cpu = metrics::cpu::collect(
+            &self.sys,
+            &self.sensors,
+            self.cores,
+            self.physical_cores,
+            &self.cpu_name,
+        );
         let gpus = self.gpu.read_all();
         let gpu = gpus.first().cloned();
         let mem = metrics::mem::collect(&self.sys, &self.modules);

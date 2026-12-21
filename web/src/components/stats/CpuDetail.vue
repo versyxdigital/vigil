@@ -12,6 +12,20 @@ const props = defineProps<{
 
 const showCores = ref(false);
 const hasPerCore = computed(() => (props.detail.per_core?.length ?? 0) > 0);
+const hasPhysicalSplit = computed(
+  () =>
+    typeof props.detail.physical_cores === "number" &&
+    props.detail.physical_cores > 0 &&
+    props.detail.physical_cores < props.detail.cores,
+);
+const coresTitle = computed(() => {
+  const topology = hasPhysicalSplit.value
+    ? `${props.detail.physical_cores} physical cores, ${props.detail.cores} logical threads`
+    : undefined;
+  if (!hasPerCore.value) return topology;
+  const action = showCores.value ? "Hide per-core load" : "Show per-core load";
+  return topology ? `${topology} — ${action}` : action;
+});
 const cores = computed(() => {
   // Skip per-core band allocations while collapsed so 1 s ticks stay free.
   if (!showCores.value || !props.detail.per_core?.length) return [];
@@ -47,7 +61,11 @@ const cores = computed(() => {
       <span class="row-label">TEMP</span>
       <!-- 0 means the host has no readable sensor (see the collector's
            Platform notes for Windows). -->
-      <span v-if="detail.temp > 0" class="row-value mono">
+      <span
+        v-if="detail.temp > 0"
+        class="row-value mono"
+        :title="detail.temp_source ? `Source: ${detail.temp_source}` : undefined"
+      >
         <span :style="{ color: mapTemperatureColor(detail.temp) }">{{ detail.temp.toFixed(1) }}</span>
         <span class="row-unit">°C</span>
       </span>
@@ -60,16 +78,20 @@ const cores = computed(() => {
         type="button"
         class="cores-toggle mono"
         :aria-expanded="showCores"
-        :title="showCores ? 'Hide per-core load' : 'Show per-core load'"
+        :title="coresTitle"
         @click="showCores = !showCores"
       >
-        <span>{{ detail.cores }} <span class="row-unit">vCPU</span></span>
+        <span v-if="hasPhysicalSplit">{{ detail.physical_cores }}C / {{ detail.cores }}T</span>
+        <span v-else>{{ detail.cores }} <span class="row-unit">vCPU</span></span>
         <font-awesome-icon
           :icon="showCores ? 'fa-solid fa-chevron-up' : 'fa-solid fa-chevron-down'"
           class="cores-chevron"
         />
       </button>
-      <span v-else class="row-value mono">{{ detail.cores }} <span class="row-unit">vCPU</span></span>
+      <span v-else class="row-value mono" :title="coresTitle">
+        <template v-if="hasPhysicalSplit">{{ detail.physical_cores }}C / {{ detail.cores }}T</template>
+        <template v-else>{{ detail.cores }} <span class="row-unit">vCPU</span></template>
+      </span>
     </div>
   </div>
   <div v-if="showCores && cores.length > 0" class="core-grid" role="list" aria-label="Per-core CPU load">

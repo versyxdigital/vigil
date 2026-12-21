@@ -253,6 +253,7 @@ mod tests {
                 usage: (n * 2) as f64,
                 temp: 50.0,
                 mem: GpuMemory::default(),
+                ..Gpu::default()
             }),
             mem: Mem {
                 percent: (n + 10) as f64,
@@ -265,6 +266,7 @@ mod tests {
                 write_bytes_per_sec: n * 50,
                 read_iops: n,
                 write_iops: n * 2,
+                ..DiskIo::default()
             },
             network: Throughput {
                 rx_bytes_per_sec: n * 1000,
@@ -281,6 +283,7 @@ mod tests {
                         write_bytes_per_sec: 0,
                         read_iops: 0,
                         write_iops: 0,
+                        ..DiskIo::default()
                     }),
                     ..DiskInfo::default()
                 })

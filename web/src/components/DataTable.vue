@@ -37,7 +37,7 @@ const props = defineProps<{
 
 // Resource columns sort largest first when switched to; identifiers and names
 // start ascending. Pressing the active column flips its direction.
-const DESC_FIRST_COLUMNS = new Set(["mem", "cpu", "gpu"]);
+const DESC_FIRST_COLUMNS = new Set(["mem", "cpu", "gpu", "count"]);
 
 // The column and direction the rows are sorted by: the caller's to begin
 // with, then the user's, from the headers. They stay as new data comes in,
@@ -75,8 +75,11 @@ const tableData = computed(() =>
 );
 
 // Process memory (``mem``) arrives in MiB; show it in MiB / GiB / TiB.
-const formatCell = (key: string, value: unknown) =>
-  key === "mem" && isNumeric(value) ? sizeText(Number(value), "MiB") : (value ?? "");
+const formatCell = (key: string, value: unknown) => {
+  if (key === "mem" && isNumeric(value)) return sizeText(Number(value), "MiB");
+  if (key === "count") return value ?? 1;
+  return value ?? "";
+};
 
 const formatHeader = (header: string) => {
   header = header.charAt(0).toUpperCase() + header.slice(1);

@@ -54,6 +54,15 @@ const frequency = computed(() => {
   if (mhz <= 0) return null;
   return mhz >= 1000 ? `${(mhz / 1000).toFixed(2)} GHz` : `${Math.round(mhz)} MHz`;
 });
+const cpuCoresLabel = computed(() => {
+  const logical = now.value.cpu?.cores;
+  const phys = now.value.cpu?.physical_cores;
+  if (typeof logical !== "number") return "– cores";
+  if (typeof phys === "number" && phys > 0 && phys < logical) {
+    return `${phys}C/${logical}T`;
+  }
+  return `${logical} cores`;
+});
 
 // Used and total in one unit, the total's: "12.4 / 31.8 GiB".
 function usage(detail: { used?: number; total?: number; free?: number } | undefined) {
@@ -126,6 +135,10 @@ const disks = computed(() => {
         percent: now.value.disk?.percent,
         usage: usage(now.value.disk),
         io: rate((io?.read_bytes_per_sec ?? 0) + (io?.write_bytes_per_sec ?? 0)),
+        busy:
+          typeof io?.busy_percent === "number" && Number.isFinite(io.busy_percent) && io.busy_percent >= 5
+            ? Math.round(io.busy_percent)
+            : null,
         ioTitle: "Reads and writes, all disks",
         temp: null as number | null,
         history: system.history.diskIo,
@@ -136,6 +149,11 @@ const disks = computed(() => {
     // Nothing to say or draw for a disk whose reads and writes aren't
     // known.
     const throughput = diskThroughput(disk, listed, now.value.disk_io);
+    const busyRaw = disk.io?.busy_percent ?? (listed.length === 1 ? now.value.disk_io?.busy_percent : undefined);
+    const busy =
+      typeof busyRaw === "number" && Number.isFinite(busyRaw) && busyRaw >= 5
+        ? Math.round(busyRaw)
+        : null;
     const temp = typeof disk.temp === "number" && Number.isFinite(disk.temp) && disk.temp > 0
       ? disk.temp
       : null;
@@ -145,6 +163,7 @@ const disks = computed(() => {
       percent: disk.percent,
       usage: usage(disk),
       io: throughput === null ? null : rate(throughput),
+      busy,
       ioTitle: "Reads and writes",
       temp,
       history: throughput === null ? null : (system.history.disks[disk.mountpoint] ?? []),
@@ -258,11 +277,14 @@ const COMPARE = "var(--accent-compare)";
       @toggle="toggleCpuCores"
     >
       <template #sub>
-        <template v-if="frequency">{{ frequency }} · </template>{{ now.cpu?.cores ?? "–" }} cores<template
+        <template v-if="frequency">{{ frequency }} · </template>{{ cpuCoresLabel }}<template
           v-if="(now.cpu?.temp ?? 0) > 0"
         >
           ·
-          <span :style="{ color: mapTemperatureColor(now.cpu.temp) }">{{ now.cpu.temp.toFixed(0) }} °C</span>
+          <span
+            :style="{ color: mapTemperatureColor(now.cpu.temp) }"
+            :title="now.cpu?.temp_source ? `Source: ${now.cpu.temp_source}` : undefined"
+          >{{ now.cpu.temp.toFixed(0) }} °C</span>
         </template>
       </template>
       <template #spark>
@@ -304,7 +326,15 @@ const COMPARE = "var(--accent-compare)";
       unit="%"
     >
       <template #sub>
-        {{ gpuMemory.used }} / {{ gpuMemory.total }} {{ gpuMemory.unit }}<template v-if="gpu.temp > 0">
+        {{ gpuMemory.used }} / {{ gpuMemory.total }} {{ gpuMemory.unit }}<template
+          v-if="typeof gpu.power_watts === 'number' && gpu.power_watts > 0"
+        >
+          · {{ Math.round(gpu.power_watts) }} W
+        </template><template
+          v-else-if="typeof gpu.fan_rpm === 'number' && gpu.fan_rpm > 0"
+        >
+          · {{ Math.round(gpu.fan_rpm) }} RPM
+        </template><template v-if="gpu.temp > 0">
           ·
           <span :style="{ color: mapTemperatureColor(gpu.temp) }">{{ gpu.temp.toFixed(0) }} °C</span>
         </template>
@@ -361,6 +391,8 @@ const COMPARE = "var(--accent-compare)";
         {{ disk.usage.used }} / {{ disk.usage.total }} {{ disk.usage.unit }}<template v-if="disk.io">
           ·
           <span :title="disk.ioTitle">{{ disk.io.value }} {{ disk.io.unit }}</span>
+        </template><template v-if="disk.busy !== null">
+          · {{ disk.busy }}% busy
         </template>
       </template>
       <template v-if="disk.history" #spark>

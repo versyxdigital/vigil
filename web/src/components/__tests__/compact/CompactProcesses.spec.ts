@@ -242,4 +242,21 @@ describe("CompactProcesses", () => {
     expect(wrapper.findAll("thead th")).toHaveLength(4);
     expect(rows()[0]).toHaveLength(4);
   });
+
+  it("shows grouped instance count when more than one process shares a name", () => {
+    const pinia = createPinia();
+    setActivePinia(pinia);
+    useSystemStore().staticUpdate({
+      cpu: { usage: 10, freq: 3000, temp: 40, cores: 8 },
+      processes: [{ pid: 1, username: "chris", name: "chrome.exe", cpu: 16, mem: 512, count: 14 }],
+      processes_by_cpu: [
+        { pid: 1, username: "chris", name: "chrome.exe", cpu: 16, mem: 512, count: 14 },
+      ],
+    } as unknown as SystemResponse);
+    const wrapper = mount(CompactProcesses, {
+      global: { plugins: [pinia], stubs: ["FontAwesomeIcon"] },
+    });
+    expect(wrapper.find("tbody tr td.col-name").text()).toBe("chrome.exe (14)");
+    expect(wrapper.find("tbody tr td.col-name").attributes("title")).toContain("14 instances");
+  });
 });

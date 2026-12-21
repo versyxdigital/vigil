@@ -598,6 +598,7 @@ mod tests {
                     free: 8.0,
                     percent: 33.3,
                 },
+                ..Default::default()
             }),
             disks: vec![
                 DiskInfo {
@@ -694,6 +695,7 @@ mod tests {
                     free: 0.0,
                     percent: 0.0,
                 },
+                ..Default::default()
             }),
             pressure: Some(Pressure {
                 cpu_some_avg10: f64::NAN,

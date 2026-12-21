@@ -84,10 +84,13 @@ const rows = computed(() => {
   return all.slice(0, showAll.value ? all.length : FEW).map((p) => {
     const cpu = cpuOf(p);
     const gpu = gpuOf(p);
+    const count = typeof p.count === "number" && p.count > 1 ? Math.round(p.count) : null;
+    const countSuffix = count ? ` · ${count} instances` : "";
     return {
       key: `${p.name}:${p.pid}`,
       name: p.name,
-      title: p.username ? `${p.name} (${p.username})` : p.name,
+      count,
+      title: p.username ? `${p.name}${countSuffix} (${p.username})` : `${p.name}${countSuffix}`,
       share: Math.min(100, Math.max(2, (amount(p) / most) * 100)),
       cpu: cpuText(cpu),
       hasCpu: cpu !== null,
@@ -178,7 +181,7 @@ const canShowMore = computed(() => listed.value.length > FEW);
       </thead>
       <tbody>
         <tr v-for="row in rows" :key="row.key">
-          <td class="col-name" :title="row.title">{{ row.name }}</td>
+          <td class="col-name" :title="row.title">{{ row.name }}<span v-if="row.count" class="proc-count"> ({{ row.count }})</span></td>
           <td class="col-bar">
             <span class="share"><span class="share-fill" :style="{ width: row.share + '%' }"></span></span>
           </td>
@@ -228,6 +231,11 @@ td.col-name {
   font-weight: 600;
   letter-spacing: 0.04em;
   text-transform: uppercase;
+}
+.proc-count {
+  font-weight: 500;
+  color: var(--c-dim);
+  font-variant-numeric: tabular-nums;
 }
 .col-bar { padding: 0 10px; }
 .col-num {

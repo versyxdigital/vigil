@@ -54,29 +54,38 @@ const CPU_TEMP_THERMAL_TYPES: &[&str] =
     &["x86_pkg_temp", "cpu-thermal", "cpu_thermal", "soc_thermal"];
 
 #[cfg(target_os = "linux")]
-fn read_cpu_temp(components: &Sensors) -> f64 {
+fn read_cpu_temp(components: &Sensors) -> (f64, Option<&'static str>) {
     if let Some(t) = read_via_components(components) {
-        return t;
+        return (t, Some("hwmon"));
     }
-    read_via_thermal_zones().unwrap_or(0.0)
+    match read_via_thermal_zones() {
+        Some(t) => (t, Some("thermal_zone")),
+        None => (0.0, None),
+    }
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
-fn read_cpu_temp(components: &Sensors) -> f64 {
-    read_via_components(components).unwrap_or(0.0)
+fn read_cpu_temp(components: &Sensors) -> (f64, Option<&'static str>) {
+    match read_via_components(components) {
+        Some(t) => (t, Some("sensor")),
+        None => (0.0, None),
+    }
 }
 
 /// Windows has no driver-free API for the CPU's own sensor; the reader
 /// takes it from HWiNFO, MSI Afterburner or LibreHardwareMonitor when one
 /// is running, else from a live ACPI thermal zone, else reports ``0``.
 #[cfg(windows)]
-fn read_cpu_temp(sensors: &Sensors) -> f64 {
-    sensors.windows.read().map_or(0.0, round1)
+fn read_cpu_temp(sensors: &Sensors) -> (f64, Option<&'static str>) {
+    match sensors.windows.read() {
+        Some(t) => (round1(t), sensors.windows.source_name()),
+        None => (0.0, None),
+    }
 }
 
 #[cfg(not(any(unix, windows)))]
-fn read_cpu_temp(_sensors: &Sensors) -> f64 {
-    0.0
+fn read_cpu_temp(_sensors: &Sensors) -> (f64, Option<&'static str>) {
+    (0.0, None)
 }
 
 #[cfg(any(unix, test))]
@@ -220,7 +229,13 @@ fn tidy(brand: &str) -> String {
     kept.join(" ")
 }
 
-pub fn collect(sys: &System, sensors: &Sensors, cores: u32, name: &str) -> Cpu {
+pub fn collect(
+    sys: &System,
+    sensors: &Sensors,
+    cores: u32,
+    physical_cores: Option<u32>,
+    name: &str,
+) -> Cpu {
     let usage = if sys.cpus().is_empty() {
         0.0
     } else {
@@ -241,13 +256,19 @@ pub fn collect(sys: &System, sensors: &Sensors, cores: u32, name: &str) -> Cpu {
 
     let load = read_load_avg();
     let per_core = per_core_usage(sys.cpus().iter().map(|c| c.usage()));
+    let (temp, temp_source) = read_cpu_temp(sensors);
 
     Cpu {
         name: name.to_string(),
         usage,
-        temp: read_cpu_temp(sensors),
+        temp,
         freq,
         cores,
+        physical_cores,
+        temp_source: (temp > 0.0)
+            .then_some(temp_source)
+            .flatten()
+            .map(str::to_string),
         load,
         per_core,
     }

@@ -1781,6 +1781,7 @@ mod tests {
                     mem: 400.0,
                     cpu: 240.0,
                     gpu: None,
+                    count: None,
                 },
                 ProcessCpu {
                     pid: 102,
@@ -1789,6 +1790,7 @@ mod tests {
                     mem: 300.0,
                     cpu: 120.0,
                     gpu: None,
+                    count: None,
                 },
             ],
             ..Snapshot::default()
@@ -2142,6 +2144,7 @@ mod tests {
                 mem: 2048.5,
                 cpu: 5.0,
                 gpu: None,
+                count: None,
             },
             Process {
                 pid: 401,
@@ -2150,6 +2153,7 @@ mod tests {
                 mem: f64::INFINITY,
                 cpu: 2.0,
                 gpu: None,
+                count: None,
             },
         ];
         engine.evaluate_snapshot_at(&snap, 0, 0);
