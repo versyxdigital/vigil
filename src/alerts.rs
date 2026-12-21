@@ -34,7 +34,7 @@ const MAX_CONCURRENT_WEBHOOKS: usize = 8;
 pub const MAX_SNOOZE_MINUTES: u32 = 1_440;
 /// Grace period after system resume from sleep/hibernate during which pending
 /// breach timers stay reset so wake spikes never trigger false sustained alerts.
-#[allow(dead_code)]
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 const WAKE_GRACE_MS: u64 = 15_000;
 /// Sustained slow service probe thresholds (matching dashboard slow threshold).
 const SLOW_PROBE_MS: u64 = 800;
@@ -381,7 +381,6 @@ impl AlertEngine {
     }
 
     /// Whether outbound notifications are currently muted by snooze.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn is_snoozed(&self) -> bool {
         self.snoozed_until_ms().is_some()
     }
@@ -389,12 +388,12 @@ impl AlertEngine {
     /// Called when the host wakes from sleep/hibernate: clears pending
     /// non-active breach timers and rate baselines for a short grace window so
     /// wake-up spikes never trigger false sustained alerts.
-    #[allow(dead_code)]
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn note_system_resume(&self) {
         self.note_system_resume_at(self.now_mono_ms());
     }
 
-    #[allow(dead_code)]
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     pub(crate) fn note_system_resume_at(&self, mono_ms: u64) {
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         inner.wake_grace_until_mono_ms = Some(mono_ms.saturating_add(WAKE_GRACE_MS));

@@ -678,6 +678,23 @@ fn draws_hud_strip_in_dark_light_and_without_gpu() {
 }
 
 #[test]
+fn hud_strip_toggles_temps_net_disk_and_click_through() {
+    let mut hud = Shown::new(620, 36, 1.0, true);
+    hud.ui.set_hud(true);
+    hud.ui.set_hud_show_disk(true);
+    hud.ui.set_hud_click_through(true);
+    hud.paint();
+    hud.save("compact-hud-disk");
+    assert!(!hud.ui.get_hud_disk_io().is_empty());
+    let with_all = hud.frame.pixels.clone();
+
+    hud.ui.set_hud_show_temps(false);
+    hud.ui.set_hud_show_net(false);
+    hud.paint();
+    assert_ne!(with_all, hud.frame.pixels);
+}
+
+#[test]
 fn expanded_services_and_processes_emit_host_callbacks_and_restore() {
     use crate::native::ui::Host;
 

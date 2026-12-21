@@ -396,6 +396,11 @@ pub fn show(ui: &CompactWindow, snapshot: &Snapshot) {
         format!("↓{}", short_rate(snapshot.network.rx_bytes_per_sec as f64)).into(),
     );
     ui.set_hud_net_up(format!("↑{}", short_rate(snapshot.network.tx_bytes_per_sec as f64)).into());
+    let total_disk_io = snapshot
+        .disk_io
+        .read_bytes_per_sec
+        .saturating_add(snapshot.disk_io.write_bytes_per_sec);
+    ui.set_hud_disk_io(short_rate(total_disk_io as f64).into());
     ui.set_network_interface_count(snapshot.network_interfaces.len() as i32);
     if ui.get_net_interfaces_open() {
         show_net_interfaces(ui, snapshot);

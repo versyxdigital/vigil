@@ -1217,3 +1217,37 @@ fn alerts_snooze_renders_muted_state_and_emits_requests() {
     assert!(!shown.form().get_alerts_snoozed());
     assert_eq!(shown.form().get_alerts_snooze_label(), "");
 }
+
+#[test]
+fn hud_strip_preferences_render_and_emit_requests() {
+    let mut shown = Shown::new(420, 820, 1.0, true, CONNECTIONS);
+    shown.view.show_hud_prefs(false, true, true, false);
+    shown.paint();
+    shown.save("settings-connections-hud");
+
+    let form = shown.form();
+    assert!(!form.get_hud_click_through());
+    assert!(form.get_hud_show_temps());
+    assert!(form.get_hud_show_net());
+    assert!(!form.get_hud_show_disk());
+
+    form.invoke_set_hud_click_through(true);
+    form.invoke_set_hud_show_disk(true);
+    form.invoke_set_hud_show_net(false);
+    assert_eq!(
+        shown.asked(),
+        vec![
+            Request::HudClickThrough(true),
+            Request::HudItems {
+                temps: true,
+                net: true,
+                disk: true,
+            },
+            Request::HudItems {
+                temps: true,
+                net: false,
+                disk: true,
+            },
+        ]
+    );
+}

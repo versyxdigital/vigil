@@ -5,6 +5,11 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+# Vigil also speaks the systemd notify/watchdog protocol (READY=1, WATCHDOG=1,
+# STOPPING=1). To enable readiness tracking and sampler-health watchdog
+# restarts, replace ``Type=simple`` above with:
+# Type=notify
+# WatchdogSec=30s
 User=<user>
 Group=<group>
 ExecStart=/usr/local/bin/vigil --port=4700 --address=0.0.0.0

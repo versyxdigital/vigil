@@ -144,6 +144,9 @@ struct SamplerState {
     /// is built, as neither changes while the machine runs.
     cpu_name: String,
     modules: metrics::smbios::Modules,
+    /// Detected once at startup: ``Some`` only inside a memory-capped Linux
+    /// cgroup v2 container (bare metal pays zero per-tick syscalls).
+    cgroup_mem: Option<metrics::cgroup::CgroupMem>,
     disk_io_prev: Option<DiskIoPrev>,
     physical_drives: PhysicalDrives,
     /// The same for each listed volume's own counters.
@@ -181,20 +184,43 @@ pub struct Footprint {
     pub cpu_percent: f64,
 }
 
-/// Lock-free atomic store for ``Footprint``, written solely by the sampler.
-#[derive(Default)]
+/// Lock-free atomic store for ``Footprint`` and sampler liveness, written
+/// solely by the sampler.
 pub struct SamplerStats {
+    started: std::time::Instant,
     last_tick_us: AtomicU64,
     avg_tick_us: AtomicU64,
     self_rss_bytes: AtomicU64,
     /// Whole-machine CPU percentage scaled by 100 (e.g. ``23`` = 0.23%).
     self_cpu_x100: AtomicU64,
+    /// Monotonic milliseconds since ``started`` plus 1 when the last tick
+    /// finished (0 before any tick completes).
+    last_tick_mono_ms_plus_one: AtomicU64,
+}
+
+impl Default for SamplerStats {
+    fn default() -> Self {
+        Self {
+            started: std::time::Instant::now(),
+            last_tick_us: AtomicU64::new(0),
+            avg_tick_us: AtomicU64::new(0),
+            self_rss_bytes: AtomicU64::new(0),
+            self_cpu_x100: AtomicU64::new(0),
+            last_tick_mono_ms_plus_one: AtomicU64::new(0),
+        }
+    }
 }
 
 impl SamplerStats {
+    fn now_mono_ms(&self) -> u64 {
+        self.started.elapsed().as_millis().min(u64::MAX as u128) as u64
+    }
+
     fn record_tick(&self, elapsed: Duration, is_seed: bool) {
         let us = elapsed.as_micros().min(u64::MAX as u128) as u64;
         self.last_tick_us.store(us, Ordering::Release);
+        self.last_tick_mono_ms_plus_one
+            .store(self.now_mono_ms().saturating_add(1), Ordering::Release);
         if is_seed {
             return;
         }
@@ -206,6 +232,32 @@ impl SamplerStats {
             prev.saturating_mul(4).saturating_add(us) / 5
         };
         self.avg_tick_us.store(next, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_tick_for_test(&self, elapsed: Duration) {
+        self.record_tick(elapsed, false);
+    }
+
+    /// Whether at least one sampler tick has completed and the newest tick is
+    /// fresher than ``max(15 s, 5 * interval)``. Used by ``GET /healthz`` and
+    /// Linux ``systemd`` watchdog pings.
+    pub fn is_healthy(&self, interval: Duration) -> bool {
+        self.is_healthy_at(self.now_mono_ms(), interval)
+    }
+
+    fn is_healthy_at(&self, now_ms: u64, interval: Duration) -> bool {
+        let last = self.last_tick_mono_ms_plus_one.load(Ordering::Acquire);
+        if last == 0 {
+            return false;
+        }
+        let age_ms = now_ms.saturating_sub(last - 1);
+        let threshold_ms = interval
+            .as_millis()
+            .saturating_mul(5)
+            .max(15_000)
+            .min(u64::MAX as u128) as u64;
+        age_ms <= threshold_ms
     }
 
     fn record_self(&self, rss_bytes: u64, cpu_percent: f64) {
@@ -256,6 +308,7 @@ impl SamplerState {
             .and_then(|n| u32::try_from(n).ok())
             .filter(|&n| n > 0);
         let cpu_name = metrics::cpu::model(&sys);
+        let cgroup_mem = metrics::cgroup::CgroupMem::detect(sys.total_memory());
         Ok(Self {
             sys,
             disks,
@@ -267,6 +320,7 @@ impl SamplerState {
             physical_cores,
             cpu_name,
             modules: metrics::smbios::modules(),
+            cgroup_mem,
             disk_io_prev: None,
             physical_drives: PhysicalDrives::default(),
             volume_io_prev: VolumeIoPrev::default(),
@@ -361,9 +415,14 @@ impl SamplerState {
         self.sensors.refresh();
 
         let live_cpu_pct = f64::from(self.sys.global_cpu_usage());
-        let live_mem_total = self.sys.total_memory();
+        let cgroup_override = self
+            .cgroup_mem
+            .as_ref()
+            .and_then(metrics::cgroup::CgroupMem::read);
+        let (live_mem_total, live_mem_avail) = cgroup_override
+            .unwrap_or_else(|| (self.sys.total_memory(), self.sys.available_memory()));
         let live_mem_pct = if live_mem_total > 0 {
-            let used = live_mem_total.saturating_sub(self.sys.available_memory());
+            let used = live_mem_total.saturating_sub(live_mem_avail);
             used as f64 / live_mem_total as f64 * 100.0
         } else {
             0.0
@@ -434,7 +493,7 @@ impl SamplerState {
         );
         let gpus = self.gpu.read_all();
         let gpu = gpus.first().cloned();
-        let mem = metrics::mem::collect(&self.sys, &self.modules);
+        let mem = metrics::mem::collect(&self.sys, &self.modules, cgroup_override);
         self.last_near_threshold = cpu.usage >= (usage_thresholds.cpu.warning - 10.0).max(0.0)
             || (cpu.temp > 0.0 && cpu.temp >= (temp_thresholds.cpu.warning - 5.0).max(0.0))
             || mem.percent >= (usage_thresholds.memory.warning - 10.0).max(0.0)
@@ -1137,6 +1196,23 @@ mod tests {
         let fp = stats.snapshot();
         assert_eq!(fp.rss_mib, 16.0);
         assert_eq!(fp.cpu_percent, 0.23);
+    }
+
+    #[test]
+    fn sampler_stats_health_tracks_freshness_and_staleness() {
+        let stats = SamplerStats::default();
+        // Unhealthy until at least one tick has completed.
+        assert!(!stats.is_healthy(Duration::from_secs(1)));
+
+        stats.record_tick(Duration::from_millis(2), false);
+        let now = stats.now_mono_ms();
+        // Fresh within 15 s floor (for 1 s tick interval).
+        assert!(stats.is_healthy_at(now + 10_000, Duration::from_secs(1)));
+        assert!(!stats.is_healthy_at(now + 20_000, Duration::from_secs(1)));
+
+        // Scales to 5 * interval when interval > 3 s (e.g. 10 s -> 50 s window).
+        assert!(stats.is_healthy_at(now + 45_000, Duration::from_secs(10)));
+        assert!(!stats.is_healthy_at(now + 55_000, Duration::from_secs(10)));
     }
 
     /// The real sampler, reading this machine.

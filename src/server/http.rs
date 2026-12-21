@@ -6,6 +6,7 @@ use bytes::Bytes;
 use rust_embed::Embed;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use super::AppState;
 use super::metrics_export;
@@ -208,18 +209,41 @@ pub async fn probes(State(state): State<AppState>) -> Response {
     json_response(&result)
 }
 
+/// Unauthenticated liveness / staleness probe for load balancers, Docker
+/// ``HEALTHCHECK``, and Kubernetes. Returns only ``{"status":"ok"}`` (200) or
+/// ``{"status":"stale"}`` (503) — never leaks host telemetry and never wakes
+/// dormant background process scans.
+pub async fn healthz(State(state): State<AppState>) -> Response {
+    let interval = Duration::from_millis(state.push_interval_ms.load(Ordering::Acquire).max(100));
+    let (status, body) = if state.stats.is_healthy(interval) {
+        (StatusCode::OK, Bytes::from_static(br#"{"status":"ok"}"#))
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Bytes::from_static(br#"{"status":"stale"}"#),
+        )
+    };
+    let mut res = raw_json(body);
+    *res.status_mut() = status;
+    res.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    res
+}
+
 pub async fn metrics(State(state): State<AppState>) -> Response {
     state.demand.note_http_read();
     let snapshot = state.sampler_json.latest_snapshot();
     let footprint = state.stats.snapshot();
     let cached_probes = state.probes.cached();
     let (alert_level, active_alerts) = state.alerts.summary_counts();
+    let alerts_snoozed = state.alerts.is_snoozed();
     let text = metrics_export::render(
         &snapshot,
         &footprint,
         &cached_probes,
         alert_level,
         active_alerts,
+        alerts_snoozed,
     );
     let mut res = Response::new(Body::from(text));
     res.headers_mut().insert(

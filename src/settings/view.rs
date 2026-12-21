@@ -76,6 +76,14 @@ pub enum Request {
     Job(Job),
     /// Have the compact window follow the readings live, or stop.
     Live(bool),
+    /// Toggle click-through pass-through on the horizontal HUD strip.
+    HudClickThrough(bool),
+    /// Toggle which optional segments appear on the horizontal HUD strip.
+    HudItems {
+        temps: bool,
+        net: bool,
+        disk: bool,
+    },
     /// Add or remove Vigil from the Windows sign-in ``Run`` key.
     StartWithWindows(bool),
     /// Enable or disable the opt-in 8-step CPU/RAM tray meter icon.
@@ -355,6 +363,15 @@ impl View {
     /// Shows whether the compact window follows the readings live.
     pub fn show_live(&self, live: bool) {
         self.ui.global::<Form>().set_live(live);
+    }
+
+    /// Shows the horizontal HUD strip display and click-through preferences.
+    pub fn show_hud_prefs(&self, click_through: bool, temps: bool, net: bool, disk: bool) {
+        let form = self.ui.global::<Form>();
+        form.set_hud_click_through(click_through);
+        form.set_hud_show_temps(temps);
+        form.set_hud_show_net(net);
+        form.set_hud_show_disk(disk);
     }
 
     /// Shows the Windows desktop & tray preferences (startup, tray meter, hotkey).
@@ -992,6 +1009,57 @@ fn listen(ui: &SettingsWindow, inner: &Rc<Inner>) {
             if let Some(ui) = ui.upgrade() {
                 ui.global::<Form>().set_live(live);
                 (inner.send)(Request::Live(live));
+            }
+        }
+    });
+    form.on_set_hud_click_through({
+        let (ui, inner) = (ui.as_weak(), inner.clone());
+        move |on| {
+            if let Some(ui) = ui.upgrade() {
+                ui.global::<Form>().set_hud_click_through(on);
+                (inner.send)(Request::HudClickThrough(on));
+            }
+        }
+    });
+    form.on_set_hud_show_temps({
+        let (ui, inner) = (ui.as_weak(), inner.clone());
+        move |temps| {
+            if let Some(ui) = ui.upgrade() {
+                let form = ui.global::<Form>();
+                form.set_hud_show_temps(temps);
+                (inner.send)(Request::HudItems {
+                    temps,
+                    net: form.get_hud_show_net(),
+                    disk: form.get_hud_show_disk(),
+                });
+            }
+        }
+    });
+    form.on_set_hud_show_net({
+        let (ui, inner) = (ui.as_weak(), inner.clone());
+        move |net| {
+            if let Some(ui) = ui.upgrade() {
+                let form = ui.global::<Form>();
+                form.set_hud_show_net(net);
+                (inner.send)(Request::HudItems {
+                    temps: form.get_hud_show_temps(),
+                    net,
+                    disk: form.get_hud_show_disk(),
+                });
+            }
+        }
+    });
+    form.on_set_hud_show_disk({
+        let (ui, inner) = (ui.as_weak(), inner.clone());
+        move |disk| {
+            if let Some(ui) = ui.upgrade() {
+                let form = ui.global::<Form>();
+                form.set_hud_show_disk(disk);
+                (inner.send)(Request::HudItems {
+                    temps: form.get_hud_show_temps(),
+                    net: form.get_hud_show_net(),
+                    disk,
+                });
             }
         }
     });

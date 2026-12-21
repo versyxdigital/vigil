@@ -93,6 +93,10 @@ pub fn router(state: AppState, auth: PublicAuth) -> Router {
         .route("/auth/status", get(auth::status).options(http::preflight))
         .with_state(auth.clone());
 
+    let health_route = Router::new()
+        .route("/healthz", get(http::healthz).options(http::preflight))
+        .with_state(state.clone());
+
     let protected_api = routes()
         .route_layer(axum::middleware::from_fn_with_state(
             auth.clone(),
@@ -101,6 +105,7 @@ pub fn router(state: AppState, auth: PublicAuth) -> Router {
         .with_state(state);
 
     Router::new()
+        .merge(health_route)
         .merge(protected_api)
         .merge(auth_routes)
         .route("/control", any(http::no_control))
@@ -115,6 +120,7 @@ pub fn router(state: AppState, auth: PublicAuth) -> Router {
 /// pages it served itself can read its answers.
 pub fn private_router(state: AppState, control: control::Control) -> Router {
     routes()
+        .route("/healthz", get(http::healthz).options(http::preflight))
         .fallback(get(http::dashboard))
         .with_state(state)
         .merge(control::routes(control.clone()))
@@ -469,8 +475,35 @@ mod bind_tests {
         assert!(metrics_text.contains("vigil_cpu_usage_percent "));
         assert!(metrics_text.contains("vigil_alerts_active 1\n"));
 
+        // /healthz returns 503 stale before any tick, 200 ok once healthy,
+        // and stays unauthenticated even after api_token is enabled.
+        let health_stale = client
+            .get(format!("http://127.0.0.1:{port}/healthz"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(health_stale.status(), 503);
+        assert_eq!(health_stale.text().await.unwrap(), r#"{"status":"stale"}"#);
+
+        sampler
+            .stats()
+            .record_tick_for_test(std::time::Duration::from_millis(2));
+        let health_ok = client
+            .get(format!("http://127.0.0.1:{port}/healthz"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(health_ok.status(), 200);
+        assert_eq!(health_ok.text().await.unwrap(), r#"{"status":"ok"}"#);
+
         // Enabling api_token hot-reloads immediately without restarting the server.
         api_token.store(Arc::new("top-secret-42".into()));
+        let health_after_token = client
+            .get(format!("http://127.0.0.1:{port}/healthz"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(health_after_token.status(), 200);
         let unauth = client
             .get(format!("http://127.0.0.1:{port}/metrics"))
             .send()
