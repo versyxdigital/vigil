@@ -37,6 +37,7 @@
 //! | ``GET /control/logs?after=N`` | log lines newer than line ``N`` |
 //! | ``POST /control/open/{logs,settings,browser}`` | show the log folder, the settings file, or the dashboard in the browser |
 //! | ``POST /control/alerts/test`` | send a test notification through desktop and/or webhook sinks |
+//! | ``POST /control/alerts/snooze`` | mute alert notifications for ``1..=1440`` minutes (``0`` resumes immediately) |
 //! | ``GET /control/update`` | current updater status, release metadata, download progress, and preferences |
 //! | ``POST /control/update/check`` | check GitHub Releases for a newer stable version |
 //! | ``POST /control/update/download`` | stream and verify ``vigil.exe`` against ``SHA256SUMS.txt`` |

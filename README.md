@@ -37,16 +37,21 @@ Building needs Rust and Node.js; platform-specific setup is under
 
 What Vigil watches:
 
-- **CPU**: the processor's model, overall and per-core usage, temperature,
-  frequency, core count and (on Linux and macOS) load average.
-- **GPU**: every readable graphics card's model, usage, temperature and video
-  memory (any card on Windows; AMD `amdgpu` and NVIDIA NVML cards on Linux;
-  see [GPU](#gpu)).
-- **Memory**: RAM and swap/pagefile usage, plus the kind fitted and who made it.
+- **CPU**: the processor's model, overall and per-core usage, temperature (and
+  active sensor source), frequency, logical and physical core counts, and (on
+  Linux and macOS) load average.
+- **GPU**: every readable graphics card's model, usage, temperature, video
+  memory, board power draw and fan speed where reported (any card on Windows;
+  AMD `amdgpu` and NVIDIA NVML cards on Linux; see [GPU](#gpu)).
+- **Memory**: RAM (cgroup v2 container-cap aware on Linux) and swap/pagefile
+  usage, plus the kind, maker, configured speed (MT/s) and populated/total
+  DIMM slots from firmware.
 - **Disks**: usage of every mounted partition (every fixed or removable
   drive on Windows), with reserved-block accounting that matches `df`,
   drive temperatures where reported, and (on Linux and Windows) reads,
-  writes and IOPS for the whole machine and for each partition.
+  writes, IOPS, utilisation saturation (`busy_percent`), mean latency
+  (`avg_await_ms`), and queue depth for the whole machine and for each
+  partition.
 - **Network**: aggregate and per-adapter receive/send throughput, negotiated
   link speeds, and drop/error counters.
 - **Pressure & power**: Linux Pressure Stall Information (`/proc/pressure`)
@@ -55,39 +60,49 @@ What Vigil watches:
   a list you choose answers, how fast, its rolling uptime percentage and recent
   latency strip, plus hourly-cached HTTPS leaf certificate expiry days and
   expiry alerts (`/probes`, deduplicated across all viewers with a 15 s cache).
-- **Prometheus exporter**: native `GET /metrics` endpoint serving Prometheus
-  0.0.4 text exposition lazily from the cached snapshot, self-footprint,
-  cached probes and active alert state.
+- **Prometheus exporter & health check**: native `GET /metrics` endpoint
+  serving Prometheus 0.0.4 text exposition lazily from the cached snapshot,
+  self-footprint, cached probes and active alert state, plus an
+  unauthenticated `GET /healthz` liveness/staleness endpoint for containers
+  and load balancers, and Linux `systemd` `sd_notify` readiness/watchdog
+  support.
 - **Optional public authentication**: set `api_token` in Settings or
   `settings.json` to protect public read-only API and WebSocket endpoints with
   Bearer, HTTP Basic (for Prometheus `basic_auth`), or an `HttpOnly`
   `SameSite=Strict` browser session cookie (`POST /auth`), with zero overhead
-  when unset.
-- **One-click diagnostics export**: copy a privacy-safe Markdown summary (or
-  download JSON from the web dashboard navbar; copy Markdown from Settings →
-  About on Windows) that omits tokens and webhook URLs.
+  when unset (`GET /healthz` stays unauthenticated).
+- **One-click diagnostics & CSV export**: copy a privacy-safe Markdown summary
+  (or download JSON from the web dashboard navbar; copy Markdown from
+  Settings → About on Windows) that omits tokens and webhook URLs, and export
+  the buffered live chart history straight to CSV in the browser.
 - **Sustained alerts & incident timeline**: tracks sustained threshold breaches
-  (utilisation and temperatures) and service outages with recovery hysteresis,
-  cooldowns, top-3 processes captured at onset (`GET /events`), native Windows
-  tray notifications and badge status, plus optional async webhooks (ntfy,
-  Discord, Slack, or generic JSON POST).
-- **Top 10 processes**, grouped by name, sortable by CPU, GPU (on Windows)
-  or memory. Memory is PSS when Vigil can read it (Linux, as root), else
-  RSS or the working set, and the payload says which.
+  (utilisation, temperatures, swap pressure, low battery, Linux PSI stalls,
+  network error/drop bursts, fast-filling disks, slow service probes, service
+  outages and HTTPS TLS expiry) with recovery hysteresis, cooldowns,
+  maintenance mute/snooze (15 m to 24 h from tray, Settings or `/control`),
+  Windows wake-from-sleep spike suppression, top-3 processes captured at onset
+  (`GET /events`), native Windows tray notifications and badge status, plus
+  optional async webhooks (ntfy, Discord, Slack, or generic JSON POST).
+- **Top 10 processes**, grouped by name (with instance counts), sortable by
+  CPU, GPU (on Windows) or memory. Memory is PSS when Vigil can read it
+  (Linux, as root), else RSS or the working set, and the payload says which.
 
 How you see it:
 
 - **On Windows, a desktop app**: a tray icon with a live telemetry hover
   tooltip, opt-in CPU/RAM meter icon, Start with Windows, global show/hide
-  hotkey, and built-in GitHub Releases updater (automatic launch check, live
-  progress, SHA-256 + Windows PE verification, and atomic in-place restart);
-  the compact [Vigil window](#the-vigil-window) (with always-on-top pin and
-  slim 36 px horizontal HUD strip mode) and a Settings window drawn with
-  Slint and no browser; plus the full dashboard in its own WebView2 window.
+  hotkey, alert mute/resume and HUD click-through toggles, and built-in GitHub
+  Releases updater (automatic launch check, live progress, SHA-256 + Windows PE
+  verification, and atomic in-place restart); the compact
+  [Vigil window](#the-vigil-window) (with always-on-top pin and slim 36 px
+  horizontal HUD strip mode supporting click-through transparency and custom
+  strip readouts) and a Settings window drawn with Slint and no browser; plus
+  the full dashboard in its own WebView2 window.
 - **The web dashboard**, built into the binary: stat cards, gauges, live
-  charts of network, disk I/O, CPU and memory, the service checks, the
-  top processes and every disk. It opens in any browser, on the same
-  machine or across your network.
+  charts of network, disk I/O, CPU, GPU and memory (with interactive hover
+  crosshair, pause/resume, Load/Temps toggle, CSV export and keyboard
+  shortcuts), the service checks, the top processes and every disk. It opens
+  in any browser, on the same machine or across your network.
 - **An HTTP and WebSocket API** for your own clients
   ([HTTP endpoints](#http-endpoints), [WebSocket](#websocket)).
 
@@ -284,6 +299,15 @@ compact dashboard. Right-click it for a menu:
 - **Open Vigil** shows the window. **Full dashboard** opens the dashboard
   with its charts in a window of its own, and **Open in browser** opens
   that in your browser instead.
+- **Click-through HUD** toggles click-through transparency (`WS_EX_TRANSPARENT`
+  at ~88% opacity, marked with a subtle violet border) while the compact window
+  is in HUD strip mode, so the strip never blocks mouse clicks underneath and
+  can always be recovered from the tray menu.
+- **Mute alerts (30 min)** / **Mute alerts (2 hours)** (or **Resume alerts**
+  while muted) suppresses desktop and webhook alert notifications during
+  maintenance without disabling incident tracking. Vigil also pauses alert
+  breach timers for 15 seconds after Windows resumes from sleep or hibernate
+  (`WM_POWERBROADCAST`) so wake spikes do not trigger false alerts.
 - **Settings** opens the [Settings window](#the-vigil-window), including
   **Desktop & Tray** options under **Connections**: **Start with Windows**
   (writes the current user's `HKCU\...\Run\Vigil` entry with no administrator
@@ -383,11 +407,14 @@ when a reading changes, into an ordinary window. Minimised, it draws
 nothing. It has no separate title bar. Its top bar is the title bar: drag
 it to move the window. The pin button keeps the window always on top of other
 apps, and the compress button beside it collapses the stack into a slim 36 px
-horizontal **HUD strip** (live CPU, GPU, RAM, and compact network rates with
-independent remembered position and horizontal resizing). Under **Connections**
-in Settings, **Live readings** chooses between following each reading and
-updating every 30 seconds, and **Desktop & Tray** configures **Start with
-Windows**, the **Tray meter icon**, and the **Global hotkey**. The moon beside
+horizontal **HUD strip** (live CPU, GPU, RAM, optional temperatures, network
+rates and disk I/O with independent remembered position, horizontal resizing,
+and optional click-through transparency). Under **Connections** in Settings,
+**Live readings** chooses between following each reading and updating every 30
+seconds, **HUD strip** toggles click-through mode and which optional readouts
+(temperatures, network, disk I/O) appear in the strip, and **Desktop & Tray**
+configures **Start with Windows**, the **Tray meter icon**, and the **Global
+hotkey**. The moon beside
 the gear changes between the dark and light themes. Closing the window leaves
 Vigil running in the tray. It reopens where it was last closed, at the size and
 mode it was, in the theme it was.
@@ -414,8 +441,10 @@ browser never sees any of it, on this computer or another):
   save another here.
 - **Connections**: how many live viewers are connected (Vigil's own
   windows aren't counted), the limit, how often readings are taken,
-  whether the compact window is live or static, and **Desktop & Tray**
-  options (Start with Windows, opt-in tray meter icon, and global hotkey).
+  whether the compact window is live or static, **HUD strip** options
+  (click-through mode, temperatures, network and disk I/O toggles), and
+  **Desktop & Tray** options (Start with Windows, opt-in tray meter icon, and
+  global hotkey).
 - **Logs**: the newest 2000 lines Vigil has logged, live, with a filter,
   the level, the on/off switch and a button that opens the log folder.
   Scrolling up, or turning **Follow** off, holds it still; back at the
@@ -425,8 +454,9 @@ browser never sees any of it, on this computer or another):
   `tcp://host:port` target each, up to 50) and how long each may take.
 - **Alerts**: utilisation (%) and temperature (°C) warning/critical thresholds
   (with a **Defaults** shortcut), sustained-alert enable and desktop alert
-  switches, sustain window and cooldown seconds, optional webhook URL and
-  format (`AUTO`, `JSON`, `NTFY`, `DISCORD`, `SLACK`), and a **Send test**
+  switches, **Maintenance mute** quick-snooze buttons (30 m / 2 h / 8 h and
+  **Resume alerts**), sustain window and cooldown seconds, optional webhook URL
+  and format (`AUTO`, `JSON`, `NTFY`, `DISCORD`, `SLACK`), and a **Send test**
   button.
 - **About**: the version, a link to the source, how long Vigil has been
   running, Vigil's own footprint, where the settings and log files are
@@ -470,7 +500,11 @@ journalctl -u vigil -f                        # follow the logs
 ```
 
 The unit listens on `0.0.0.0:4700`; change `ExecStart` to suit. The
-settings file lives in the home folder of the `User=` you chose.
+settings file lives in the home folder of the `User=` you chose. Vigil
+implements pure-stdlib `sd_notify(3)` (`READY=1`, `WATCHDOG=1`, `STOPPING=1`)
+over `NOTIFY_SOCKET`, so you can optionally switch the unit to `Type=notify`
+with `WatchdogSec=30s` (watchdog pings are sent only while the sampler is
+ticking cleanly; both are inert when `NOTIFY_SOCKET` is unset).
 If you installed `vigil-collector.service`, stop and disable it with
 `sudo systemctl disable --now vigil-collector` before enabling
 `vigil.service`. Carry over the previous unit's user and any local options.
@@ -662,9 +696,10 @@ Example:
   doesn't parse, and log each problem with it once, not on every read.
 - `window.json`, on Windows only, remembers where each of Vigil's windows
   (including the HUD strip) was left, the Vigil window's theme, live/static
-  choice, always-on-top pin and HUD mode, the opt-in tray meter and global
-  hotkey preferences, and the port of the full dashboard's own listener.
-  Deleting it resets them; a file Vigil can't read counts as empty.
+  choice, always-on-top pin, HUD mode, HUD click-through and strip item
+  toggles, the opt-in tray meter and global hotkey preferences, and the port of
+  the full dashboard's own listener. Deleting it resets them; a file Vigil
+  can't read counts as empty.
 
 ## HTTP endpoints
 
@@ -684,9 +719,10 @@ When `api_token` is set, every public API and WebSocket endpoint
 - `Authorization: Basic <base64(user:token)>` (compatible with Prometheus `basic_auth`)
 - `Cookie: vigil_auth=<token>` (set by `POST /auth` with `HttpOnly; SameSite=Strict`, plus `; Secure` behind an `X-Forwarded-Proto: https` reverse proxy)
 
-Static dashboard files (`/`, `/assets/*`) and `/auth` / `/auth/status` remain
-readable so browsers can render the sign-in gate. Vigil's local Windows
-compact window, Settings window and full-dashboard WebView2 window stay
+Static dashboard files (`/`, `/assets/*`), `GET /healthz`, and `/auth` /
+`/auth/status` remain readable so browsers can render the sign-in gate and
+orchestrators can probe liveness without sharing credentials. Vigil's local
+Windows compact window, Settings window and full-dashboard WebView2 window stay
 unaffected.
 
 ### `GET /`
@@ -697,9 +733,20 @@ path the API doesn't use serves the dashboard too, so its client-side
 routes survive a reload, except `/control` (a 404: the settings API isn't
 on this server) and a missing file under `/assets/` (also a 404). Files
 under `/assets/` have the hash of their contents in their names and are
-cached for a year; the page itself is checked again on every load, so a
-new version of Vigil shows on the next load. The dashboard connects back
-to whichever Vigil instance served it.
+cached for a year; `index.html` and other non-hashed files send a
+compile-time SHA-256 `ETag` with `Cache-Control: no-cache`, answering
+`304 Not Modified` on reloads when unchanged and picking up a new version of
+Vigil immediately. The dashboard connects back to whichever Vigil instance
+served it.
+
+### `GET /healthz`
+
+Unauthenticated liveness and staleness probe for load balancers, Docker
+`HEALTHCHECK`, and Kubernetes. Returns `200 OK` with `{"status":"ok"}` while
+the sampler is ticking cleanly (within `max(15 s, 5 × ws_push_interval)`), or
+`503 Service Unavailable` with `{"status":"stale"}` if ticks stall. Always
+sends `Cache-Control: no-store`, never leaks host telemetry, and never wakes
+dormant background process scans.
 
 ### `POST /worker`
 
@@ -715,9 +762,12 @@ issued if it isn't used.
 
 ### `GET /system`
 
-Current snapshot of the host. The WebSocket pushes the same readings with
-two differences: its frames leave out `user` and `platform`, and carry
-`uptime` (the same string as `platform.uptime`) at the top level instead.
+Current snapshot of the host. Returns a weak `ETag` keyed to the sampler's
+generation (`W/"<gen>"`) with `Cache-Control: no-cache`, so pollers sending
+`If-None-Match` receive `304 Not Modified` with zero body transfer until the
+next tick. The WebSocket pushes the same readings with two differences: its
+frames leave out `user` and `platform`, and carry `uptime` (the same string as
+`platform.uptime`) at the top level instead.
 
 | Field | Type | Description |
 |---|---|---|
@@ -725,8 +775,10 @@ two differences: its frames leave out `user` and `platform`, and carry
 | `cpu.name` | string | Processor model, tidied: `"Intel Core i7-11700"` (`""` if it doesn't say) |
 | `cpu.usage` | number | CPU utilisation, % |
 | `cpu.temp` | number | CPU temperature, °C: the package sensor where Vigil finds one, else the best other reading it has (see [Platform notes](#platform-notes)). The integer `0` if there is none |
-| `cpu.freq` | number | Average current frequency of the logical cores, MHz (read every 5th tick) |
+| `cpu.freq` | number | Average current frequency of the logical cores, MHz (read on the slow tier) |
 | `cpu.cores` | number | Logical core count |
+| `cpu.physical_cores` | number | Physical core count when the OS reports it separately from logical threads (omitted when unavailable) |
+| `cpu.temp_source` | string | Active CPU temperature sensor source name (e.g. `"HWiNFO"`, `"ACPI Thermal Zone"`, `"hwmon"`; omitted when `cpu.temp` is `0`) |
 | `cpu.load` | array / null | 1/5/15-minute load average (`null` on Windows) |
 | `cpu.per_core[]` | array | Per-logical-core utilisation in %, rounded to 0.1 (omitted if empty) |
 | `gpu` | object / null | Primary graphics card (most dedicated memory), or `null` where there is none Vigil can read (see [GPU](#gpu)) |
@@ -734,25 +786,32 @@ two differences: its frames leave out `user` and `platform`, and carry
 | `gpu.name` | string | Its model, e.g. `"NVIDIA GeForce RTX 3070"` |
 | `gpu.usage` | number | Utilisation, %: on Windows its busiest engine (the figure Task Manager shows), on Linux the driver's `gpu_busy_percent` or NVML utilisation |
 | `gpu.temp` | number | Temperature, °C (the integer `0` if the driver doesn't report one, or while a laptop's idle discrete card is left asleep) |
+| `gpu.power_watts` | number | Board power draw in watts when reported by the driver (Linux DRM `hwmon` / NVML; omitted when unavailable) |
+| `gpu.fan_rpm` | number | Cooling fan speed in RPM when reported by the driver (Windows WDDM / Linux DRM `hwmon`; omitted when unavailable or stopped) |
 | `gpu.mem.total` / `used` / `free` / `percent` | number | Video memory, GiB and % |
-| `mem.total` / `used` / `free` | number | RAM, GiB. `free` is memory available to programs (reclaimable cache included) and `used` is the rest. Each is rounded on its own, so `used + free` can differ from `total` by 0.01 |
+| `mem.total` / `used` / `free` | number | RAM, GiB (reflects container cgroup v2 memory cap and working-set usage when running inside a memory-limited Linux container). `free` is memory available to programs (reclaimable cache included) and `used` is the rest. Each is rounded on its own, so `used + free` can differ from `total` by 0.01 |
 | `mem.percent` | number | RAM utilisation, % |
 | `mem.type` | string | Kind of memory fitted, e.g. `"DDR4"`, or each kind in turn where they differ (`"DDR4 / DDR5"`). `""` if unknown; see [Memory type and manufacturer](#memory-type-and-manufacturer) |
 | `mem.manufacturer` | string | Who made the modules, e.g. `"Corsair"`; each maker in turn if they differ (`""` if unknown) |
+| `mem.speed_mts` | number | Configured memory speed in MT/s from SMBIOS Type 17 (omitted when unknown) |
+| `mem.slots_used` / `slots_total` | number | Populated and total DIMM slot counts from SMBIOS Type 17 (omitted when unknown) |
 | `mem.swap_total` / `swap_used` / `swap_percent` | number | Swap / pagefile capacity and usage in GiB and % (`0` when disabled) |
 | `disk.total` / `used` / `free` | number | Primary partition (root or system drive), GiB |
 | `disk.percent` | number | Primary partition utilisation, % |
 | `disks[]` | array | Every mounted filesystem, one entry per mount point, the primary one first: `device` (the drive root on Windows), `mountpoint`, `label` (the volume's name on Windows, `""` elsewhere), `fstype`, plus the same usage fields. Pseudo, temporary and network filesystems are left out. The list is re-read every 60 ticks, so a drive plugged in or removed shows within about a minute at the default interval |
-| `disks[].io` | object | That partition's own reads and writes, with the same four fields as `disk_io`. Left out where its counters can't be read (see [Platform notes](#platform-notes)) |
+| `disks[].io` | object | That partition's own reads, writes, IOPS, saturation, latency and queue depth, with the same fields as `disk_io`. Left out where its counters can't be read (see [Platform notes](#platform-notes)) |
 | `disks[].temp` | number | Drive temperature in °C when the storage controller reports it (refreshed every 30 ticks; omitted when unavailable) |
 | `disk_io.read_bytes_per_sec` / `write_bytes_per_sec` | number | Whole-machine disk throughput, bytes/sec |
 | `disk_io.read_iops` / `write_iops` | number | Whole-machine disk operations/sec |
+| `disk_io.busy_percent` | number | Share of the interval the drive spent servicing I/O (`0`–`100`%; whole-machine figure is the busiest physical drive; omitted when unsupported) |
+| `disk_io.avg_await_ms` | number | Mean I/O completion latency in ms across completed reads and writes (omitted when no ops completed or unsupported) |
+| `disk_io.queue_depth` | number | Instantaneous in-flight I/O requests (omitted when unsupported) |
 | `network.rx_bytes_per_sec` | number | Receive throughput, bytes/sec (loopback excluded) |
 | `network.tx_bytes_per_sec` | number | Send throughput, bytes/sec |
 | `network_interfaces[]` | array | Per-adapter live summary (non-loopback, non-filter): `name`, `rx_bytes_per_sec`, `tx_bytes_per_sec`, optional `speed_mbps`, `error_in`, `error_out`, `dropin`, `dropout` (omitted when empty) |
 | `pressure` | object | Linux Pressure Stall Information (`cpu_some_avg10`, `mem_some_avg10`, `mem_full_avg10`, `io_some_avg10`, `io_full_avg10`; refreshed every 5 ticks; omitted outside Linux or when `/proc/pressure` is absent) |
 | `battery` | object | Battery charge and AC power state (`percent`, `state`, `ac_plugged`, optional `time_remaining_mins`; refreshed every 15 ticks; omitted on desktops with no battery) |
-| `processes[]` | array | Top 10 by memory, grouped by process name. Each has `pid` (the group's lowest), `name`, `username` (the group's owners, comma-separated; `""` if unknown), `mem` (MiB, by `processes_metric`), `cpu` (percent of one core, so it can pass 100) and, where Vigil knows it, `gpu` (see [GPU](#gpu)) |
+| `processes[]` | array | Top 10 by memory, grouped by process name. Each has `pid` (the group's lowest), `name`, `username` (the group's owners, comma-separated; `""` if unknown), `count` (number of processes in the group, omitted when 1), `mem` (MiB, by `processes_metric`), `cpu` (percent of one core, so it can pass 100) and, where Vigil knows it, `gpu` (see [GPU](#gpu)) |
 | `processes_metric` | string | `"pss"` or `"rss"` - the accounting behind every `mem` figure in the process lists (`"rss"` = working set on Windows). Vigil's own dashboards don't read it; it is there for your own clients |
 | `processes_by_cpu[]` | array | Top 10 by CPU, grouped by process name, with the same fields. Here `pid` is the group's busiest member |
 | `processes_by_gpu[]` | array | Top 10 by `gpu`, grouped by process name, with the same fields; after those using the card come the busiest on the CPU. Left out wherever per-process GPU use isn't known: everywhere but Windows, and on Windows for the first few seconds after start (see [GPU](#gpu)) |
@@ -771,6 +830,9 @@ snapshot after Vigil starts, every rate is `0`, as there is no earlier
 reading to measure against.
 
 ### `GET /network`
+
+Supports `ETag` (`W/"<gen>"`) and `If-None-Match` (`304 Not Modified`) like
+`/system`.
 
 | Field | Type | Description |
 |---|---|---|
@@ -803,6 +865,7 @@ hydrates its sparklines directly from the same in-memory ring.
 | `interval_ms` | number | Current sampler tick interval in milliseconds |
 | `points.ts_ms[]` | array | Unix epoch timestamps in milliseconds, oldest first |
 | `points.cpu[]` / `gpu[]` | array | CPU utilisation (`%`) and GPU utilisation (`%` or `null`) |
+| `points.cpu_temp[]` / `gpu_temp[]` | array | CPU and GPU temperatures (`°C` or `null` when absent/zero) |
 | `points.mem_percent[]` / `mem_used[]` | array | RAM utilisation (`%`) and used RAM (`GiB`) |
 | `points.disk_read[]` / `disk_write[]` | array | Machine-wide disk read/write throughput (bytes/sec) |
 | `points.disk_read_iops[]` / `disk_write_iops[]` | array | Machine-wide disk read/write IOPS |
@@ -820,6 +883,7 @@ writes). Pass `?limit=N` (clamped to `1..=100`) to cap the returned list.
 | `now_ms` | number | Collector wall-clock time when the response was built (Unix ms), used to compensate for browser/host clock skew |
 | `active_count` | number | Number of incidents currently active |
 | `severity` | string | Worst active severity across the host: `"ok"`, `"warning"`, or `"critical"` |
+| `snoozed_until_ms` | number | Unix epoch ms until alert notifications are muted (omitted when not muted) |
 | `events[]` | array | Incident entries, newest first (`id`, `metric`, `target`, `severity`, `active`, `started_ms`, `resolved_ms`, `peak`, `threshold`, `unit`, `message`, `top_processes[]`) |
 
 Each `top_processes[]` entry captures up to three busiest processes at the
@@ -861,10 +925,14 @@ Exposes current telemetry in Prometheus 0.0.4 text format
 (`text/plain; version=0.0.4; charset=utf-8`), rendered lazily on scrape
 from the latest cached snapshot, Vigil's own footprint, cached probe
 results (never triggering outbound network I/O on scrape) and active alert
-state. Metrics include `vigil_cpu_*`, `vigil_load_average`,
-`vigil_memory_*`, `vigil_swap_*`, `vigil_pressure_avg10`, `vigil_gpu_*`,
-`vigil_disk_*`, `vigil_network_*`, `vigil_battery_*`, `vigil_probe_*`,
-`vigil_alerts_active`, `vigil_alert_severity`, and `vigil_self_*`.
+state. Metrics include `vigil_build_info`, `vigil_cpu_*`, `vigil_load_average`,
+`vigil_memory_*`, `vigil_swap_*`, `vigil_pressure_avg10`, `vigil_gpu_*`
+(including power draw and fan RPM where reported), `vigil_disk_*` (including
+per-mount throughput, busy saturation, average await latency and queue depth),
+`vigil_network_*` (including per-interface drops, errors and link speed),
+`vigil_battery_*`, `vigil_probe_*` (including rolling uptime percentage),
+`vigil_alerts_active`, `vigil_alert_severity`, `vigil_alerts_snoozed`, and
+`vigil_self_*`.
 
 ### `GET /auth/status`, `POST /auth` & `DELETE /auth`
 
@@ -1251,10 +1319,14 @@ Profiling a baseline tick on Linux (sampler running, no clients) showed:
 
 Three rate-limit decisions cut that to ~3,000 µs/tick on average:
 
-- **Top-N processes scanned every 5 sampler ticks**, not every tick. Memory
-  rankings are stable second-to-second; the previous top-N is reused on the
-  in-between ticks (see `PROCESS_SCAN_EVERY` in `sampler.rs`). This step
-  alone was 63% of a tick.
+- **Top-N processes scanned every 5 sampler ticks while active, stretched to
+  30 ticks while dormant.** Memory rankings are stable second-to-second; the
+  previous top-N is reused on the in-between ticks (`PROCESS_SCAN_EVERY` /
+  `DORMANT_PROCESS_SCAN_EVERY` in `sampler.rs`). When no live viewer, recent
+  HTTP caller, or near-threshold alert condition is present, Vigil stretches
+  the full process scan to every 30 ticks (while still updating its own PID
+  footprint) and wakes immediately when a viewer connects or load rises. This
+  step alone was 63% of a tick.
 - **CPU frequency rolls into the same slow cadence.** `refresh_cpu_usage()`
   reads only `/proc/stat` (cheap) and runs every tick; the per-core
   frequency files live behind `refresh_cpu_frequency()` and are read on the

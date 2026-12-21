@@ -43,9 +43,9 @@ web/src
 │   ├── charts/        GaugeChart, RealtimeLineChart, NetworkTrafficChart, DiskIoChart,
 │   │                  BarChart, PieChart
 │   └── compact/       CompactDashboard, CompactCard, SparkLine, CompactProcesses, CompactServices
-├── utilities/         frame-loop, chart-window, diagnostics, hardware, format-size, format-rate,
-│                      usage, color-map, icons, resize-observer
-├── plugins/           http.ts (the axios wrapper the system store uses), websocket.ts (unused)
+├── utilities/         frame-loop, chart-window, csv-export, diagnostics, hardware, format-size,
+│                      format-rate, usage, color-map, icons, resize-observer
+├── plugins/           http.ts (native fetch wrapper the system store uses), websocket.ts (unused)
 ├── injection.ts       provide/inject keys for the two plugins (unused)
 ├── enums/             status codes the plugins switch on; SystemMetrics (unused)
 ├── interfaces/        payload and control API types
@@ -56,8 +56,8 @@ web/src
 
 [main.ts](../web/src/main.ts) creates Pinia with
 `pinia-plugin-persistedstate` and a small plugin that puts `http`, the
-axios wrapper from [plugins/http.ts](../web/src/plugins/http.ts) (base URL
-= the page's origin), on every store as `this.http`. It installs the
+native `fetch` wrapper from [plugins/http.ts](../web/src/plugins/http.ts)
+(base URL = the page's origin), on every store as `this.http`. It installs the
 router, registers `<font-awesome-icon>` over the icon library in
 [icons.ts](../web/src/utilities/icons.ts), and imports Bootstrap's script
 and `main.scss`. [index.html](../web/index.html) has
@@ -306,14 +306,14 @@ four sections. "Live" below means `realtime` when `system.live`, else
 | Section | Components | Payload fields |
 |---|---|---|
 | `#statistics` | `StatCard` + `PlatformDetail` | `data.platform.distro` (also picks `windows.png` or `linux.png`), `.kernel`; uptime from `realtime.uptime`, else `data.platform.uptime`; optional `POWER` row when `battery` is present; optional `PSI` row when Linux `pressure` contention > 0 |
-| | `StatCard` + `CpuDetail` | live `cpu.usage`, `.name` (MODEL row only when present), `.freq` (MHz), `.temp` (n/a at 0), `.cores`, and an expandable per-core bar grid from `cpu.per_core[]` |
-| | `StatCard` + `GpuDetail`, only when `gpu` is non-null | live selected card from `gpus[]` (falling back to `gpu`) with an inline `#0/#1` switcher when multiple GPUs exist: `.usage`, `.name` without its maker (`gpuModel`), `.mem.used`/`.total`, `.temp` |
-| | `StatCard` + `UsageDetail` (Memory) | live `mem.percent`, `.free`, `.total`; TYPE row `data.mem.type · manufacturer` (`memoryName`); optional `SWAP` row when `swap_total > 0` |
+| | `StatCard` + `CpuDetail` | live `cpu.usage`, `.name` (MODEL row only when present), `.freq` (MHz), `.temp` (n/a at 0, with active `temp_source` tooltip/label), `.cores` / `.physical_cores`, and an expandable per-core bar grid from `cpu.per_core[]` |
+| | `StatCard` + `GpuDetail`, only when `gpu` is non-null | live selected card from `gpus[]` (falling back to `gpu`) with an inline `#0/#1` switcher when multiple GPUs exist: `.usage`, `.name` without its maker (`gpuModel`), `.mem.used`/`.total`, `.temp`, optional `.power_watts` and `.fan_rpm` |
+| | `StatCard` + `UsageDetail` (Memory) | live `mem.percent`, `.free`, `.total`; TYPE row `data.mem.type · speed · slots · manufacturer` (`memoryName`); optional `SWAP` row when `swap_total > 0` |
 | | `StatCard` + `UsageDetail` (Disk) | live `disk` (the primary partition only): `.percent`, `.free`, `.total` |
 | `#status-row` | `ServiceStatus` | `/probes` (see [Service checks](#service-checks)) |
 | | System Resources: `GaugeChart` × 3 or 4 | live `cpu.usage`, selected `gpu.usage` (with a card), `mem.percent`, `disk.percent` |
-| `#d3-line-charts`, only while `system.live` | Timeframe toggle (`30s`, `1m`, `5m`, `15m`) + `NetworkTrafficChart` (with expandable `Adapters` table from `network_interfaces[]`), `DiskIoChart`, `RealtimeLineChart` (CPU & Memory) | Hydrated from `GET /history` into `longHistory` (up to 900 samples), then appended on each live frame |
-| `#processes-and-storage` | Top Processes: `Memory` / `CPU` / `GPU` metric toggle + `BarChart` + `PieChart`, or `DataTable` | `processes`, `processes_by_cpu` and (when non-empty) `processes_by_gpu`, from `realtime` when live and non-empty, else `data` |
+| `#d3-line-charts`, only while `system.live` | Toolbar: timeframe toggle (`30s`, `1m`, `5m`, `15m`), `Load` / `Temps` mode toggle, `Pause` / `Resume` (`Space`), and `Export CSV` (`csv-export.ts`) + `NetworkTrafficChart` (with expandable `Adapters` table from `network_interfaces[]`), `DiskIoChart` (with saturation/await/queue chips), `RealtimeLineChart` (CPU & Memory, plus 5th GPU live chart when a GPU is present) | Hydrated from `GET /history` into `longHistory` (up to 900 samples, including `cpuTemp`, `gpu`, `gpuTemp`, `memPercent`, `diskReadIops`, `diskWriteIops`), then appended on each live frame; hover crosshair + tooltip + `avg · peak` readout drawn directly in D3 without Vue reactivity |
+| `#processes-and-storage` | Top Processes: `Memory` / `CPU` / `GPU` metric toggle + `BarChart` + `PieChart`, or `DataTable` | `processes`, `processes_by_cpu` and (when non-empty) `processes_by_gpu` (with grouped instance counts), from `realtime` when live and non-empty, else `data` |
 | | Storage: `DiskList` | `disks[]` from `realtime` when live and non-empty, else `data`; every entry, unfiltered: `mountpoint`, `device`, `fstype`, optional drive `temp` (°C), `used`, `total`, `percent` |
 
 Without a card the stat cards are `col-lg-3`, four to a row; with one
@@ -333,13 +333,19 @@ sent) and follows changes to the selected metric toggle while still letting
 the user click any header to override sort column or direction. An empty
 list draws a table with no rows.
 
-When incidents exist in the collector's in-memory ring, `useEvents`
-([useEvents.ts](../web/src/composables/useEvents.ts), polled every 10 s
-while visible and in the full layout, with `now_ms` skew alignment) shows
-an alert/incidents toggle pill in the `System Resources` header; toggling it
-expands `#incidents` ([IncidentTimeline.vue](../web/src/components/IncidentTimeline.vue))
-with active/resolved status badges, durations, and the top processes
+When incidents exist in the collector's in-memory ring (or when alerts are
+muted), `useEvents` ([useEvents.ts](../web/src/composables/useEvents.ts),
+polled every 10 s while visible and in the full layout, with `now_ms` skew
+alignment) shows an alert/incidents toggle pill (and muted badge when snoozed)
+in the `System Resources` header; toggling it expands `#incidents`
+([IncidentTimeline.vue](../web/src/components/IncidentTimeline.vue)) with
+active/resolved status badges, mute indicator, durations, and the top processes
 captured at onset.
+
+**Keyboard shortcuts** (ignored while typing in form inputs or while locked by
+`AuthGate`): `L` toggles live/static mode, `T` toggles dark/light theme, `I`
+toggles the Incidents drawer, `Space` pauses/resumes live chart scrolling, and
+`1`–`4` select the `30s`, `1m`, `5m` and `15m` chart timeframes.
 
 ## The compact layout
 
@@ -452,7 +458,7 @@ minimised, which is what makes the page hidden there.
 
 | Chart | Clock | Behaviour |
 |---|---|---|
-| `RealtimeLineChart`, `NetworkTrafficChart`, `DiskIoChart` | `frameLoop` | Sample their props every 500 ms (`30s` / `1m`) or 1 s (`5m` / `15m`) with `setInterval` into the selected window plus 4 sample steps, seeding from `longHistory` on mount, resize, timeframe switch, or history hydration (via lazy getter props — zero per-tick allocations); draw with a synthetic point at "now" without copying arrays; on `5m` / `15m` windows, throttle sub-pixel SVG path redraws and min/max-decimate vertices to ~1.5× plot width; x ticks adapt to window and width (`%H:%M` on `5m` / `15m`); network and disk I/O scale to 1.2 × the larger of the visible maximum and 64 KiB/s, eased; CPU and memory have a fixed range |
+| `RealtimeLineChart`, `NetworkTrafficChart`, `DiskIoChart` | `frameLoop` | Sample their props every 500 ms (`30s` / `1m`) or 1 s (`5m` / `15m`) with `setInterval` into the selected window plus 4 sample steps (halting scroll and sampling while `paused`), seeding from `longHistory` on mount, resize, timeframe switch, or history hydration (via lazy getter props — zero per-tick allocations); draw with a synthetic point at "now" without copying arrays; render interactive hover crosshair, flipping tooltip and `avg · peak` readout directly via D3 DOM updates (zero Vue reactivity); on `5m` / `15m` windows, throttle sub-pixel SVG path redraws and min/max-decimate vertices to ~1.5× plot width; x ticks adapt to window and width (`%H:%M` on `5m` / `15m`); network and disk I/O scale to 1.2 × the larger of the visible maximum and 64 KiB/s, eased; CPU, GPU and memory have a fixed range (or `0–100 °C` in Temps mode) |
 | `GaugeChart` | `tween` | 700 ms ease-out cubic to each new value; 270° arc from 135°, 31 ticks; coloured by the current snapshot's `usage_thresholds` (normal violet, warning amber, critical red) |
 | `BarChart` | `tween` | Top 10 by value; 800 ms intro on mount or when data first arrives |
 | `PieChart` | `tween` | Donut; more than 7 slices become the top 6 + Other; 900 ms intro on mount or when data first arrives |
@@ -553,7 +559,9 @@ collector's count goes backwards, at most `MAX_LOG_LINES` = 2000, as the
 collector keeps), `open("logs" | "settings" | "browser")` (the folder
 that holds `app.log`, behind the Logs section's "Open log folder"; the
 settings file; the dashboard in the default browser), `testAlert(payload?)`
-(`POST /control/alerts/test`), the updater actions (`refreshUpdate()`,
+(`POST /control/alerts/test`), `snoozeAlerts(minutes)`
+(`POST /control/alerts/snooze`, updating `status.alerts_snoozed_until_ms`), the
+updater actions (`refreshUpdate()`,
 `checkUpdates()`, `downloadUpdate()`, `cancelUpdate()`, `installUpdate()`,
 `setUpdatePrefs(payload)`, `openUpdateFolder()`, plus `hasActionableUpdate`
 getter that suppresses skipped versions), and `quit()`. `SiteNavbar.vue`
@@ -607,14 +615,17 @@ detect deduplication and retry on transient errors, save, errors, logs, and
 all updater actions + skipped-version suppression;
 theme: default, toggle, IPC, no echo; loading), `useCompactLayout`,
 `useProbes` (visibility pause/resume, 401 auth locking, unmount abort),
-`useEvents` (poll cadence, skew alignment, auth pause), the utilities
-(`frame-loop` with fake timers, `diagnostics` Markdown/JSON export and probe
-URL sanitisation, `hardware`, `format-size`, `format-rate`, `chart-window`),
-the live charts' readout arrows and unmount/intro lifecycle
+`useEvents` (poll cadence, skew alignment, snooze state, auth pause), the
+utilities (`frame-loop` with fake timers, `csv-export` RFC 4180 serialisation,
+`diagnostics` Markdown/JSON export and probe URL sanitisation, `hardware`,
+`format-size`, `format-rate`, `chart-window` hover/summary helpers), the live
+charts' readout arrows, pause behaviour and unmount/intro lifecycle
 (`NetworkTrafficChart`, `DiskIoChart`, `RealtimeLineChart`, `BarChart`,
-`PieChart`), `SettingsView` (initial-load recovery, `WARN` normalisation,
-log scroll follow, stable check row keys, `api_token` & `tcp://` validation,
-and the Updates card across available, downloading, ready and error states),
+`PieChart`), `IncidentTimeline` (snooze pill & incident rendering),
+`SettingsView` (initial-load recovery, `WARN` normalisation, log scroll follow,
+stable check row keys, `api_token` & `tcp://` validation, maintenance alert
+mute/resume controls, and the Updates card across available, downloading, ready
+and error states),
 and the components `CompactDashboard` (expandable per-core CPU and network
 interface drawers with `localStorage` persistence), `CompactProcesses`,
 `CompactServices`, `CpuDetail`, `GpuDetail`,
