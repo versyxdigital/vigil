@@ -121,7 +121,7 @@ const draw = () => {
     sampleMs,
   );
 
-  const margin = { top: 48, bottom: 28, left: 54, right: 10 };
+  const margin = { top: 6, bottom: 22, left: 54, right: 10 };
   const width = resizeState.dimensions.width - margin.left - margin.right;
   const height = resizeState.dimensions.height - margin.top - margin.bottom;
   if (width <= 0 || height <= 0) return;
@@ -465,47 +465,67 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="dio-chart-wrapper" ref="resizeRef">
-    <div class="dio-readout">
-      <span
-        class="dio-readout-row"
-        :style="{ color: READ_TONE }"
-      >
-        <font-awesome-icon icon="fa-solid fa-arrow-down" class="arrow" aria-hidden="true" />
-        <span class="label">READ</span>
-        <span class="value">{{ fmtRead.value }}</span>
-        <span class="unit">{{ fmtRead.unit }}</span>
-        <span class="iops">{{ readIops }} IOPS</span>
-      </span>
-      <span
-        class="dio-readout-row"
-        :style="{ color: WRITE_TONE }"
-      >
-        <font-awesome-icon icon="fa-solid fa-arrow-up" class="arrow" aria-hidden="true" />
-        <span class="label">WRITE</span>
-        <span class="value">{{ fmtWrite.value }}</span>
-        <span class="unit">{{ fmtWrite.unit }}</span>
-        <span class="iops">{{ writeIops }} IOPS</span>
-      </span>
-      <span
-        v-if="saturationSummary"
-        class="dio-saturation"
-        :class="saturationTone && `sat-${saturationTone}`"
-      >{{ saturationSummary }}</span>
+  <div class="dio-chart-wrapper">
+    <div class="dio-header">
+      <div class="dio-readout">
+        <span
+          class="dio-readout-row"
+          :style="{ color: READ_TONE }"
+        >
+          <font-awesome-icon icon="fa-solid fa-arrow-down" class="arrow" aria-hidden="true" />
+          <span class="label">READ</span>
+          <span class="value">{{ fmtRead.value }}</span>
+          <span class="unit">{{ fmtRead.unit }}</span>
+          <span class="iops">{{ readIops }} IOPS</span>
+        </span>
+        <span
+          class="dio-readout-row"
+          :style="{ color: WRITE_TONE }"
+        >
+          <font-awesome-icon icon="fa-solid fa-arrow-up" class="arrow" aria-hidden="true" />
+          <span class="label">WRITE</span>
+          <span class="value">{{ fmtWrite.value }}</span>
+          <span class="unit">{{ fmtWrite.unit }}</span>
+          <span class="iops">{{ writeIops }} IOPS</span>
+        </span>
+      </div>
+      <div v-if="peakText || saturationSummary" class="dio-meta-row">
+        <span v-if="peakText" class="chart-stats">{{ peakText }}</span>
+        <span
+          v-if="saturationSummary"
+          class="dio-saturation"
+          :class="saturationTone && `sat-${saturationTone}`"
+        >{{ saturationSummary }}</span>
+      </div>
     </div>
-    <div v-if="peakText" class="chart-stats">{{ peakText }}</div>
-    <svg ref="svgRef"></svg>
+    <div class="chart-canvas" ref="resizeRef">
+      <svg ref="svgRef"></svg>
+    </div>
   </div>
 </template>
 
 <style scoped>
 .dio-chart-wrapper {
-  position: relative;
+  display: flex;
+  flex-direction: column;
   width: 100%;
   height: 100%;
   min-height: 180px;
 }
-.dio-chart-wrapper > svg {
+.dio-header {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+  padding: 0.4rem 0.75rem 0.1rem;
+  pointer-events: none;
+}
+.chart-canvas {
+  position: relative;
+  flex: 1 1 auto;
+  width: 100%;
+  min-height: 118px;
+}
+.chart-canvas > svg {
   height: 100%;
   width: 100%;
   display: block;
@@ -513,15 +533,10 @@ onUnmounted(() => {
 }
 
 .dio-readout {
-  position: absolute;
-  top: 0.6rem;
-  right: 0.9rem;
   display: flex;
   flex-direction: column;
   gap: 0.2rem;
   align-items: flex-end;
-  z-index: 1;
-  pointer-events: none;
   font-family: "Lato", system-ui, sans-serif;
   font-weight: 200;
   letter-spacing: -0.01em;
@@ -530,54 +545,62 @@ onUnmounted(() => {
 .dio-readout-row {
   display: inline-flex;
   align-items: baseline;
-  gap: 0.45rem;
-  font-size: 1.1rem;
+  gap: 0.4rem;
+  font-size: 1.05rem;
+  white-space: nowrap;
 }
 .dio-readout-row .arrow {
-  font-size: 0.75rem;
+  font-size: 0.72rem;
   align-self: center;
 }
 .dio-readout-row .label {
-  font-size: 0.65rem;
+  font-size: 0.62rem;
   font-weight: 700;
   letter-spacing: 0.12em;
   align-self: center;
 }
 .dio-readout-row .value { font-variant-numeric: tabular-nums; }
 .dio-readout-row .unit {
-  font-size: 0.65rem;
+  font-size: 0.62rem;
   font-weight: 400;
   opacity: 0.7;
   letter-spacing: 0.06em;
 }
 .dio-readout-row .iops {
-  font-size: 0.6rem;
+  font-size: 0.58rem;
   font-weight: 600;
   letter-spacing: 0.08em;
   opacity: 0.65;
-  margin-left: 0.25rem;
+  margin-left: 0.15rem;
+}
+.dio-meta-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  column-gap: 0.45rem;
+  row-gap: 0.1rem;
+  min-height: 13px;
 }
 .dio-saturation {
   font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 0.6rem;
+  font-size: 9.5px;
   font-weight: 600;
-  letter-spacing: 0.06em;
+  letter-spacing: 0.04em;
   color: var(--text-muted);
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  margin-left: auto;
 }
 .dio-saturation.sat-warn { color: var(--status-warn); }
 .dio-saturation.sat-crit { color: var(--status-crit); }
 .chart-stats {
-  position: absolute;
-  top: 0.72rem;
-  left: 0.75rem;
-  z-index: 1;
-  pointer-events: none;
   font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 9.5px;
   color: var(--text-dim);
   font-variant-numeric: tabular-nums;
   letter-spacing: 0.03em;
+  white-space: nowrap;
 }
 :deep(.crosshair-line) {
   stroke: var(--text-muted);

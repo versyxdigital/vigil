@@ -97,7 +97,7 @@ page, for `npm run dev` as well as for a build:
 |---|---|---|
 | `VITE_APP_NAME` | `Vigil` | The small heading above the title in the navbar, the "Powered by" link in the footer, and the end of the tab title (`Host Overview \| Vigil`) |
 | `VITE_APP_TITLE` | `System Monitor` | Navbar title |
-| `VITE_APP_VERSION` | `APP_VERSION` in `src/version.ts` (`1.5.0`) | The version in the footer. `cargo build` sets it to Vigil's own version, so the default shows only under `npm run dev` or a build you run yourself. `npm run build` rewrites `src/version.ts` from `package.json` first |
+| `VITE_APP_VERSION` | `APP_VERSION` in `src/version.ts` (`1.5.1`) | The version in the footer. `cargo build` sets it to Vigil's own version, so the default shows only under `npm run dev` or a build you run yourself. `npm run build` rewrites `src/version.ts` from `package.json` first |
 | `VITE_DEPLOY_REGION`, `VITE_DEPLOY_INSTANCE` | empty | Labels for the machine: together as one chip in the navbar (`REGION · INSTANCE`), and each as its own pill in the footer |
 | `VITE_CONNECTION_TYPE` | `websocket` | The mode a browser starts in: `websocket` for live data, `http` for a snapshot read again every 30 s. Only a browser's first visit uses it; after that the page keeps the mode it is in (see below) |
 

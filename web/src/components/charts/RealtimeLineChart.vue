@@ -88,7 +88,7 @@ const draw = () => {
     sampleMs,
   );
 
-  const margin = { top: 34, bottom: 28, left: 34, right: 10 };
+  const margin = { top: 8, bottom: 22, left: 34, right: 10 };
   const width = resizeState.dimensions.width - margin.left - margin.right;
   const height = resizeState.dimensions.height - margin.top - margin.bottom;
   if (width <= 0 || height <= 0) return;
@@ -286,7 +286,7 @@ const draw = () => {
       return;
     }
     const suffix = props.unit ? (props.unit === "%" ? "%" : ` ${props.unit}`) : "";
-    statsText.value = `avg ${s.avg.toFixed(props.decimals)}${suffix} · peak ${s.peak.toFixed(props.decimals)}${suffix}`;
+    statsText.value = `avg ${s.avg.toFixed(props.decimals)} · peak ${s.peak.toFixed(props.decimals)}${suffix}`;
   };
 
   const sample = () => {
@@ -419,32 +419,49 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="realtime-line-wrapper" ref="resizeRef">
-    <div
-      class="rt-readout"
-      :class="`usage-${band}`"
-      :title="`Utilisation: ${band}`"
-    >
-      <span class="rt-pulse"></span>
-      <span class="rt-value">{{ formattedLive }}</span>
-      <span class="rt-unit">{{ unit }}</span>
+  <div class="realtime-line-wrapper">
+    <div class="rt-header">
+      <span v-if="statsText" class="rt-stats">{{ statsText }}</span>
+      <div
+        class="rt-readout"
+        :class="`usage-${band}`"
+        :title="`Utilisation: ${band}`"
+      >
+        <span class="rt-pulse"></span>
+        <span class="rt-value">{{ formattedLive }}</span>
+        <span class="rt-unit">{{ unit }}</span>
+      </div>
     </div>
-    <div v-if="statsText" class="rt-stats">{{ statsText }}</div>
-    <svg ref="svgRef"></svg>
+    <div class="chart-canvas" ref="resizeRef">
+      <svg ref="svgRef"></svg>
+    </div>
   </div>
 </template>
 
 <style scoped>
 .realtime-line-wrapper {
-  position: relative;
+  display: flex;
+  flex-direction: column;
   width: 100%;
-  /* Fill the panel-body when the card is stretched (flex-fill column);
-     otherwise fall back to the 180px floor so non-flex contexts still
-     render at a sensible size. */
   height: 100%;
   min-height: 180px;
 }
-.realtime-line-wrapper svg {
+.rt-header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  column-gap: 0.45rem;
+  row-gap: 0.15rem;
+  padding: 0.45rem 0.75rem 0.1rem;
+}
+.chart-canvas {
+  position: relative;
+  flex: 1 1 auto;
+  width: 100%;
+  min-height: 132px;
+}
+.chart-canvas svg {
   height: 100%;
   width: 100%;
   display: block;
@@ -453,18 +470,16 @@ onUnmounted(() => {
 
 .rt-readout {
   color: var(--usage-tone);
-  position: absolute;
-  top: 0.6rem;
-  right: 0.9rem;
+  margin-left: auto;
   display: inline-flex;
   align-items: baseline;
-  gap: 0.45rem;
+  gap: 0.4rem;
   font-family: "Lato", system-ui, sans-serif;
   font-weight: 200;
-  font-size: 1.4rem;
+  font-size: 1.35rem;
   line-height: 1;
   letter-spacing: -0.01em;
-  z-index: 1;
+  white-space: nowrap;
 }
 .rt-pulse {
   width: 7px;
@@ -477,22 +492,19 @@ onUnmounted(() => {
   font-variant-numeric: tabular-nums;
 }
 .rt-unit {
-  font-size: 0.7rem;
+  font-size: 0.68rem;
   font-weight: 400;
   opacity: 0.7;
   letter-spacing: 0.06em;
 }
 .rt-stats {
-  position: absolute;
-  top: 0.72rem;
-  left: 0.75rem;
-  z-index: 1;
   pointer-events: none;
   font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 9.5px;
   color: var(--text-dim);
   font-variant-numeric: tabular-nums;
   letter-spacing: 0.03em;
+  white-space: nowrap;
 }
 
 :deep(.crosshair-line) {
