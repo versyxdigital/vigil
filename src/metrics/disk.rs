@@ -401,7 +401,7 @@ fn stat_name(device: &str) -> Option<String> {
 }
 
 #[cfg(target_os = "linux")]
-fn read_io_counters() -> Option<IoCounters> {
+fn read_io_counters(_drives: &mut PhysicalDrives) -> Option<IoCounters> {
     let stats = diskstats();
     if stats.is_empty() {
         return None;
@@ -474,20 +474,46 @@ fn disk_performance(device: &str) -> Option<IoCounters> {
     })
 }
 
-/// Sum the counters of every ``\\.\PhysicalDriveN``, the same source
+/// Cached indices of active Windows physical drives (``\\.\PhysicalDriveN``)
+/// discovered on the 60-tick disk list cadence so fast ticks do not issue 32
+/// failing ``CreateFileW`` syscalls every second. Zero-sized on non-Windows.
+#[derive(Debug, Default)]
+pub struct PhysicalDrives {
+    #[cfg(windows)]
+    indices: Vec<u32>,
+    #[cfg(windows)]
+    scanned: bool,
+}
+
+impl PhysicalDrives {
+    /// Re-scans physical drive slots (called on tick 0 and every 60 ticks).
+    pub fn refresh(&mut self) {
+        #[cfg(windows)]
+        {
+            const MAX_PHYSICAL_DRIVES: u32 = 32;
+            self.indices.clear();
+            for n in 0..MAX_PHYSICAL_DRIVES {
+                if disk_performance(&format!(r"\\.\PhysicalDrive{n}")).is_some() {
+                    self.indices.push(n);
+                }
+            }
+            self.scanned = true;
+        }
+    }
+}
+
+/// Sum the counters of every discovered ``\\.\PhysicalDriveN``, the same source
 /// psutil's ``disk_io_counters`` uses. Querying physical drives rather
 /// than volumes avoids double-counting a disk with several partitions,
 /// the Windows analogue of the whole-disk filter on Linux.
 #[cfg(windows)]
-fn read_io_counters() -> Option<IoCounters> {
-    // psutil's upper bound. Drive numbers can have gaps (an unplugged USB
-    // disk keeps its slot until reboot), so probe the whole range; a
-    // missing drive fails ``CreateFileW`` immediately.
-    const MAX_PHYSICAL_DRIVES: u32 = 32;
-
+fn read_io_counters(drives: &mut PhysicalDrives) -> Option<IoCounters> {
+    if !drives.scanned {
+        drives.refresh();
+    }
     let mut c = IoCounters::default();
     let mut any = false;
-    for n in 0..MAX_PHYSICAL_DRIVES {
+    for &n in &drives.indices {
         if let Some(one) = disk_performance(&format!(r"\\.\PhysicalDrive{n}")) {
             any = true;
             c.add(&one);
@@ -518,12 +544,12 @@ fn volume_device(mountpoint: &str) -> Option<String> {
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]
-fn read_io_counters() -> Option<IoCounters> {
+fn read_io_counters(_drives: &mut PhysicalDrives) -> Option<IoCounters> {
     None
 }
 
-pub fn collect_io(prev: &mut Option<DiskIoPrev>) -> DiskIo {
-    let Some(now_c) = read_io_counters() else {
+pub fn collect_io(prev: &mut Option<DiskIoPrev>, drives: &mut PhysicalDrives) -> DiskIo {
+    let Some(now_c) = read_io_counters(drives) else {
         return DiskIo::default();
     };
     let now = Instant::now();
@@ -1010,5 +1036,18 @@ mod tests {
 
         // Short buffer returns None safely.
         assert_eq!(super::parse_windows_temp_descriptor(&buf[..8]), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn physical_drive_cache_discovers_drives_once_and_collects_io() {
+        let mut drives = super::PhysicalDrives::default();
+        assert!(!drives.scanned);
+        drives.refresh();
+        assert!(drives.scanned);
+        // Should never panic even if no drives exist (e.g. minimal container).
+        let mut prev = None;
+        let first = super::collect_io(&mut prev, &mut drives);
+        assert_eq!(first, crate::snapshot::DiskIo::default());
     }
 }

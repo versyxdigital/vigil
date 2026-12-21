@@ -35,6 +35,7 @@ use crate::history::HistoryStore;
 use crate::native::shell::{self, FIRST_OWN_TIMER, Make, Shell};
 use crate::native::surface;
 use crate::native::ui::{Charts, CompactWindow, Host, Theme};
+use crate::sampler::SamplerDemand;
 use crate::server::probes::{ProbeResult, ProbeRunner};
 use crate::snapshot::Snapshot;
 use crate::tray::open_external;
@@ -137,6 +138,7 @@ pub struct Feed {
     alerts: Arc<AlertEngine>,
     probes: Arc<ProbeRunner>,
     updater: Arc<UpdateManager>,
+    demand: Arc<SamplerDemand>,
     runtime: tokio::runtime::Handle,
 }
 
@@ -148,6 +150,7 @@ impl Feed {
         alerts: Arc<AlertEngine>,
         probes: Arc<ProbeRunner>,
         updater: Arc<UpdateManager>,
+        demand: Arc<SamplerDemand>,
     ) -> Feed {
         Feed {
             readings,
@@ -155,6 +158,7 @@ impl Feed {
             alerts,
             probes,
             updater,
+            demand,
             runtime: tokio::runtime::Handle::current(),
         }
     }
@@ -352,6 +356,7 @@ fn raise(feed: &Feed, look: WindowLook, place: Option<WindowPlace>) -> Result<Rc
     });
     OPEN.set(Some(open.clone()));
     drop(_creating_hud);
+    open.feed.demand.set_compact_processes(!look.hud);
 
     open.fit();
     view::show_update(&open.ui, &open.feed.updater.snapshot());
@@ -521,6 +526,7 @@ pub fn close() {
 /// Takes the window off the screen and apart, and says where it was.
 fn shut() -> Option<WindowPlace> {
     let open = OPEN.take()?;
+    open.feed.demand.set_compact_processes(false);
     open.forward.abort();
     open.updater_forward.abort();
     open.shell.destroy()
@@ -642,6 +648,7 @@ impl Open {
                     );
                 }
                 self.ui.set_hud(now_hud);
+                self.feed.demand.set_compact_processes(!now_hud);
                 remember_look(&self.ui);
                 let target_kind = if now_hud {
                     WindowKind::Hud
@@ -726,6 +733,9 @@ unsafe extern "system" fn window_proc(
             WM_SIZE => {
                 let was = open.shell.minimized();
                 if open.shell.sized(wparam) {
+                    open.feed
+                        .demand
+                        .set_compact_processes(!open.shell.minimized() && !open.ui.get_hud());
                     open.fit();
                     if was {
                         if open.ui.get_live() || open.stale.get() {
@@ -734,6 +744,8 @@ unsafe extern "system" fn window_proc(
                         }
                         open.check_services();
                     }
+                } else if open.shell.minimized() {
+                    open.feed.demand.set_compact_processes(false);
                 }
                 0
             }
@@ -892,6 +904,7 @@ mod tests {
                 crate::server::probes_client().expect("a client"),
             )),
             updater: crate::updater::UpdateManager::for_tests(),
+            demand: Arc::new(crate::sampler::SamplerDemand::new()),
             runtime: handle_rx.recv().expect("the runtime's handle"),
         };
 

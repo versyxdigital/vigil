@@ -19,7 +19,7 @@ use tower_http::cors::{Any, CorsLayer};
 
 use crate::alerts::AlertEngine;
 use crate::history::HistoryStore;
-use crate::sampler::{CachedJson, SamplerStats};
+use crate::sampler::{CachedJson, SamplerDemand, SamplerStats};
 
 use self::auth::PublicAuth;
 use self::probes::ProbeRunner;
@@ -29,6 +29,7 @@ use self::worker::WorkerRegistry;
 pub struct AppState {
     pub sampler_json: Arc<CachedJson>,
     pub stats: Arc<SamplerStats>,
+    pub demand: Arc<SamplerDemand>,
     pub history: Arc<HistoryStore>,
     pub alerts: Arc<AlertEngine>,
     pub probes: Arc<ProbeRunner>,
@@ -79,7 +80,8 @@ pub fn router(state: AppState, auth: PublicAuth) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(Any)
         .allow_methods(Any)
-        .allow_headers(Any);
+        .allow_headers(Any)
+        .expose_headers([axum::http::header::ETAG]);
 
     let auth_routes = Router::new()
         .route(
@@ -206,6 +208,7 @@ pub async fn bind(addr: SocketAddr, search: bool) -> anyhow::Result<tokio::net::
 pub struct Serve {
     pub sampler_json: Arc<CachedJson>,
     pub stats: Arc<SamplerStats>,
+    pub demand: Arc<SamplerDemand>,
     pub history: Arc<HistoryStore>,
     pub alerts: Arc<AlertEngine>,
     pub probes: Arc<ProbeRunner>,
@@ -248,6 +251,7 @@ where
     let state = AppState {
         sampler_json: serve.sampler_json,
         stats: serve.stats,
+        demand: serve.demand,
         history: serve.history,
         alerts: serve.alerts,
         probes: serve.probes,
@@ -369,6 +373,7 @@ mod bind_tests {
             Serve {
                 sampler_json: sampler.json(),
                 stats: sampler.stats(),
+                demand: sampler.demand(),
                 history,
                 alerts: alerts.clone(),
                 probes,
@@ -425,6 +430,33 @@ mod bind_tests {
         assert_eq!(ev_body["severity"], "critical");
         assert_eq!(ev_body["events"][0]["metric"], "probe");
         assert_eq!(ev_body["events"][0]["target"], "API");
+
+        // /system and /network emit weak ETags from snapshot generation and
+        // return 304 Not Modified on matching If-None-Match.
+        sampler
+            .json()
+            .publish_for_test(Arc::new(Snapshot::default()));
+        let sys_res = client
+            .get(format!("http://127.0.0.1:{port}/system"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sys_res.status(), 200);
+        let etag = sys_res
+            .headers()
+            .get(reqwest::header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(etag.starts_with("W/\""), "{etag}");
+        let sys_304 = client
+            .get(format!("http://127.0.0.1:{port}/system"))
+            .header(reqwest::header::IF_NONE_MATCH, &etag)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sys_304.status(), 304);
 
         // /metrics renders valid Prometheus exposition on demand.
         let metrics_res = client

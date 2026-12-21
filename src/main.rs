@@ -169,6 +169,7 @@ async fn main() -> anyhow::Result<()> {
             let serve = server::Serve {
                 sampler_json: supervisor.sampler_json(),
                 stats: supervisor.sampler_stats(),
+                demand: supervisor.sampler_demand(),
                 history: supervisor.sampler_history(),
                 alerts: supervisor.sampler_alerts(),
                 probes: supervisor.probes(),
@@ -212,6 +213,7 @@ async fn main() -> anyhow::Result<()> {
             supervisor.sampler_alerts(),
             supervisor.probes(),
             updater.clone(),
+            supervisor.sampler_demand(),
         ));
         let own = tray::Windows {
             feed,

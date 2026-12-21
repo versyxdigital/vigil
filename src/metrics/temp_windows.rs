@@ -96,6 +96,7 @@ fn poll(latest: Weak<AtomicU64>) {
     let mut zone_misses: u32 = 0;
     let mut tracker = ThermalZones::default();
     let mut current: Option<Option<Source>> = None;
+    let mut shm_buf: Vec<u8> = Vec::new();
 
     loop {
         let Some(out) = latest.upgrade() else {
@@ -128,14 +129,21 @@ fn poll(latest: Weak<AtomicU64>) {
             None => None,
         };
 
-        let reading = shared_memory(hwinfo::NAME)
-            .and_then(|b| hwinfo::cpu_temp(&b))
+        let shm_reading = shared_memory(hwinfo::NAME, &mut shm_buf)
+            .and_then(hwinfo::cpu_temp)
             .map(|c| (Source::HwInfo, c))
             .or_else(|| {
-                shared_memory(afterburner::NAME)
-                    .and_then(|b| afterburner::cpu_temp(&b))
+                shared_memory(afterburner::NAME, &mut shm_buf)
+                    .and_then(afterburner::cpu_temp)
                     .map(|c| (Source::Afterburner, c))
-            })
+            });
+        if shm_reading.is_none() && shm_buf.capacity() > 0 {
+            // Release shared-memory backing storage promptly when neither
+            // monitoring app is running.
+            shm_buf.clear();
+            shm_buf.shrink_to_fit();
+        }
+        let reading = shm_reading
             .or_else(|| wmi.cpu_temp())
             .or(zone.map(|c| (Source::ThermalZone, c)));
 
@@ -159,10 +167,11 @@ fn poll(latest: Weak<AtomicU64>) {
     }
 }
 
-/// Copy a named shared-memory section, or ``None`` if no app has created
-/// it. The section is opened and closed each time so an app that restarts
-/// is picked up again.
-fn shared_memory(name: &str) -> Option<Vec<u8>> {
+/// Copy a named shared-memory section into ``buf``, or ``None`` if no app has
+/// created it. Reusing ``buf`` avoids per-second multi-megabyte heap churn
+/// while still opening and closing the mapping each poll so an app that
+/// restarts is picked up again.
+fn shared_memory<'a>(name: &str, buf: &'a mut Vec<u8>) -> Option<&'a [u8]> {
     let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
     // SAFETY: ``wide`` is NUL-terminated. The view is only read within the
     // region size VirtualQuery reports, then unmapped, and the handle is
@@ -174,7 +183,7 @@ fn shared_memory(name: &str) -> Option<Vec<u8>> {
             return None;
         }
         let view = MapViewOfFile(handle, FILE_MAP_READ, 0, 0, 0);
-        let mut copy = None;
+        let mut copied_len = None;
         if !view.Value.is_null() {
             let mut info: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
             let got = VirtualQuery(
@@ -184,14 +193,14 @@ fn shared_memory(name: &str) -> Option<Vec<u8>> {
             );
             if got != 0 {
                 let len = info.RegionSize.min(MAX_SHARED_MEMORY);
-                let mut buf = vec![0u8; len];
+                buf.resize(len, 0);
                 std::ptr::copy_nonoverlapping(view.Value as *const u8, buf.as_mut_ptr(), len);
-                copy = Some(buf);
+                copied_len = Some(len);
             }
             UnmapViewOfFile(view);
         }
         CloseHandle(handle);
-        copy
+        copied_len.map(|len| &buf[..len])
     }
 }
 

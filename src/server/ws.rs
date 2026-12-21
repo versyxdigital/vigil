@@ -10,6 +10,7 @@ use futures_util::SinkExt;
 use serde::Deserialize;
 
 use super::AppState;
+use crate::sampler::SamplerDemand;
 
 #[derive(Deserialize)]
 pub struct ConnectQuery {
@@ -20,10 +21,17 @@ pub struct ConnectQuery {
 /// drop, so the cap holds even when many clients connect at once and a
 /// slot is returned whether the session ends normally, errors, or the
 /// upgrade never completes.
-struct Slot(Arc<AtomicUsize>);
+struct Slot {
+    active: Arc<AtomicUsize>,
+    demand: Arc<SamplerDemand>,
+}
 
 impl Slot {
-    fn try_reserve(active: &Arc<AtomicUsize>, max: usize) -> Option<Self> {
+    fn try_reserve(
+        active: &Arc<AtomicUsize>,
+        max: usize,
+        demand: &Arc<SamplerDemand>,
+    ) -> Option<Self> {
         // Explicit CAS loop rather than ``fetch_update``, which Rust 1.99
         // deprecates in favour of ``try_update`` (not available on our
         // 1.95 MSRV).
@@ -33,7 +41,13 @@ impl Slot {
                 return None;
             }
             match active.compare_exchange_weak(n, n + 1, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => return Some(Slot(active.clone())),
+                Ok(_) => {
+                    demand.ws_enter();
+                    return Some(Slot {
+                        active: active.clone(),
+                        demand: demand.clone(),
+                    });
+                }
                 Err(current) => n = current,
             }
         }
@@ -42,7 +56,8 @@ impl Slot {
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        self.active.fetch_sub(1, Ordering::AcqRel);
+        self.demand.ws_leave();
     }
 }
 
@@ -58,7 +73,7 @@ pub async fn connect(
     // Check capacity before claiming, so a client turned away for capacity
     // keeps its worker id and can retry within the expiry window.
     let max = state.max_ws.load(Ordering::Acquire);
-    let Some(slot) = Slot::try_reserve(&state.active_ws, max) else {
+    let Some(slot) = Slot::try_reserve(&state.active_ws, max, &state.demand) else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             "Server is at full capacity. Please try again later.",
