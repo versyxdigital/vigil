@@ -21,7 +21,9 @@ pub const CAPACITY: usize = 900;
 pub struct HistoryPoints {
     pub ts_ms: Vec<u64>,
     pub cpu: Vec<f32>,
+    pub cpu_temp: Vec<Option<f32>>,
     pub gpu: Vec<Option<f32>>,
+    pub gpu_temp: Vec<Option<f32>>,
     pub mem_percent: Vec<f32>,
     pub mem_used: Vec<f32>,
     pub disk_read: Vec<u64>,
@@ -48,7 +50,9 @@ struct HistoryRing {
     capacity: usize,
     ts_ms: VecDeque<u64>,
     cpu: VecDeque<f32>,
+    cpu_temp: VecDeque<Option<f32>>,
     gpu: VecDeque<Option<f32>>,
+    gpu_temp: VecDeque<Option<f32>>,
     mem_percent: VecDeque<f32>,
     mem_used: VecDeque<f32>,
     disk_read: VecDeque<u64>,
@@ -67,7 +71,9 @@ impl HistoryRing {
             capacity,
             ts_ms: VecDeque::with_capacity(capacity),
             cpu: VecDeque::with_capacity(capacity),
+            cpu_temp: VecDeque::with_capacity(capacity),
             gpu: VecDeque::with_capacity(capacity),
+            gpu_temp: VecDeque::with_capacity(capacity),
             mem_percent: VecDeque::with_capacity(capacity),
             mem_used: VecDeque::with_capacity(capacity),
             disk_read: VecDeque::with_capacity(capacity),
@@ -84,9 +90,15 @@ impl HistoryRing {
         let cap = self.capacity;
         push_capped(&mut self.ts_ms, ts_ms, cap);
         push_capped(&mut self.cpu, finite_f32(snap.cpu.usage), cap);
+        push_capped(&mut self.cpu_temp, positive_temp_f32(snap.cpu.temp), cap);
         push_capped(
             &mut self.gpu,
             snap.gpu.as_ref().map(|g| finite_f32(g.usage)),
+            cap,
+        );
+        push_capped(
+            &mut self.gpu_temp,
+            snap.gpu.as_ref().and_then(|g| positive_temp_f32(g.temp)),
             cap,
         );
         push_capped(&mut self.mem_percent, finite_f32(snap.mem.percent), cap);
@@ -147,7 +159,9 @@ impl HistoryRing {
         HistoryPoints {
             ts_ms: tail_vec(&self.ts_ms, take),
             cpu: tail_vec(&self.cpu, take),
+            cpu_temp: tail_vec(&self.cpu_temp, take),
             gpu: tail_vec(&self.gpu, take),
+            gpu_temp: tail_vec(&self.gpu_temp, take),
             mem_percent: tail_vec(&self.mem_percent, take),
             mem_used: tail_vec(&self.mem_used, take),
             disk_read: tail_vec(&self.disk_read, take),
@@ -180,6 +194,14 @@ fn tail_vec<T: Copy>(deque: &VecDeque<T>, take: usize) -> Vec<T> {
 fn finite_f32(value: f64) -> f32 {
     let cast = value as f32;
     if cast.is_finite() { cast } else { 0.0 }
+}
+
+fn positive_temp_f32(value: f64) -> Option<f32> {
+    if !value.is_finite() || value <= 0.0 {
+        return None;
+    }
+    let cast = value as f32;
+    (cast.is_finite() && cast > 0.0).then_some(cast)
 }
 
 fn now_unix_ms() -> u64 {
@@ -246,6 +268,7 @@ mod tests {
         Snapshot {
             cpu: Cpu {
                 usage: n as f64,
+                temp: if n > 0 { 40.0 + n as f64 } else { 0.0 },
                 ..Cpu::default()
             },
             gpu: with_gpu.then(|| Gpu {
@@ -305,7 +328,15 @@ mod tests {
         let all = store.tail(100);
         assert_eq!(all.ts_ms, vec![3000, 4000, 5000, 6000]);
         assert_eq!(all.cpu, vec![3.0, 4.0, 5.0, 6.0]);
+        assert_eq!(
+            all.cpu_temp,
+            vec![Some(43.0), Some(44.0), Some(45.0), Some(46.0)]
+        );
         assert_eq!(all.gpu, vec![Some(6.0), Some(8.0), Some(10.0), Some(12.0)]);
+        assert_eq!(
+            all.gpu_temp,
+            vec![Some(50.0), Some(50.0), Some(50.0), Some(50.0)]
+        );
         assert_eq!(all.mem_percent, vec![13.0, 14.0, 15.0, 16.0]);
         assert_eq!(all.mem_used, vec![1.5, 2.0, 2.5, 3.0]);
         assert_eq!(all.disk_read, vec![300, 400, 500, 600]);
@@ -343,6 +374,7 @@ mod tests {
         assert_eq!(points.cpu, vec![1.0, 0.0]);
         assert_eq!(points.mem_percent, vec![11.0, 0.0]);
         assert_eq!(points.gpu, vec![None, None]);
+        assert_eq!(points.gpu_temp, vec![None, None]);
         assert_eq!(points.disks.get("C:\\"), Some(&vec![100, 300]));
         assert!(!points.disks.contains_key("D:\\"));
     }

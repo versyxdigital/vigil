@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { computed, onBeforeMount, onBeforeUnmount, ref } from "vue";
+import { computed, onBeforeMount, onBeforeUnmount, onMounted, ref } from "vue";
 import { config } from "@/config";
 import { useLoadingStore } from "@/stores/loading";
 import { useSystemStore } from "@/stores/system";
 import { useAuthStore } from "@/stores/auth";
+import { useThemeStore } from "@/stores/theme";
 import { useDocumentTitle } from "@/composables/useDocumentTitle";
 import SectionHeader from "@/components/SectionHeader.vue";
 import StatCard from "@/components/stats/StatCard.vue";
@@ -27,7 +28,8 @@ import { useWindowFrame } from "@/composables/useWindowFrame";
 import { useEvents } from "@/composables/useEvents";
 import { usageBand } from "@/utilities/usage";
 import { formatLinkSpeed as formatSpeed, memoryName } from "@/utilities/hardware";
-import { zipSeries } from "@/utilities/chart-window";
+import { zipNullableSeries, zipSeries } from "@/utilities/chart-window";
+import { downloadHistoryCsv } from "@/utilities/csv-export";
 import { formatRate } from "@/utilities/format-rate";
 
 useDocumentTitle("Host Overview");
@@ -35,6 +37,7 @@ useDocumentTitle("Host Overview");
 const loader = useLoadingStore();
 const system = useSystemStore();
 const auth = useAuthStore();
+const theme = useThemeStore();
 // The full dashboard's window made narrow gets a layout of its own.
 const { compact } = useCompactLayout();
 const { framed } = useWindowFrame();
@@ -89,9 +92,36 @@ const CHART_WINDOWS = [
   { label: "15m", ms: 900_000 },
 ] as const;
 const chartWindowMs = ref<number>(30_000);
+const chartsPaused = ref(false);
+const chartMetricMode = ref<"load" | "temps">("load");
+const hasTempSensors = computed(
+  () =>
+    (system.realtime.cpu?.temp ?? 0) > 0 ||
+    (system.realtime.gpu?.temp ?? 0) > 0 ||
+    system.longHistory.cpuTemp.some((v) => v !== null) ||
+    system.longHistory.gpuTemp.some((v) => v !== null),
+);
+const activeChartMode = computed<"load" | "temps">(() =>
+  chartMetricMode.value === "temps" && hasTempSensors.value ? "temps" : "load",
+);
+const chartColumn = computed(() =>
+  gpu.value ? "col-sm-12 col-md-6 col-xl" : "col-sm-12 col-md-6 col-lg-3",
+);
 const chartWindowLabel = computed(
   () => CHART_WINDOWS.find((w) => w.ms === chartWindowMs.value)?.label ?? "30s",
 );
+const cpuTempBand = computed(() => {
+  const t = system.realtime.cpu?.temp ?? 0;
+  if (t > 70) return "critical" as const;
+  if (t > 50) return "warning" as const;
+  return "normal" as const;
+});
+const gpuTempBand = computed(() => {
+  const t = system.realtime.gpu?.temp ?? 0;
+  if (t > 70) return "critical" as const;
+  if (t > 50) return "warning" as const;
+  return "normal" as const;
+});
 
 // Lazy seed getters: read non-reactive ``longHistory`` only when a chart
 // runs ``draw()`` (mount, resize, timeframe switch, or history hydration)
@@ -100,8 +130,19 @@ const getNetRxSeed = () => zipSeries(system.longHistory.tsMs, system.longHistory
 const getNetTxSeed = () => zipSeries(system.longHistory.tsMs, system.longHistory.tx);
 const getDiskReadSeed = () => zipSeries(system.longHistory.tsMs, system.longHistory.diskRead);
 const getDiskWriteSeed = () => zipSeries(system.longHistory.tsMs, system.longHistory.diskWrite);
-const getCpuSeed = () => zipSeries(system.longHistory.tsMs, system.longHistory.cpu);
+const getCpuSeed = () =>
+  activeChartMode.value === "temps"
+    ? zipNullableSeries(system.longHistory.tsMs, system.longHistory.cpuTemp)
+    : zipSeries(system.longHistory.tsMs, system.longHistory.cpu);
+const getGpuSeed = () =>
+  activeChartMode.value === "temps"
+    ? zipNullableSeries(system.longHistory.tsMs, system.longHistory.gpuTemp)
+    : zipNullableSeries(system.longHistory.tsMs, system.longHistory.gpu);
 const getMemSeed = () => zipSeries(system.longHistory.tsMs, system.longHistory.memUsed);
+
+function exportCsv() {
+  downloadHistoryCsv(system.longHistory);
+}
 
 type ProcessOrder = "mem" | "cpu" | "gpu";
 const processesView = ref<"charts" | "table">("charts");
@@ -157,8 +198,49 @@ const memAxisMax = computed(() =>
 // loads, wait for the quick /auth/status check so token-protected servers show
 // AuthGate cleanly without firing an initial 401 burst.
 let active = true;
+function onKeyDown(event: KeyboardEvent) {
+  if (auth.locked || event.ctrlKey || event.metaKey || event.altKey) return;
+  const target = event.target as HTMLElement | null;
+  if (
+    target &&
+    (target.tagName === "INPUT" ||
+      target.tagName === "TEXTAREA" ||
+      target.tagName === "SELECT" ||
+      target.isContentEditable)
+  ) {
+    return;
+  }
+  const key = event.key;
+  if (key === "l" || key === "L") {
+    system.toggle();
+    return;
+  }
+  if (key === "t" || key === "T") {
+    theme.toggle();
+    return;
+  }
+  if (compact.value) return;
+  if ((key === "i" || key === "I") && events.value.length > 0) {
+    showIncidents.value = !showIncidents.value;
+    return;
+  }
+  if (!system.live) return;
+  if (key === " " && target?.tagName !== "BUTTON" && target?.tagName !== "A") {
+    event.preventDefault();
+    chartsPaused.value = !chartsPaused.value;
+    return;
+  }
+  const idx = ["1", "2", "3", "4"].indexOf(key);
+  if (idx !== -1) {
+    chartWindowMs.value = CHART_WINDOWS[idx].ms;
+  }
+}
+onMounted(() => {
+  window.addEventListener("keydown", onKeyDown);
+});
 onBeforeUnmount(() => {
   active = false;
+  window.removeEventListener("keydown", onKeyDown);
 });
 onBeforeMount(async () => {
   if (!framed.value && !auth.checked) {
@@ -361,27 +443,64 @@ onBeforeMount(async () => {
       <!-- Row 3: realtime line charts (live mode only) -->
       <section id="d3-line-charts" v-if="system.live" class="page-section">
         <div class="chart-range-bar">
-          <span class="chart-range-label">Timeframe</span>
-          <div
-            class="view-toggle btn-group btn-group-sm"
-            role="group"
-            aria-label="Live chart timeframe"
-          >
+          <div class="chart-actions-left">
             <button
-              v-for="w in CHART_WINDOWS"
-              :key="w.ms"
               type="button"
-              class="btn chart-range-btn"
-              :class="{ active: chartWindowMs === w.ms }"
-              :aria-pressed="chartWindowMs === w.ms"
-              @click="chartWindowMs = w.ms"
+              class="adapters-toggle"
+              :class="{ active: chartsPaused }"
+              :aria-pressed="chartsPaused"
+              :title="chartsPaused ? 'Resume live charts (Space)' : 'Pause live charts to inspect (Space)'"
+              @click="chartsPaused = !chartsPaused"
             >
-              {{ w.label }}
+              <font-awesome-icon :icon="chartsPaused ? 'fa-solid fa-play' : 'fa-solid fa-pause'" />
+              <span>{{ chartsPaused ? "Paused" : "Pause" }}</span>
             </button>
+            <button
+              v-if="hasTempSensors"
+              type="button"
+              class="adapters-toggle"
+              :class="{ active: activeChartMode === 'temps' }"
+              :aria-pressed="activeChartMode === 'temps'"
+              title="Toggle CPU / GPU charts between utilisation and temperature"
+              @click="chartMetricMode = activeChartMode === 'temps' ? 'load' : 'temps'"
+            >
+              <font-awesome-icon icon="fa-solid fa-temperature-half" />
+              <span>{{ activeChartMode === "temps" ? "Temps" : "Load" }}</span>
+            </button>
+            <button
+              type="button"
+              class="adapters-toggle"
+              title="Export buffered telemetry history as CSV"
+              @click="exportCsv"
+            >
+              <font-awesome-icon icon="fa-solid fa-download" />
+              <span>CSV</span>
+            </button>
+          </div>
+          <div class="chart-actions-right">
+            <span class="chart-range-label">Timeframe</span>
+            <div
+              class="view-toggle btn-group btn-group-sm"
+              role="group"
+              aria-label="Live chart timeframe"
+            >
+              <button
+                v-for="(w, idx) in CHART_WINDOWS"
+                :key="w.ms"
+                type="button"
+                class="btn chart-range-btn"
+                :class="{ active: chartWindowMs === w.ms }"
+                :aria-pressed="chartWindowMs === w.ms"
+                :title="`${w.label} window (${idx + 1})`"
+                @click="chartWindowMs = w.ms"
+              >
+                {{ w.label }}
+              </button>
+            </div>
           </div>
         </div>
         <div class="row g-2">
-          <div class="col-sm-12 col-md-6 col-lg-3">
+          <div :class="chartColumn">
             <div class="card panel-card">
               <SectionHeader
                 title="Network Traffic"
@@ -409,6 +528,7 @@ onBeforeMount(async () => {
                   :rx="system.realtime.network?.rx_bytes_per_sec ?? 0"
                   :tx="system.realtime.network?.tx_bytes_per_sec ?? 0"
                   :window-ms="chartWindowMs"
+                  :paused="chartsPaused"
                   :get-initial-rx="getNetRxSeed"
                   :get-initial-tx="getNetTxSeed"
                   :seed-version="system.historySeeded"
@@ -416,7 +536,7 @@ onBeforeMount(async () => {
               </div>
             </div>
           </div>
-          <div class="col-sm-12 col-md-6 col-lg-3">
+          <div :class="chartColumn">
             <div class="card panel-card">
               <SectionHeader
                 title="Disk I/O"
@@ -433,6 +553,7 @@ onBeforeMount(async () => {
                   :avg-await-ms="system.realtime.disk_io?.avg_await_ms"
                   :queue-depth="system.realtime.disk_io?.queue_depth"
                   :window-ms="chartWindowMs"
+                  :paused="chartsPaused"
                   :get-initial-read="getDiskReadSeed"
                   :get-initial-write="getDiskWriteSeed"
                   :seed-version="system.historySeeded"
@@ -440,28 +561,51 @@ onBeforeMount(async () => {
               </div>
             </div>
           </div>
-          <div class="col-sm-12 col-md-6 col-lg-3">
+          <div :class="chartColumn">
             <div class="card panel-card">
               <SectionHeader
-                title="CPU Usage"
-                :subtitle="`Last ${chartWindowLabel} · %`"
-                icon="fa-solid fa-wave-square"
+                :title="activeChartMode === 'temps' ? 'CPU Temp' : 'CPU Usage'"
+                :subtitle="`Last ${chartWindowLabel} · ${activeChartMode === 'temps' ? '°C' : '%'}`"
+                :icon="activeChartMode === 'temps' ? 'fa-solid fa-temperature-half' : 'fa-solid fa-wave-square'"
               />
               <div class="panel-body p-0">
                 <RealtimeLineChart
-                  :data-point="system.realtime.cpu.usage"
-                  :band="bands.cpu"
-                  :y-axis-range="[0, 100]"
-                  unit="%"
+                  :data-point="activeChartMode === 'temps' ? (system.realtime.cpu.temp ?? 0) : system.realtime.cpu.usage"
+                  :band="activeChartMode === 'temps' ? cpuTempBand : bands.cpu"
+                  :y-axis-range="activeChartMode === 'temps' ? [0, 105] : [0, 100]"
+                  :unit="activeChartMode === 'temps' ? '°C' : '%'"
                   :decimals="0"
                   :window-ms="chartWindowMs"
+                  :paused="chartsPaused"
                   :get-initial-points="getCpuSeed"
                   :seed-version="system.historySeeded"
                 />
               </div>
             </div>
           </div>
-          <div class="col-sm-12 col-md-6 col-lg-3">
+          <div v-if="gpu" :class="chartColumn">
+            <div class="card panel-card">
+              <SectionHeader
+                :title="activeChartMode === 'temps' ? 'GPU Temp' : 'GPU Usage'"
+                :subtitle="`Last ${chartWindowLabel} · ${activeChartMode === 'temps' ? '°C' : '%'}`"
+                :icon="activeChartMode === 'temps' ? 'fa-solid fa-temperature-half' : 'fa-solid fa-gpu-card'"
+              />
+              <div class="panel-body p-0">
+                <RealtimeLineChart
+                  :data-point="activeChartMode === 'temps' ? (system.realtime.gpu?.temp ?? 0) : (system.realtime.gpu?.usage ?? 0)"
+                  :band="activeChartMode === 'temps' ? gpuTempBand : bands.gpu"
+                  :y-axis-range="activeChartMode === 'temps' ? [0, 105] : [0, 100]"
+                  :unit="activeChartMode === 'temps' ? '°C' : '%'"
+                  :decimals="0"
+                  :window-ms="chartWindowMs"
+                  :paused="chartsPaused"
+                  :get-initial-points="getGpuSeed"
+                  :seed-version="system.historySeeded"
+                />
+              </div>
+            </div>
+          </div>
+          <div :class="chartColumn">
             <div class="card panel-card">
               <SectionHeader
                 title="Memory Usage"
@@ -476,6 +620,7 @@ onBeforeMount(async () => {
                   unit="GiB"
                   :decimals="1"
                   :window-ms="chartWindowMs"
+                  :paused="chartsPaused"
                   :get-initial-points="getMemSeed"
                   :seed-version="system.historySeeded"
                 />
@@ -703,13 +848,21 @@ onBeforeMount(async () => {
   max-width: 130px;
 }
 
-/* Live charts timeframe selector */
+/* Live charts toolbar & timeframe selector */
 .chart-range-bar {
   display: flex;
   align-items: center;
-  justify-content: flex-end;
+  justify-content: space-between;
+  flex-wrap: wrap;
   gap: 0.5rem;
   margin-bottom: 0.4rem;
+}
+.chart-actions-left,
+.chart-actions-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  flex-wrap: wrap;
 }
 .chart-range-label {
   font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;

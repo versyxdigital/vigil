@@ -6,12 +6,15 @@ import { formatRate } from "@/utilities/format-rate";
 import { easeToward, frameLoop, type FrameLoop } from "@/utilities/frame-loop";
 import {
   decimatePoints,
+  formatHoverTime,
+  nearestPoint,
   pushOrUpdateSample,
   renderMinStepMs,
   sampleIntervalMs,
   seedSeries,
   tickFormatSpec,
   tickStepMs,
+  windowSummary,
 } from "@/utilities/chart-window";
 import type { RealtimeDataPoint } from "@/interfaces/ChartRegistry";
 
@@ -25,6 +28,7 @@ const props = withDefaults(
     avgAwaitMs?: number;
     queueDepth?: number;
     windowMs?: number;
+    paused?: boolean;
     initialRead?: RealtimeDataPoint[];
     initialWrite?: RealtimeDataPoint[];
     getInitialRead?: () => RealtimeDataPoint[];
@@ -33,6 +37,7 @@ const props = withDefaults(
   }>(),
   {
     windowMs: 30_000,
+    paused: false,
     seedVersion: 0,
   },
 );
@@ -48,6 +53,7 @@ const liveRead = ref(0);
 const liveWrite = ref(0);
 const fmtRead = computed(() => formatRate(liveRead.value));
 const fmtWrite = computed(() => formatRate(liveWrite.value));
+const peakText = ref("");
 const saturationSummary = computed(() => {
   const parts: string[] = [];
   if (typeof props.busyPercent === "number" && Number.isFinite(props.busyPercent)) {
@@ -79,6 +85,8 @@ let loop: FrameLoop | null = null;
 let readData: RealtimeDataPoint[] = [];
 let writeData: RealtimeDataPoint[] = [];
 let unmounted = false;
+let frozenAt: number | null = null;
+let renderAt: ((now: number) => void) | null = null;
 
 const teardown = () => {
   if (mountFrameId !== null) {
@@ -89,6 +97,7 @@ const teardown = () => {
   loop = null;
   if (sampleTimerId !== null) clearInterval(sampleTimerId);
   sampleTimerId = null;
+  renderAt = null;
 };
 
 const draw = () => {
@@ -98,7 +107,7 @@ const draw = () => {
   svg.selectAll("*").remove();
   const windowMs = Math.max(5_000, props.windowMs ?? 30_000);
   const sampleMs = sampleIntervalMs(windowMs);
-  const seededAt = Date.now();
+  const seededAt = props.paused ? (frozenAt ?? Date.now()) : Date.now();
   readData = seedSeries(
     props.getInitialRead?.() ?? props.initialRead,
     seededAt,
@@ -242,32 +251,88 @@ const draw = () => {
     .attr("stroke-linecap", "round")
     .attr("stroke-linejoin", "round");
 
+  const hoverG = g
+    .append("g")
+    .attr("class", "chart-crosshair")
+    .style("display", "none")
+    .style("pointer-events", "none");
+  const hoverLine = hoverG
+    .append("line")
+    .attr("class", "crosshair-line")
+    .attr("y1", 0)
+    .attr("y2", height);
+  const hoverReadDot = hoverG
+    .append("circle")
+    .attr("r", 3.5)
+    .attr("fill", "var(--bg-surface)")
+    .attr("stroke", READ_TONE)
+    .attr("stroke-width", 2);
+  const hoverWriteDot = hoverG
+    .append("circle")
+    .attr("r", 3)
+    .attr("fill", "var(--bg-surface)")
+    .attr("stroke", WRITE_TONE)
+    .attr("stroke-width", 2);
+  const tipG = hoverG.append("g").attr("class", "crosshair-tip");
+  const tipBox = tipG
+    .append("rect")
+    .attr("rx", 4)
+    .attr("ry", 4)
+    .attr("height", 44)
+    .attr("width", 112);
+  const tipTime = tipG.append("text").attr("class", "tip-time").attr("x", 7).attr("y", 12);
+  const tipRead = tipG.append("text").attr("class", "tip-val").attr("x", 7).attr("y", 25);
+  const tipWrite = tipG.append("text").attr("class", "tip-val tip-sub").attr("x", 7).attr("y", 38);
+
+  const hitRect = g
+    .append("rect")
+    .attr("class", "chart-hit")
+    .attr("x", 0)
+    .attr("y", 0)
+    .attr("width", width)
+    .attr("height", height)
+    .attr("fill", "transparent")
+    .style("cursor", "crosshair");
+
   const minStepMs = renderMinStepMs(windowMs, width);
   const maxVertices = Math.max(120, Math.ceil(width * 1.5));
   let dirty = true;
   let lastDrawAt = -Infinity;
 
+  const updatePeak = (now: number) => {
+    const sR = windowSummary(readData, now - windowMs, now);
+    const sW = windowSummary(writeData, now - windowMs, now);
+    const peak = Math.max(sR?.peak ?? 0, sW?.peak ?? 0);
+    if (!sR && !sW) {
+      peakText.value = "";
+      return;
+    }
+    const fmt = formatRate(peak);
+    peakText.value = `peak ${fmt.value} ${fmt.unit}`;
+  };
+
   const sample = () => {
+    if (props.paused) return;
     const now = Date.now();
     const cutoff = now - (windowMs + sampleMs * 4);
     pushOrUpdateSample(readData, now, props.read, cutoff);
     pushOrUpdateSample(writeData, now, props.write, cutoff);
     liveRead.value = props.read;
     liveWrite.value = props.write;
+    updatePeak(now);
     dirty = true;
   };
 
   let lastDomainMax = MIN_Y;
   let renderedAt = 0;
 
-  const render = () => {
-    const now = Date.now();
-    if (minStepMs > 0 && !dirty && now - lastDrawAt < minStepMs) return;
+  const renderFrame = (now: number, force = false) => {
+    if (!force && minStepMs > 0 && !dirty && now - lastDrawAt < minStepMs) return;
     dirty = false;
     lastDrawAt = now;
     timeScale.domain([now - windowMs, now]);
 
-    const appended = readData.length > 0 && readData[readData.length - 1].time < now - 8;
+    const appended = !props.paused && readData.length > 0 && readData[readData.length - 1].time < now - 8;
     if (appended) {
       readData.push({ time: now, value: props.read });
       writeData.push({ time: now, value: props.write });
@@ -278,9 +343,9 @@ const draw = () => {
     for (const d of readData) if (d.time >= visibleStart && d.value > observedMax) observedMax = d.value;
     for (const d of writeData) if (d.time >= visibleStart && d.value > observedMax) observedMax = d.value;
     const targetMax = observedMax * 1.2;
-    const newMax = easeToward(lastDomainMax, targetMax, now - renderedAt);
+    const newMax = force ? targetMax : easeToward(lastDomainMax, targetMax, now - renderedAt);
     renderedAt = now;
-    if (Math.abs(newMax - lastDomainMax) / lastDomainMax > 0.005) {
+    if (force || Math.abs(newMax - lastDomainMax) / lastDomainMax > 0.005) {
       lastDomainMax = newMax;
       valueScale.domain([0, lastDomainMax]);
       renderYAxis();
@@ -304,10 +369,64 @@ const draw = () => {
     renderXAxis(now);
   };
 
-  sample();
-  render();
-  sampleTimerId = window.setInterval(sample, sampleMs);
-  loop = frameLoop(svgRef.value!, render);
+  const render = () => renderFrame(Date.now());
+  renderAt = (now: number) => renderFrame(now, true);
+
+  const showHover = (event: MouseEvent) => {
+    if (readData.length === 0 && writeData.length === 0) return;
+    const [rawX] = d3.pointer(event, hitRect.node() as SVGRectElement);
+    const mx = Math.max(0, Math.min(width, rawX));
+    const targetTime = timeScale.invert(mx).getTime();
+    const pR = nearestPoint(readData, targetTime);
+    const pW = nearestPoint(writeData, targetTime);
+    const anchor = pR ?? pW;
+    if (!anchor) return;
+    const px = timeScale(anchor.time);
+    if (px < 0 || px > width) {
+      hoverG.style("display", "none");
+      return;
+    }
+    hoverG.style("display", null);
+    hoverLine.attr("x1", px).attr("x2", px);
+    if (pR) hoverReadDot.style("display", null).attr("cx", px).attr("cy", valueScale(pR.value));
+    else hoverReadDot.style("display", "none");
+    if (pW) hoverWriteDot.style("display", null).attr("cx", px).attr("cy", valueScale(pW.value));
+    else hoverWriteDot.style("display", "none");
+
+    const fR = formatRate(pR?.value ?? 0);
+    const fW = formatRate(pW?.value ?? 0);
+    const timeStr = formatHoverTime(anchor.time);
+    const rStr = `R ${fR.value} ${fR.unit}`;
+    const wStr = `W ${fW.value} ${fW.unit}`;
+    tipTime.text(timeStr);
+    tipRead.text(rStr);
+    tipWrite.text(wStr);
+    const maxLen = Math.max(timeStr.length, rStr.length, wStr.length);
+    const boxW = Math.max(88, maxLen * 6.5 + 14);
+    tipBox.attr("width", boxW);
+    const tx = px + boxW + 10 > width ? Math.max(2, px - boxW - 8) : px + 8;
+    const py = valueScale(Math.max(pR?.value ?? 0, pW?.value ?? 0));
+    const ty = Math.max(4, Math.min(height - 48, py - 22));
+    tipG.attr("transform", `translate(${tx}, ${ty})`);
+  };
+
+  hitRect
+    .on("mousemove", showHover)
+    .on("mouseleave", () => {
+      hoverG.style("display", "none");
+    });
+
+  if (props.paused) {
+    liveRead.value = readData.length > 0 ? readData[readData.length - 1].value : props.read;
+    liveWrite.value = writeData.length > 0 ? writeData[writeData.length - 1].value : props.write;
+    updatePeak(seededAt);
+    renderFrame(seededAt, true);
+  } else {
+    sample();
+    renderFrame(Date.now(), true);
+    sampleTimerId = window.setInterval(sample, sampleMs);
+    loop = frameLoop(svgRef.value!, render);
+  }
 };
 
 onMounted(() => {
@@ -320,6 +439,23 @@ onMounted(() => {
 watch(
   () => [resizeState.dimensions.width, resizeState.dimensions.height, props.windowMs, props.seedVersion],
   () => draw(),
+);
+
+watch(
+  () => props.paused,
+  (paused) => {
+    if (paused) {
+      frozenAt = Date.now();
+      loop?.stop();
+      loop = null;
+      if (sampleTimerId !== null) clearInterval(sampleTimerId);
+      sampleTimerId = null;
+      renderAt?.(frozenAt);
+    } else {
+      frozenAt = null;
+      draw();
+    }
+  },
 );
 
 onUnmounted(() => {
@@ -357,6 +493,7 @@ onUnmounted(() => {
         :class="saturationTone && `sat-${saturationTone}`"
       >{{ saturationSummary }}</span>
     </div>
+    <div v-if="peakText" class="chart-stats">{{ peakText }}</div>
     <svg ref="svgRef"></svg>
   </div>
 </template>
@@ -430,6 +567,44 @@ onUnmounted(() => {
 }
 .dio-saturation.sat-warn { color: var(--status-warn); }
 .dio-saturation.sat-crit { color: var(--status-crit); }
+.chart-stats {
+  position: absolute;
+  top: 0.72rem;
+  left: 0.75rem;
+  z-index: 1;
+  pointer-events: none;
+  font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 9.5px;
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.03em;
+}
+:deep(.crosshair-line) {
+  stroke: var(--text-muted);
+  stroke-width: 1;
+  stroke-dasharray: 2 3;
+  opacity: 0.75;
+}
+:deep(.crosshair-tip rect) {
+  fill: var(--bg-surface);
+  stroke: var(--border-default);
+  stroke-width: 1;
+  opacity: 0.96;
+}
+:deep(.crosshair-tip .tip-time) {
+  fill: var(--text-muted);
+  font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 9px;
+}
+:deep(.crosshair-tip .tip-val) {
+  fill: var(--text-primary);
+  font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 9.5px;
+  font-weight: 600;
+}
+:deep(.crosshair-tip .tip-sub) {
+  fill: var(--accent-compare);
+}
 
 :deep(.rt-axis path.domain) { stroke: none; }
 :deep(.rt-axis line) {

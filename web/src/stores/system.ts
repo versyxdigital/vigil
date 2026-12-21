@@ -46,10 +46,30 @@ function remember(series: number[], value: number, cap = HISTORY_LENGTH) {
   if (series.length > cap) series.splice(0, series.length - cap);
 }
 
+function rememberNullable(
+  series: Array<number | null>,
+  value: number | null | undefined,
+  cap = LONG_HISTORY_LENGTH,
+) {
+  series.push(typeof value === "number" && Number.isFinite(value) ? value : null);
+  if (series.length > cap) series.splice(0, series.length - cap);
+}
+
 function tailFinite(source: Array<number | null | undefined> | undefined, cap: number): number[] {
   if (!Array.isArray(source) || source.length === 0) return [];
   const slice = source.length > cap ? source.slice(source.length - cap) : source;
   return slice.map((value) => (typeof value === "number" && Number.isFinite(value) ? value : 0));
+}
+
+function tailNullable(
+  source: Array<number | null | undefined> | undefined,
+  cap: number,
+): Array<number | null> {
+  if (!Array.isArray(source) || source.length === 0) return [];
+  const slice = source.length > cap ? source.slice(source.length - cap) : source;
+  return slice.map((value) =>
+    typeof value === "number" && Number.isFinite(value) ? value : null,
+  );
 }
 
 /** While the dashboard has had no data yet, says on the loading overlay
@@ -163,9 +183,15 @@ export const useSystemStore = defineStore("system", {
     longHistory: markRaw({
       tsMs: [] as number[],
       cpu: [] as number[],
+      cpuTemp: [] as Array<number | null>,
+      gpu: [] as Array<number | null>,
+      gpuTemp: [] as Array<number | null>,
+      memPercent: [] as number[],
       memUsed: [] as number[],
       diskRead: [] as number[],
       diskWrite: [] as number[],
+      diskReadIops: [] as number[],
+      diskWriteIops: [] as number[],
       rx: [] as number[],
       tx: [] as number[],
     }),
@@ -318,13 +344,25 @@ export const useSystemStore = defineStore("system", {
         while (values.length < len) values.unshift(0);
         return values;
       };
+      const alignNullable = (
+        src: Array<number | null | undefined> | undefined,
+      ): Array<number | null> => {
+        const values = tailNullable(src, len);
+        while (values.length < len) values.unshift(null);
+        return values;
+      };
 
       const cpu = align(p.cpu);
+      const cpuTemp = alignNullable(p.cpu_temp);
       const gpu = align(p.gpu);
+      const gpuNullable = alignNullable(p.gpu);
+      const gpuTemp = alignNullable(p.gpu_temp);
       const memPercent = align(p.mem_percent);
       const memUsed = align(p.mem_used);
       const diskRead = align(p.disk_read);
       const diskWrite = align(p.disk_write);
+      const diskReadIops = align(p.disk_read_iops);
+      const diskWriteIops = align(p.disk_write_iops);
       const rx = align(p.rx);
       const tx = align(p.tx);
 
@@ -335,9 +373,15 @@ export const useSystemStore = defineStore("system", {
         if (prev.tsMs[i] > lastSeededTs) {
           remember(tsMs, prev.tsMs[i], LONG_HISTORY_LENGTH);
           remember(cpu, prev.cpu[i] ?? 0, LONG_HISTORY_LENGTH);
+          rememberNullable(cpuTemp, prev.cpuTemp[i], LONG_HISTORY_LENGTH);
+          rememberNullable(gpuNullable, prev.gpu[i], LONG_HISTORY_LENGTH);
+          rememberNullable(gpuTemp, prev.gpuTemp[i], LONG_HISTORY_LENGTH);
+          remember(memPercent, prev.memPercent[i] ?? 0, LONG_HISTORY_LENGTH);
           remember(memUsed, prev.memUsed[i] ?? 0, LONG_HISTORY_LENGTH);
           remember(diskRead, prev.diskRead[i] ?? 0, LONG_HISTORY_LENGTH);
           remember(diskWrite, prev.diskWrite[i] ?? 0, LONG_HISTORY_LENGTH);
+          remember(diskReadIops, prev.diskReadIops[i] ?? 0, LONG_HISTORY_LENGTH);
+          remember(diskWriteIops, prev.diskWriteIops[i] ?? 0, LONG_HISTORY_LENGTH);
           remember(rx, prev.rx[i] ?? 0, LONG_HISTORY_LENGTH);
           remember(tx, prev.tx[i] ?? 0, LONG_HISTORY_LENGTH);
         }
@@ -346,9 +390,15 @@ export const useSystemStore = defineStore("system", {
       this.longHistory = markRaw({
         tsMs,
         cpu,
+        cpuTemp,
+        gpu: gpuNullable,
+        gpuTemp,
+        memPercent,
         memUsed,
         diskRead,
         diskWrite,
+        diskReadIops,
+        diskWriteIops,
         rx,
         tx,
       });
@@ -611,6 +661,22 @@ export const useSystemStore = defineStore("system", {
       const now = Math.max(Date.now(), lastTs);
       remember(this.longHistory.tsMs, now, LONG_HISTORY_LENGTH);
       remember(this.longHistory.cpu, realtime.cpu?.usage ?? 0, LONG_HISTORY_LENGTH);
+      rememberNullable(
+        this.longHistory.cpuTemp,
+        realtime.cpu?.temp && realtime.cpu.temp > 0 ? realtime.cpu.temp : null,
+        LONG_HISTORY_LENGTH,
+      );
+      rememberNullable(
+        this.longHistory.gpu,
+        realtime.gpu ? realtime.gpu.usage : null,
+        LONG_HISTORY_LENGTH,
+      );
+      rememberNullable(
+        this.longHistory.gpuTemp,
+        realtime.gpu?.temp && realtime.gpu.temp > 0 ? realtime.gpu.temp : null,
+        LONG_HISTORY_LENGTH,
+      );
+      remember(this.longHistory.memPercent, realtime.mem?.percent ?? 0, LONG_HISTORY_LENGTH);
       remember(this.longHistory.memUsed, realtime.mem?.used ?? 0, LONG_HISTORY_LENGTH);
       remember(
         this.longHistory.diskRead,
@@ -620,6 +686,16 @@ export const useSystemStore = defineStore("system", {
       remember(
         this.longHistory.diskWrite,
         realtime.disk_io?.write_bytes_per_sec ?? 0,
+        LONG_HISTORY_LENGTH,
+      );
+      remember(
+        this.longHistory.diskReadIops,
+        realtime.disk_io?.read_iops ?? 0,
+        LONG_HISTORY_LENGTH,
+      );
+      remember(
+        this.longHistory.diskWriteIops,
+        realtime.disk_io?.write_iops ?? 0,
         LONG_HISTORY_LENGTH,
       );
       remember(

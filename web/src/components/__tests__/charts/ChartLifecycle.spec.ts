@@ -199,4 +199,44 @@ describe("Chart lifecycle and animations", () => {
 
     wrapper.unmount();
   });
+
+  it("freezes timers when paused, supports hover crosshair, and resumes cleanly", async () => {
+    const now = Date.now();
+    const wrapper = mount(RealtimeLineChart, {
+      props: {
+        dataPoint: 45,
+        yAxisRange: [0, 100],
+        unit: "%",
+        windowMs: 30_000,
+        paused: false,
+        initialPoints: [
+          { time: now - 20_000, value: 20 },
+          { time: now - 10_000, value: 60 },
+        ],
+      },
+    });
+
+    vi.advanceTimersByTime(100);
+    await wrapper.vm.$nextTick();
+    expect(wrapper.find(".rt-stats").text()).toContain("peak");
+
+    await wrapper.setProps({ paused: true });
+    await wrapper.vm.$nextTick();
+    expect(vi.getTimerCount()).toBe(0);
+
+    // Hover over the hit surface shows crosshair + tooltip; mouseleave hides it.
+    const hit = wrapper.find(".chart-hit");
+    await hit.trigger("mousemove", { clientX: 150, clientY: 100 });
+    expect(wrapper.find(".chart-crosshair").attributes("style") ?? "").not.toContain("display: none");
+    expect(wrapper.find(".tip-val").text()).toContain("%");
+
+    await hit.trigger("mouseleave");
+    expect(wrapper.find(".chart-crosshair").attributes("style") ?? "").toContain("display: none");
+
+    await wrapper.setProps({ paused: false });
+    await wrapper.vm.$nextTick();
+    expect(vi.getTimerCount()).toBeGreaterThan(0);
+
+    wrapper.unmount();
+  });
 });
