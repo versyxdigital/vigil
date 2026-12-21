@@ -1086,6 +1086,10 @@ component HudDivider inherits Text {
 
 component HudBar inherits Rectangle {
     in property <bool> pinned;
+    in property <bool> click-through;
+    in property <bool> show-temps: true;
+    in property <bool> allow-net: true;
+    in property <bool> allow-disk: false;
     in property <string> cpu-value: "–";
     in property <ReadingBand> cpu-band;
     in property <string> cpu-temp;
@@ -1099,12 +1103,19 @@ component HudBar inherits Rectangle {
     in property <ReadingBand> mem-band;
     in property <string> net-down;
     in property <string> net-up;
+    in property <string> disk-io;
 
-    property <bool> show-net: root.width >= (root.gpu-shown ? 510px : 410px) && (root.net-down != "" || root.net-up != "");
+    property <bool> show-net: root.allow-net
+        && root.width >= (root.gpu-shown ? 490px : 390px)
+        && (root.net-down != "" || root.net-up != "");
+    property <bool> show-disk: root.allow-disk
+        && root.disk-io != ""
+        && root.width >= (root.gpu-shown ? (root.show-net ? 560px : 440px) : (root.show-net ? 460px : 350px));
 
     background: Theme.surface;
     border-width: 1px;
-    border-color: Theme.dark ? #ffffff0a : #00000012;
+    border-color: root.click-through ? Theme.accent.with-alpha(0.45)
+        : (Theme.dark ? #ffffff0a : #00000012);
     clip: true;
 
     Logo {
@@ -1148,7 +1159,7 @@ component HudBar inherits Rectangle {
                         : root.cpu-band == ReadingBand.warning ? Theme.warn : Theme.text;
                     vertical-alignment: center;
                 }
-                if root.cpu-temp != "": Text {
+                if root.show-temps && root.cpu-temp != "": Text {
                     text: root.cpu-temp;
                     font-family: Type.mono;
                     font-size: 10px;
@@ -1178,7 +1189,7 @@ component HudBar inherits Rectangle {
                         : root.gpu-band == ReadingBand.warning ? Theme.warn : Theme.text;
                     vertical-alignment: center;
                 }
-                if root.gpu-temp != "": Text {
+                if root.show-temps && root.gpu-temp != "": Text {
                     text: root.gpu-temp;
                     font-family: Type.mono;
                     font-size: 10px;
@@ -1226,6 +1237,27 @@ component HudBar inherits Rectangle {
                     font-family: Type.mono;
                     font-size: 10px;
                     color: Theme.comparison;
+                    vertical-alignment: center;
+                }
+            }
+
+            // Optional disk I/O throughput when enabled in Settings.
+            if root.show-disk: HudDivider { }
+            if root.show-disk: HorizontalLayout {
+                spacing: 4px;
+                Text {
+                    text: "DISK";
+                    font-family: Type.mono-semibold;
+                    font-size: 9px;
+                    letter-spacing: 0.7px;
+                    color: Theme.dim;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: root.disk-io;
+                    font-family: Type.mono;
+                    font-size: 10px;
+                    color: Theme.text;
                     vertical-alignment: center;
                 }
             }
@@ -1317,6 +1349,10 @@ export component CompactWindow inherits Window {
     in property <bool> live: true;
     in-out property <bool> pinned;
     in-out property <bool> hud;
+    in-out property <bool> hud-click-through;
+    in-out property <bool> hud-show-temps: true;
+    in-out property <bool> hud-show-net: true;
+    in-out property <bool> hud-show-disk;
     in-out property <bool> cpu-cores-open;
     in-out property <bool> net-interfaces-open;
     in-out property <bool> services-open;
@@ -1370,6 +1406,7 @@ export component CompactWindow inherits Window {
     in property <string> network-up;
     in property <string> hud-net-down;
     in property <string> hud-net-up;
+    in property <string> hud-disk-io;
     in property <int> network-interface-count;
     in property <[NetInterfaceRow]> net-interfaces;
 
@@ -1416,6 +1453,10 @@ export component CompactWindow inherits Window {
         width: root.width;
         height: root.height;
         pinned: root.pinned;
+        click-through: root.hud-click-through;
+        show-temps: root.hud-show-temps;
+        allow-net: root.hud-show-net;
+        allow-disk: root.hud-show-disk;
         cpu-value: root.cpu-value;
         cpu-band: root.cpu-band;
         cpu-temp: root.hud-cpu-temp;
@@ -1429,6 +1470,7 @@ export component CompactWindow inherits Window {
         mem-band: root.memory-band;
         net-down: root.hud-net-down;
         net-up: root.hud-net-up;
+        disk-io: root.hud-disk-io;
     }
 
     if !root.hud: TitleBar {

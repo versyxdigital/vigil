@@ -12,11 +12,15 @@ export function gpuModel(name: string | null | undefined): string {
   return model || full;
 }
 
-/** What memory is fitted, as much as is known: "DDR4 · Corsair". */
+/** What memory is fitted, as much as is known: "DDR5-6000 · Corsair" or "DDR4 · Corsair". */
 export function memoryName(
-  mem: { type?: string; manufacturer?: string } | null | undefined,
+  mem: { type?: string; manufacturer?: string; speed_mts?: number } | null | undefined,
 ): string {
-  return [mem?.type, mem?.manufacturer].filter(Boolean).join(" · ");
+  const kind =
+    mem?.type && typeof mem.speed_mts === "number" && mem.speed_mts > 0
+      ? `${mem.type}-${Math.round(mem.speed_mts)}`
+      : mem?.type;
+  return [kind, mem?.manufacturer].filter(Boolean).join(" · ");
 }
 
 /**

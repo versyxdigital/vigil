@@ -21,6 +21,9 @@ describe("hardware names", () => {
 
   it("says what memory is fitted with as much as is known", () => {
     expect(memoryName({ type: "DDR4", manufacturer: "Corsair" })).toBe("DDR4 · Corsair");
+    expect(memoryName({ type: "DDR5", manufacturer: "G.Skill", speed_mts: 6000 })).toBe(
+      "DDR5-6000 · G.Skill",
+    );
     expect(memoryName({ type: "DDR5", manufacturer: "" })).toBe("DDR5");
     expect(memoryName({ type: "", manufacturer: "" })).toBe("");
     // A collector from before it reported either.

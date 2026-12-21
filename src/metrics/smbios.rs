@@ -13,14 +13,21 @@
 //! parsing is a pure function over the table's bytes, so it is
 //! unit-tested on every platform.
 
-/// What the fitted modules have in common. Either is empty where the
-/// firmware doesn't say.
+/// What the fitted modules have in common. Strings are empty and options
+/// are ``None`` where the firmware doesn't say.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Modules {
     /// "DDR4". Machines mixing kinds (there are hardly any) list each.
     pub kind: String,
     /// "Corsair", or each maker in turn where the modules differ.
     pub manufacturer: String,
+    /// Configured memory speed in MT/s (preferring ``Configured Memory Speed``
+    /// over rated ``Speed``), when reported by SMBIOS Type 17.
+    pub speed_mts: Option<u32>,
+    /// Populated DIMM slots.
+    pub slots_used: Option<u32>,
+    /// Total DIMM slots described by SMBIOS Type 17.
+    pub slots_total: Option<u32>,
 }
 
 /// The fitted modules, or blanks where the firmware can't be read.
@@ -72,7 +79,12 @@ const END_OF_TABLE: u8 = 127;
 /// Offsets into a Memory Device record.
 const SIZE: usize = 0x0c;
 const MEMORY_TYPE: usize = 0x12;
+const SPEED: usize = 0x15;
 const MANUFACTURER: usize = 0x17;
+const CONFIGURED_SPEED: usize = 0x20;
+const EXTENDED_SPEED: usize = 0x54;
+const EXTENDED_CONFIGURED_SPEED: usize = 0x58;
+const PLAUSIBLE_SPEED_MTS: std::ops::RangeInclusive<u32> = 200..=100_000;
 
 /// Walks the table's records: each is a header (its type, then its
 /// length), its fixed part, then its strings, each ending in a NUL, with
@@ -80,6 +92,9 @@ const MANUFACTURER: usize = 0x17;
 fn parse(table: &[u8]) -> Modules {
     let mut kinds: Vec<&'static str> = Vec::new();
     let mut makers: Vec<String> = Vec::new();
+    let mut min_speed: Option<u32> = None;
+    let mut slots_total: u32 = 0;
+    let mut slots_used: u32 = 0;
     let mut at = 0;
     while let Some(&[kind, len]) = table.get(at..at + 2) {
         let len = usize::from(len);
@@ -102,6 +117,7 @@ fn parse(table: &[u8]) -> Modules {
         if kind != MEMORY_DEVICE {
             continue;
         }
+        slots_total = slots_total.saturating_add(1);
         // An empty slot has no size, and nothing else worth reading.
         let size = fixed
             .get(SIZE..SIZE + 2)
@@ -109,10 +125,14 @@ fn parse(table: &[u8]) -> Modules {
         if matches!(size, None | Some(0)) {
             continue;
         }
+        slots_used = slots_used.saturating_add(1);
         if let Some(kind) = fixed.get(MEMORY_TYPE).copied().and_then(kind_of)
             && !kinds.contains(&kind)
         {
             kinds.push(kind);
+        }
+        if let Some(mts) = speed_of(fixed) {
+            min_speed = Some(min_speed.map_or(mts, |prev| prev.min(mts)));
         }
         let maker = fixed
             .get(MANUFACTURER)
@@ -127,7 +147,36 @@ fn parse(table: &[u8]) -> Modules {
     Modules {
         kind: kinds.join(" / "),
         manufacturer: makers.join(", "),
+        speed_mts: min_speed,
+        slots_used: (slots_total > 0).then_some(slots_used),
+        slots_total: (slots_total > 0).then_some(slots_total),
     }
+}
+
+/// Reads ``Configured Memory Speed`` (falling back to rated ``Speed``) from
+/// a Type 17 fixed record, including SMBIOS 3.3+ 32-bit extended fields when
+/// the 16-bit slot holds ``0xFFFF``.
+fn speed_of(fixed: &[u8]) -> Option<u32> {
+    let read_u16 = |off: usize| {
+        fixed
+            .get(off..off + 2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+    };
+    let read_ext = |off: usize| {
+        fixed
+            .get(off..off + 4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) & 0x7fff_ffff)
+    };
+    let resolve = |base_off: usize, ext_off: usize| -> Option<u32> {
+        let raw = read_u16(base_off)?;
+        let mts = match raw {
+            0 => return None,
+            0xffff => read_ext(ext_off)?,
+            v => u32::from(v),
+        };
+        PLAUSIBLE_SPEED_MTS.contains(&mts).then_some(mts)
+    };
+    resolve(CONFIGURED_SPEED, EXTENDED_CONFIGURED_SPEED).or_else(|| resolve(SPEED, EXTENDED_SPEED))
 }
 
 /// A record's string by its number, which counts from 1; 0 is "none".
@@ -216,14 +265,27 @@ mod tests {
     }
 
     /// A memory slot holding ``size_mb``, of SMBIOS type ``kind``, whose
-    /// maker is its second string.
-    fn slot(size_mb: u16, kind: u8, maker: &str) -> Vec<u8> {
-        // The fixed part runs from offset 4 to past the manufacturer.
-        let mut fixed = vec![0u8; 0x18 - 4];
+    /// maker is its second string, with optional rated/configured speeds.
+    fn slot_with_speed(
+        size_mb: u16,
+        kind: u8,
+        maker: &str,
+        rated_mts: u16,
+        configured_mts: u16,
+    ) -> Vec<u8> {
+        let mut fixed = vec![0u8; 0x22 - 4];
         fixed[0x0c - 4..0x0e - 4].copy_from_slice(&size_mb.to_le_bytes());
         fixed[0x12 - 4] = kind;
+        fixed[0x15 - 4..0x17 - 4].copy_from_slice(&rated_mts.to_le_bytes());
         fixed[0x17 - 4] = 2;
+        fixed[0x20 - 4..0x22 - 4].copy_from_slice(&configured_mts.to_le_bytes());
         record(17, &fixed, &["DIMM_A1", maker, "CMK32GX4M2E3200C16"])
+    }
+
+    /// A memory slot holding ``size_mb``, of SMBIOS type ``kind``, whose
+    /// maker is its second string.
+    fn slot(size_mb: u16, kind: u8, maker: &str) -> Vec<u8> {
+        slot_with_speed(size_mb, kind, maker, 0, 0)
     }
 
     fn table(records: &[Vec<u8>]) -> Vec<u8> {
@@ -251,8 +313,31 @@ mod tests {
             Modules {
                 kind: "DDR4".into(),
                 manufacturer: "Corsair".into(),
+                speed_mts: None,
+                slots_used: Some(2),
+                slots_total: Some(3),
             }
         );
+    }
+
+    #[test]
+    fn prefers_configured_memory_speed_and_counts_slots() {
+        let tbl = table(&[
+            slot_with_speed(16384, 0x22, "G.Skill", 4800, 6000),
+            slot_with_speed(0, 0x02, "Unknown", 0, 0),
+            slot_with_speed(16384, 0x22, "G.Skill", 4800, 6000),
+            slot_with_speed(0, 0x02, "Unknown", 0, 0),
+        ]);
+        let m = parse(&tbl);
+        assert_eq!(m.kind, "DDR5");
+        assert_eq!(m.manufacturer, "G.Skill");
+        assert_eq!(m.speed_mts, Some(6000));
+        assert_eq!(m.slots_used, Some(2));
+        assert_eq!(m.slots_total, Some(4));
+
+        // Falls back to rated speed when configured speed is zero.
+        let rated_only = table(&[slot_with_speed(16384, 0x1a, "Corsair", 3200, 0)]);
+        assert_eq!(parse(&rated_only).speed_mts, Some(3200));
     }
 
     #[test]
@@ -270,7 +355,16 @@ mod tests {
     #[test]
     fn firmware_that_does_not_say_leaves_blanks() {
         let table = table(&[slot(4096, 0x02, "To Be Filled By O.E.M.")]);
-        assert_eq!(parse(&table), Modules::default());
+        assert_eq!(
+            parse(&table),
+            Modules {
+                kind: String::new(),
+                manufacturer: String::new(),
+                speed_mts: None,
+                slots_used: Some(1),
+                slots_total: Some(1),
+            }
+        );
         assert_eq!(parse(&[]), Modules::default());
     }
 

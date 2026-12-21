@@ -11,6 +11,16 @@ const props = defineProps<{
   hardware?: string;
 }>();
 
+const hardwareTitle = computed(() => {
+  if (!props.hardware) return undefined;
+  const used = props.detail.slots_used;
+  const total = props.detail.slots_total;
+  if (typeof used === "number" && typeof total === "number" && total > 0) {
+    return `${props.hardware} (${used} / ${total} DIMM slots)`;
+  }
+  return props.hardware;
+});
+
 const swap = computed(() => {
   const totalGib = props.detail.swap_total;
   if (typeof totalGib !== "number" || !Number.isFinite(totalGib) || totalGib <= 0) return null;
@@ -43,7 +53,7 @@ const swap = computed(() => {
   <div class="metric-rows">
     <div v-if="hardware" class="metric-row">
       <span class="row-label">TYPE</span>
-      <span class="row-value mono row-name" :title="hardware">{{ hardware }}</span>
+      <span class="row-value mono row-name" :title="hardwareTitle">{{ hardware }}</span>
     </div>
     <div class="metric-row">
       <span class="row-label">FREE</span>

@@ -193,6 +193,12 @@ fn raise(
         }
     });
     view.show_live(look.live);
+    view.show_hud_prefs(
+        look.hud_click_through,
+        look.hud_show_temps,
+        look.hud_show_net,
+        look.hud_show_disk,
+    );
     let live = crate::tray::live_desktop_state();
     view.show_desktop(
         desktop::is_startup_enabled(),
@@ -264,6 +270,13 @@ impl Open {
     /// log, and the notes that have been up long enough.
     fn look(&self) {
         self.view.show(self.panel.status());
+        let look = config::window_look();
+        self.view.show_hud_prefs(
+            look.hud_click_through,
+            look.hud_show_temps,
+            look.hud_show_net,
+            look.hud_show_disk,
+        );
         let (lines, newest) = crate::log::lines_after(self.view.newest_log());
         self.view.take_log(lines, newest);
         self.view.tidy(Instant::now());
@@ -281,6 +294,10 @@ impl Open {
                 unsafe { PostMessageW(self.shell.hwnd, WM_CLOSE, 0, 0) };
             }
             Request::Live(live) => crate::compact::set_live(live),
+            Request::HudClickThrough(on) => crate::compact::set_hud_click_through(on),
+            Request::HudItems { temps, net, disk } => {
+                crate::compact::set_hud_items(temps, net, disk);
+            }
             Request::StartWithWindows(on) => {
                 let result = desktop::set_startup_enabled(on).map(|()| {
                     if on {
@@ -314,6 +331,20 @@ impl Open {
                 });
                 self.sync_desktop();
                 self.view.desktop_result(result, Instant::now());
+            }
+            Request::SnoozeAlerts(minutes) => {
+                let result = self
+                    .panel
+                    .snooze_alerts(minutes)
+                    .map(|status| Outcome::Status(Box::new(status)))
+                    .map_err(|refusal| refusal.message);
+                let done = if minutes == 0 {
+                    "Alert notifications resumed."
+                } else {
+                    "Alert notifications muted."
+                };
+                self.view
+                    .finished(Section::Alerts, done, result, Instant::now());
             }
             Request::CopyDiagnostics => {
                 let markdown = self.panel.diagnostics_markdown();

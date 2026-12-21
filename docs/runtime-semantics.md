@@ -58,6 +58,10 @@ The tasks on it:
   and runs `probes::run` only when alerts are enabled and no dashboard or
   compact window has polled `/probes` in the last 28 s, so headless hosts
   and closed-window tray copies still detect outages and recoveries.
+- **The `systemd` watchdog task** (Linux only) — spawned in `main` only when
+  both `NOTIFY_SOCKET` and `WATCHDOG_USEC` are present; ticks at half
+  `WATCHDOG_USEC` and sends `WATCHDOG=1` only while `SamplerStats::is_healthy`
+  confirms the sampler is making forward progress.
 - **Async alert webhook tasks** — bounded by an 8-permit `Semaphore` and
   spawned on demand by `AlertEngine` when an incident opens, escalates, or
   resolves and `alerts.webhook_url` is set; each sends a single HTTP POST
@@ -237,7 +241,7 @@ The other way round, the runtime reaches the tray with
 | `std::sync::mpsc` | answers from runtime tasks to the windows; the tray thread's ready signal |
 | `std::sync::Mutex` | `WorkerRegistry`, `HistoryStore`, `AlertEngine` (rules/ring & desktop sink), `ProbeRunner` (cache, 60-sample rolling history & hourly TLS expiry cache), `UpdateManager` (brief state snapshot lock, never held across `.await`), the log buffer and log file, the Windows `gpu` and Linux `gpu-nvml` readers' latest values, `PEEK_PROBLEM`, the tray's `PendingUrl`, `PendingAlerts`, `PendingTelemetry` and `ShutDown` |
 | `std::sync::Condvar` | the tray's `ShutDown`, which holds a sign-out until `main` has shut down |
-| atomics | `active_ws`, `max_ws`, `push_interval_ms`, the CPU temperature as `f64` bits |
+| atomics | `active_ws`, `max_ws`, `push_interval_ms`, `SamplerDemand` (`ws_viewers`, `compact_processes_visible`, `last_http_mono_ms_plus_one`), `SamplerStats` (`last_tick_mono_ms_plus_one` + footprint), the CPU temperature as `f64` bits |
 | `thread_local!` | tray and window state on the tray thread, Slint's platform |
 | `OnceLock` | the tracing reload handle, caches for the life of the process |
 
@@ -489,6 +493,8 @@ runs clippy with `-D warnings`.
 | CPU temperature | `Arc<AtomicU64>` in `CpuTemp` | `CpuTemp::start` | the `cpu-temp` thread | `SamplerState::refresh` |
 | Alert level | `AtomicU8` in `AlertEngine` | `AlertEngine::new` | `AlertEngine::publish_summary` | `AlertEngine::level` |
 | `PendingAlertState` | `Arc<AtomicU64>` in `tray.rs` | `Tray::start` | `TrayHandle::set_alert_state` | tray thread (`WM_ALERT_STATE`), packed level + active count |
+| `SamplerDemand` | `AtomicUsize`, `AtomicBool`, `AtomicU64` in `sampler.rs` | `Sampler::new` | `ws::run_session`, `compact::host`, `http::{system,network,metrics}` | `SamplerState::refresh` (switches between 5-tick active and 30-tick dormant process scans) |
+| `SamplerStats` liveness | `AtomicU64` (`last_tick_mono_ms_plus_one`) in `sampler.rs` | `Sampler::new` | `SamplerStats::record_tick` | `http::healthz`, Linux `systemd` watchdog task |
 
 A WebSocket slot is reserved in `ws::connect` by `Slot::try_reserve`
 ([ws.rs](../src/server/ws.rs)), an explicit `compare_exchange_weak` loop,

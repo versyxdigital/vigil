@@ -12,7 +12,7 @@
 //! keeps WMI's COM state on one thread, and keeps a slow or hung WMI query
 //! from stalling the sampler.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -40,12 +40,13 @@ const ZONES_REOPEN_AFTER: u32 = 3;
 const MAX_SHARED_MEMORY: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
 enum Source {
-    HwInfo,
-    Afterburner,
-    LibreHardwareMonitor,
-    OpenHardwareMonitor,
-    ThermalZone,
+    HwInfo = 1,
+    Afterburner = 2,
+    LibreHardwareMonitor = 3,
+    OpenHardwareMonitor = 4,
+    ThermalZone = 5,
 }
 
 impl Source {
@@ -58,19 +59,49 @@ impl Source {
             Source::ThermalZone => "the ACPI thermal zone",
         }
     }
+
+    fn label(self) -> &'static str {
+        match self {
+            Source::HwInfo => "HWiNFO",
+            Source::Afterburner => "MSI Afterburner",
+            Source::LibreHardwareMonitor => "LibreHardwareMonitor",
+            Source::OpenHardwareMonitor => "OpenHardwareMonitor",
+            Source::ThermalZone => "ACPI Thermal Zone",
+        }
+    }
+
+    fn from_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Source::HwInfo),
+            2 => Some(Source::Afterburner),
+            3 => Some(Source::LibreHardwareMonitor),
+            4 => Some(Source::OpenHardwareMonitor),
+            5 => Some(Source::ThermalZone),
+            _ => None,
+        }
+    }
 }
 
-/// The latest CPU temperature, kept fresh by a background thread that
-/// stops once this is dropped.
-pub struct CpuTemp {
+struct Shared {
     /// °C as ``f64`` bits; NaN when no source has a reading.
-    latest: Arc<AtomicU64>,
+    temp_bits: AtomicU64,
+    /// Encoded ``Source`` discriminant (0 = none).
+    source: AtomicU8,
+}
+
+/// The latest CPU temperature and its active sensor source, kept fresh by a
+/// background thread that stops once this is dropped.
+pub struct CpuTemp {
+    shared: Arc<Shared>,
 }
 
 impl CpuTemp {
     pub fn start() -> Self {
-        let latest = Arc::new(AtomicU64::new(f64::NAN.to_bits()));
-        let weak = Arc::downgrade(&latest);
+        let shared = Arc::new(Shared {
+            temp_bits: AtomicU64::new(f64::NAN.to_bits()),
+            source: AtomicU8::new(0),
+        });
+        let weak = Arc::downgrade(&shared);
         if let Err(e) = std::thread::Builder::new()
             .name("cpu-temp".into())
             .spawn(move || poll(weak))
@@ -80,22 +111,27 @@ impl CpuTemp {
                 e
             );
         }
-        Self { latest }
+        Self { shared }
     }
 
     pub fn read(&self) -> Option<f64> {
-        let v = f64::from_bits(self.latest.load(Ordering::Relaxed));
+        let v = f64::from_bits(self.shared.temp_bits.load(Ordering::Relaxed));
         (!v.is_nan()).then_some(v)
+    }
+
+    pub fn source_name(&self) -> Option<&'static str> {
+        Source::from_code(self.shared.source.load(Ordering::Relaxed)).map(Source::label)
     }
 }
 
-fn poll(latest: Weak<AtomicU64>) {
+fn poll(latest: Weak<Shared>) {
     let mut wmi = Wmi::default();
     let mut zones: Option<(Pdh, f64)> = None;
     let mut last_zones_attempt: Option<Instant> = None;
     let mut zone_misses: u32 = 0;
     let mut tracker = ThermalZones::default();
     let mut current: Option<Option<Source>> = None;
+    let mut shm_buf: Vec<u8> = Vec::new();
 
     loop {
         let Some(out) = latest.upgrade() else {
@@ -128,14 +164,21 @@ fn poll(latest: Weak<AtomicU64>) {
             None => None,
         };
 
-        let reading = shared_memory(hwinfo::NAME)
-            .and_then(|b| hwinfo::cpu_temp(&b))
+        let shm_reading = shared_memory(hwinfo::NAME, &mut shm_buf)
+            .and_then(hwinfo::cpu_temp)
             .map(|c| (Source::HwInfo, c))
             .or_else(|| {
-                shared_memory(afterburner::NAME)
-                    .and_then(|b| afterburner::cpu_temp(&b))
+                shared_memory(afterburner::NAME, &mut shm_buf)
+                    .and_then(afterburner::cpu_temp)
                     .map(|c| (Source::Afterburner, c))
-            })
+            });
+        if shm_reading.is_none() && shm_buf.capacity() > 0 {
+            // Release shared-memory backing storage promptly when neither
+            // monitoring app is running.
+            shm_buf.clear();
+            shm_buf.shrink_to_fit();
+        }
+        let reading = shm_reading
             .or_else(|| wmi.cpu_temp())
             .or(zone.map(|c| (Source::ThermalZone, c)));
 
@@ -152,17 +195,20 @@ fn poll(latest: Weak<AtomicU64>) {
             current = Some(source);
         }
         let value = reading.map_or(f64::NAN, |(_, c)| c);
-        out.store(value.to_bits(), Ordering::Relaxed);
+        out.temp_bits.store(value.to_bits(), Ordering::Relaxed);
+        out.source
+            .store(source.map_or(0, |s| s as u8), Ordering::Relaxed);
         drop(out);
 
         std::thread::sleep(POLL_EVERY);
     }
 }
 
-/// Copy a named shared-memory section, or ``None`` if no app has created
-/// it. The section is opened and closed each time so an app that restarts
-/// is picked up again.
-fn shared_memory(name: &str) -> Option<Vec<u8>> {
+/// Copy a named shared-memory section into ``buf``, or ``None`` if no app has
+/// created it. Reusing ``buf`` avoids per-second multi-megabyte heap churn
+/// while still opening and closing the mapping each poll so an app that
+/// restarts is picked up again.
+fn shared_memory<'a>(name: &str, buf: &'a mut Vec<u8>) -> Option<&'a [u8]> {
     let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
     // SAFETY: ``wide`` is NUL-terminated. The view is only read within the
     // region size VirtualQuery reports, then unmapped, and the handle is
@@ -174,7 +220,7 @@ fn shared_memory(name: &str) -> Option<Vec<u8>> {
             return None;
         }
         let view = MapViewOfFile(handle, FILE_MAP_READ, 0, 0, 0);
-        let mut copy = None;
+        let mut copied_len = None;
         if !view.Value.is_null() {
             let mut info: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
             let got = VirtualQuery(
@@ -184,14 +230,14 @@ fn shared_memory(name: &str) -> Option<Vec<u8>> {
             );
             if got != 0 {
                 let len = info.RegionSize.min(MAX_SHARED_MEMORY);
-                let mut buf = vec![0u8; len];
+                buf.resize(len, 0);
                 std::ptr::copy_nonoverlapping(view.Value as *const u8, buf.as_mut_ptr(), len);
-                copy = Some(buf);
+                copied_len = Some(len);
             }
             UnmapViewOfFile(view);
         }
         CloseHandle(handle);
-        copy
+        copied_len.map(|len| &buf[..len])
     }
 }
 

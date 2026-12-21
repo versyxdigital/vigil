@@ -325,7 +325,14 @@ pub fn show(ui: &CompactWindow, snapshot: &Snapshot) {
     ui.set_cpu_value(percent(snapshot.cpu.usage).into());
     ui.set_cpu_band(reading_band(thresholds.cpu.band(snapshot.cpu.usage)));
     ui.set_cpu_name(snapshot.cpu.name.as_str().into());
-    ui.set_cpu_detail(cpu_detail(snapshot.cpu.freq, snapshot.cpu.cores).into());
+    ui.set_cpu_detail(
+        cpu_detail(
+            snapshot.cpu.freq,
+            snapshot.cpu.cores,
+            snapshot.cpu.physical_cores,
+        )
+        .into(),
+    );
     if snapshot.cpu.temp > 0.0 && snapshot.cpu.temp.is_finite() {
         ui.set_cpu_temperature(format!("{:.0} °C", snapshot.cpu.temp).into());
         ui.set_hud_cpu_temp(format!("{:.0}°C", snapshot.cpu.temp).into());
@@ -345,7 +352,13 @@ pub fn show(ui: &CompactWindow, snapshot: &Snapshot) {
         ui.set_gpu_value(percent(gpu.usage).into());
         ui.set_gpu_band(reading_band(thresholds.gpu.band(gpu.usage)));
         ui.set_gpu_name(gpu_model(&gpu.name).into());
-        ui.set_gpu_detail(format!("{} / {} {}", memory.used, memory.total, memory.unit).into());
+        let mut gpu_sub = format!("{} / {} {}", memory.used, memory.total, memory.unit);
+        if let Some(w) = gpu.power_watts.filter(|w| w.is_finite() && *w > 0.0) {
+            gpu_sub.push_str(&format!(" · {w:.0} W"));
+        } else if let Some(rpm) = gpu.fan_rpm.filter(|&r| r > 0) {
+            gpu_sub.push_str(&format!(" · {rpm} RPM"));
+        }
+        ui.set_gpu_detail(gpu_sub.into());
         if gpu.temp > 0.0 && gpu.temp.is_finite() {
             ui.set_gpu_temperature(format!("{:.0} °C", gpu.temp).into());
             ui.set_hud_gpu_temp(format!("{:.0}°C", gpu.temp).into());
@@ -361,7 +374,14 @@ pub fn show(ui: &CompactWindow, snapshot: &Snapshot) {
     let memory = Usage::of(snapshot.mem.used, snapshot.mem.total, snapshot.mem.free);
     ui.set_memory_value(percent(snapshot.mem.percent).into());
     ui.set_memory_band(reading_band(thresholds.memory.band(snapshot.mem.percent)));
-    ui.set_memory_name(memory_name(&snapshot.mem.kind, &snapshot.mem.manufacturer).into());
+    ui.set_memory_name(
+        memory_name(
+            &snapshot.mem.kind,
+            &snapshot.mem.manufacturer,
+            snapshot.mem.speed_mts,
+        )
+        .into(),
+    );
     ui.set_memory_share(snapshot.mem.percent as f32);
     let mem_detail = memory_detail(&memory, snapshot.mem.swap_total, snapshot.mem.swap_used);
     ui.set_memory_detail(mem_detail.into());
@@ -376,6 +396,11 @@ pub fn show(ui: &CompactWindow, snapshot: &Snapshot) {
         format!("↓{}", short_rate(snapshot.network.rx_bytes_per_sec as f64)).into(),
     );
     ui.set_hud_net_up(format!("↑{}", short_rate(snapshot.network.tx_bytes_per_sec as f64)).into());
+    let total_disk_io = snapshot
+        .disk_io
+        .read_bytes_per_sec
+        .saturating_add(snapshot.disk_io.write_bytes_per_sec);
+    ui.set_hud_disk_io(short_rate(total_disk_io as f64).into());
     ui.set_network_interface_count(snapshot.network_interfaces.len() as i32);
     if ui.get_net_interfaces_open() {
         show_net_interfaces(ui, snapshot);
@@ -589,6 +614,7 @@ fn disk_rows(snapshot: &Snapshot) -> Vec<DiskRow> {
                free,
                share: f64,
                io: Option<f64>,
+               busy: Option<f64>,
                temp: Option<f64>,
                series: Series| {
         let usage = Usage::of(used, total, free);
@@ -596,6 +622,9 @@ fn disk_rows(snapshot: &Snapshot) -> Vec<DiskRow> {
         if let Some(io) = io {
             detail.push_str(" · ");
             detail.push_str(&rate(io));
+        }
+        if let Some(b) = busy.filter(|b| b.is_finite() && *b >= 5.0) {
+            detail.push_str(&format!(" · {b:.0}% busy"));
         }
         let (temp_text, temp_band) = match temp.filter(|t| t.is_finite() && *t > 0.0) {
             Some(c) => (format!("{c:.0} °C"), drive_temperature_band(c)),
@@ -625,6 +654,7 @@ fn disk_rows(snapshot: &Snapshot) -> Vec<DiskRow> {
             disk.free,
             disk.percent,
             Some(io as f64),
+            snapshot.disk_io.busy_percent,
             None,
             Series::DiskIo,
         )];
@@ -633,6 +663,15 @@ fn disk_rows(snapshot: &Snapshot) -> Vec<DiskRow> {
         .iter()
         .enumerate()
         .map(|(index, disk)| {
+            let busy = disk
+                .io
+                .as_ref()
+                .and_then(|io| io.busy_percent)
+                .or(if shown.len() == 1 {
+                    snapshot.disk_io.busy_percent
+                } else {
+                    None
+                });
             row(
                 disk_name(disk),
                 disk.used,
@@ -640,6 +679,7 @@ fn disk_rows(snapshot: &Snapshot) -> Vec<DiskRow> {
                 disk.free,
                 disk.percent,
                 disk_throughput(disk, &shown, snapshot),
+                busy,
                 disk.temp,
                 Series::Disk(index),
             )
@@ -731,15 +771,25 @@ fn overall(rows: &[ServiceRow]) -> (i32, String) {
 fn process_rows(snapshot: &Snapshot) -> (Vec<ProcessRow>, Vec<ProcessRow>, Vec<ProcessRow>) {
     let cores = f64::from(snapshot.cpu.cores.max(1));
     let finite = |value: f64| value.is_finite().then_some(value);
-    let row = |name: &str, cpu: f64, gpu: Option<f64>, mem: f64, amount: f64, most: f64| {
+    let row = |name: &str,
+               count: Option<u32>,
+               cpu: f64,
+               gpu: Option<f64>,
+               mem: f64,
+               amount: f64,
+               most: f64| {
         let (mem, mem_unit) = process_memory(mem);
         let share = if amount.is_finite() && most.is_finite() && most > 0.0 {
             (amount / most * 100.0).clamp(2.0, 100.0) as f32
         } else {
             2.0
         };
+        let label = match count {
+            Some(n) if n > 1 => format!("{} ({n})", name.to_uppercase()),
+            _ => name.to_uppercase(),
+        };
         ProcessRow {
-            name: name.to_uppercase().into(),
+            name: label.into(),
             share,
             cpu: finite(cpu / cores)
                 .map(|value| format!("{value:.1}"))
@@ -760,7 +810,17 @@ fn process_rows(snapshot: &Snapshot) -> (Vec<ProcessRow>, Vec<ProcessRow>, Vec<P
     let by_cpu = snapshot
         .processes_by_cpu
         .iter()
-        .map(|p| row(&p.name, p.cpu, p.gpu, p.mem, p.cpu / cores, most_cpu))
+        .map(|p| {
+            row(
+                &p.name,
+                p.count,
+                p.cpu,
+                p.gpu,
+                p.mem,
+                p.cpu / cores,
+                most_cpu,
+            )
+        })
         .collect();
     // Against a whole percent at least, so a card nobody is using
     // doesn't fill every bar.
@@ -772,7 +832,7 @@ fn process_rows(snapshot: &Snapshot) -> (Vec<ProcessRow>, Vec<ProcessRow>, Vec<P
         .iter()
         .map(|p| {
             let amount = p.gpu.and_then(finite).unwrap_or(0.0);
-            row(&p.name, p.cpu, p.gpu, p.mem, amount, most_gpu)
+            row(&p.name, p.count, p.cpu, p.gpu, p.mem, amount, most_gpu)
         })
         .collect();
     let most_memory = snapshot
@@ -782,7 +842,7 @@ fn process_rows(snapshot: &Snapshot) -> (Vec<ProcessRow>, Vec<ProcessRow>, Vec<P
     let by_memory = snapshot
         .processes
         .iter()
-        .map(|p| row(&p.name, p.cpu, p.gpu, p.mem, p.mem, most_memory))
+        .map(|p| row(&p.name, p.count, p.cpu, p.gpu, p.mem, p.mem, most_memory))
         .collect();
     (by_cpu, by_gpu, by_memory)
 }
@@ -835,15 +895,19 @@ fn percent(value: f64) -> String {
     }
 }
 
-/// "3.60 GHz · 16 cores", without the speed where the processor doesn't
-/// report one.
-fn cpu_detail(mhz: f64, cores: u32) -> String {
+/// "3.60 GHz · 8C/16T" or "3.60 GHz · 16 cores", without the speed where the
+/// processor doesn't report one.
+fn cpu_detail(mhz: f64, cores: u32, physical_cores: Option<u32>) -> String {
+    let core_part = match physical_cores {
+        Some(phys) if phys > 0 && phys < cores => format!("{phys}C/{cores}T"),
+        _ => format!("{cores} cores"),
+    };
     if mhz <= 0.0 || !mhz.is_finite() {
-        format!("{cores} cores")
+        core_part
     } else if mhz >= 1000.0 {
-        format!("{:.2} GHz · {cores} cores", mhz / 1000.0)
+        format!("{:.2} GHz · {core_part}", mhz / 1000.0)
     } else {
-        format!("{mhz:.0} MHz · {cores} cores")
+        format!("{mhz:.0} MHz · {core_part}")
     }
 }
 
@@ -857,9 +921,14 @@ fn gpu_model(name: &str) -> &str {
         .unwrap_or(name)
 }
 
-/// What memory is fitted, as much as is known: "DDR4 · Corsair".
-fn memory_name(kind: &str, manufacturer: &str) -> String {
-    [kind, manufacturer]
+/// What memory is fitted, as much as is known: "DDR5-6000 · Corsair" or
+/// "DDR4 · Corsair".
+fn memory_name(kind: &str, manufacturer: &str, speed_mts: Option<u32>) -> String {
+    let kind_part = match speed_mts {
+        Some(mts) if mts > 0 && !kind.is_empty() => format!("{kind}-{mts}"),
+        _ => kind.to_string(),
+    };
+    [kind_part.as_str(), manufacturer]
         .into_iter()
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
@@ -1138,9 +1207,10 @@ mod tests {
 
     #[test]
     fn cpu_detail_leaves_out_an_unknown_speed() {
-        assert_eq!(cpu_detail(2100.0, 4), "2.10 GHz · 4 cores");
-        assert_eq!(cpu_detail(800.0, 2), "800 MHz · 2 cores");
-        assert_eq!(cpu_detail(0.0, 16), "16 cores");
+        assert_eq!(cpu_detail(2100.0, 4, None), "2.10 GHz · 4 cores");
+        assert_eq!(cpu_detail(3600.0, 16, Some(8)), "3.60 GHz · 8C/16T");
+        assert_eq!(cpu_detail(800.0, 2, Some(2)), "800 MHz · 2 cores");
+        assert_eq!(cpu_detail(0.0, 16, None), "16 cores");
     }
 
     #[test]
@@ -1160,6 +1230,7 @@ mod tests {
                 cpu: 200.0,
                 mem: 455.0,
                 gpu: Some(41.26),
+                count: None,
             },
             ProcessCpu {
                 pid: 2,
@@ -1168,6 +1239,7 @@ mod tests {
                 cpu: 0.0,
                 mem: 7.0,
                 gpu: None,
+                count: None,
             },
         ];
         snapshot.processes = vec![Process {
@@ -1177,6 +1249,7 @@ mod tests {
             mem: 455.0,
             cpu: 200.0,
             gpu: Some(41.26),
+            count: None,
         }];
         snapshot
     }
@@ -1191,6 +1264,7 @@ mod tests {
             mem: 455.0,
             cpu,
             gpu: Some(gpu),
+            count: None,
         };
         snapshot.processes_by_gpu = vec![
             process("game", 40.0, 82.5),
@@ -1252,9 +1326,13 @@ mod tests {
         assert_eq!(gpu_model("AMD Radeon RX 6800 XT"), "Radeon RX 6800 XT");
         assert_eq!(gpu_model("Intel UHD Graphics 750"), "UHD Graphics 750");
         assert_eq!(gpu_model("Graphics card"), "Graphics card");
-        assert_eq!(memory_name("DDR4", "Corsair"), "DDR4 · Corsair");
-        assert_eq!(memory_name("DDR5", ""), "DDR5");
-        assert_eq!(memory_name("", ""), "");
+        assert_eq!(memory_name("DDR4", "Corsair", None), "DDR4 · Corsair");
+        assert_eq!(
+            memory_name("DDR5", "G.Skill", Some(6000)),
+            "DDR5-6000 · G.Skill"
+        );
+        assert_eq!(memory_name("DDR5", "", None), "DDR5");
+        assert_eq!(memory_name("", "", None), "");
     }
 
     #[test]
@@ -1492,6 +1570,7 @@ mod tests {
             cpu: f64::NAN,
             mem: f64::INFINITY,
             gpu: Some(f64::NAN),
+            count: Some(3),
         });
         snapshot.processes_by_gpu.push(Process {
             pid: 2,
@@ -1500,8 +1579,10 @@ mod tests {
             cpu: 40.0,
             mem: 512.0,
             gpu: Some(64.2),
+            count: None,
         });
         let (by_cpu, by_gpu, _) = process_rows(&snapshot);
+        assert_eq!(by_cpu[0].name, "GLITCH (3)");
         assert_eq!(by_cpu[0].cpu, "");
         assert_eq!(by_cpu[0].gpu, "");
         assert_eq!(by_cpu[0].mem, "–");
@@ -1525,6 +1606,7 @@ mod tests {
                 write_bytes_per_sec: 500,
                 read_iops: 1,
                 write_iops: 1,
+                ..DiskIo::default()
             }),
             ..DiskInfo::default()
         });

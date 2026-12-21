@@ -432,4 +432,40 @@ describe("SettingsView", () => {
 
     wrapper.unmount();
   });
+
+  it("mutes and resumes alerts from the Alerts panel", async () => {
+    let currentStatus: ControlStatus = { ...mockStatus };
+    fetchMock.mockImplementation((url: string, init?: RequestInit) => {
+      if (url.endsWith("/control/status")) return jsonResponse(currentStatus);
+      if (url.endsWith("/control/settings")) return jsonResponse(mockSettings());
+      if (url.includes("/control/logs")) return jsonResponse({ lines: [], newest: 0 });
+      if (url.endsWith("/control/alerts/snooze") && init?.method === "POST") {
+        const body = JSON.parse(String(init.body));
+        currentStatus = {
+          ...mockStatus,
+          alerts_snoozed_until_ms: body.minutes > 0 ? Date.now() + body.minutes * 60_000 : null,
+        };
+        return jsonResponse(currentStatus);
+      }
+      return jsonResponse({}, 404);
+    });
+
+    const wrapper = mountSettings();
+    await settle();
+
+    const muteBtn = wrapper.findAll("button").find((b) => b.text().includes("Mute 30 min"))!;
+    await muteBtn.trigger("click");
+    await settle();
+
+    expect(wrapper.text()).toContain("Muted");
+    expect(wrapper.text()).toContain("30 min");
+
+    const resumeBtn = wrapper.findAll("button").find((b) => b.text().includes("Resume alerts"))!;
+    await resumeBtn.trigger("click");
+    await settle();
+
+    expect(wrapper.text()).toContain("Alerts resumed.");
+    expect(wrapper.findAll("button").some((b) => b.text().includes("Mute 30 min"))).toBe(true);
+    wrapper.unmount();
+  });
 });

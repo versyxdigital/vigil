@@ -165,6 +165,10 @@ export const useControlStore = defineStore("control", {
       const result = await send<{ message: string }>("/alerts/test", "POST", payload);
       return result?.message || "Test alert sent.";
     },
+    async snoozeAlerts(minutes: number): Promise<ControlStatus> {
+      this.status = await send<ControlStatus>("/alerts/snooze", "POST", { minutes });
+      return this.status;
+    },
     async refreshUpdate(): Promise<UpdateSnapshot> {
       this.update = await call<UpdateSnapshot>("/update");
       return this.update;

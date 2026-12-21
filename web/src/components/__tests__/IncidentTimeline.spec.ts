@@ -66,4 +66,20 @@ describe("IncidentTimeline", () => {
     expect(wrapper.find(".incident-summary-pill").text()).toContain("All clear");
     expect(wrapper.text()).toContain("No incidents recorded yet.");
   });
+
+  it("shows a Muted pill with remaining duration while alert snooze is active", () => {
+    const now = 1_700_000_000_000;
+    const wrapper = mount(IncidentTimeline, {
+      props: {
+        events: [],
+        activeCount: 0,
+        severity: "ok",
+        now,
+        snoozedUntilMs: now + 90 * 60_000,
+      },
+      global: { stubs: { "font-awesome-icon": true } },
+    });
+
+    expect(wrapper.text()).toContain("Muted · 1h 30m");
+  });
 });

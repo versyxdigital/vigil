@@ -1,4 +1,5 @@
 pub mod battery;
+pub mod cgroup;
 pub mod cpu;
 pub mod disk;
 pub mod gpu;

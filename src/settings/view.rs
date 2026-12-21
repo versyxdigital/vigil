@@ -76,12 +76,22 @@ pub enum Request {
     Job(Job),
     /// Have the compact window follow the readings live, or stop.
     Live(bool),
+    /// Toggle click-through pass-through on the horizontal HUD strip.
+    HudClickThrough(bool),
+    /// Toggle which optional segments appear on the horizontal HUD strip.
+    HudItems {
+        temps: bool,
+        net: bool,
+        disk: bool,
+    },
     /// Add or remove Vigil from the Windows sign-in ``Run`` key.
     StartWithWindows(bool),
     /// Enable or disable the opt-in 8-step CPU/RAM tray meter icon.
     TrayMeter(bool),
     /// Register or clear the global show/hide hotkey chord.
     Hotkey(String),
+    /// Mute or resume outbound alert notifications for the given minutes (0 = resume).
+    SnoozeAlerts(u32),
     /// Copy a privacy-safe Markdown diagnostics summary to the clipboard.
     CopyDiagnostics,
     /// Self-updater requests.
@@ -355,6 +365,15 @@ impl View {
         self.ui.global::<Form>().set_live(live);
     }
 
+    /// Shows the horizontal HUD strip display and click-through preferences.
+    pub fn show_hud_prefs(&self, click_through: bool, temps: bool, net: bool, disk: bool) {
+        let form = self.ui.global::<Form>();
+        form.set_hud_click_through(click_through);
+        form.set_hud_show_temps(temps);
+        form.set_hud_show_net(net);
+        form.set_hud_show_disk(disk);
+    }
+
     /// Shows the Windows desktop & tray preferences (startup, tray meter, hotkey).
     pub fn show_desktop(
         &self,
@@ -625,6 +644,9 @@ impl Inner {
         form.set_footprint(form::footprint(&status.footprint).into());
         form.set_settings_path(status.paths.settings.as_str().into());
         form.set_log_path(status.paths.log.as_str().into());
+        let snooze_label = format_snooze_remaining(status.alerts_snoozed_until_ms);
+        form.set_alerts_snoozed(snooze_label.is_some());
+        form.set_alerts_snooze_label(snooze_label.unwrap_or_default().into());
     }
 
     /// Shows the settings that are changed with one press and have no
@@ -990,6 +1012,57 @@ fn listen(ui: &SettingsWindow, inner: &Rc<Inner>) {
             }
         }
     });
+    form.on_set_hud_click_through({
+        let (ui, inner) = (ui.as_weak(), inner.clone());
+        move |on| {
+            if let Some(ui) = ui.upgrade() {
+                ui.global::<Form>().set_hud_click_through(on);
+                (inner.send)(Request::HudClickThrough(on));
+            }
+        }
+    });
+    form.on_set_hud_show_temps({
+        let (ui, inner) = (ui.as_weak(), inner.clone());
+        move |temps| {
+            if let Some(ui) = ui.upgrade() {
+                let form = ui.global::<Form>();
+                form.set_hud_show_temps(temps);
+                (inner.send)(Request::HudItems {
+                    temps,
+                    net: form.get_hud_show_net(),
+                    disk: form.get_hud_show_disk(),
+                });
+            }
+        }
+    });
+    form.on_set_hud_show_net({
+        let (ui, inner) = (ui.as_weak(), inner.clone());
+        move |net| {
+            if let Some(ui) = ui.upgrade() {
+                let form = ui.global::<Form>();
+                form.set_hud_show_net(net);
+                (inner.send)(Request::HudItems {
+                    temps: form.get_hud_show_temps(),
+                    net,
+                    disk: form.get_hud_show_disk(),
+                });
+            }
+        }
+    });
+    form.on_set_hud_show_disk({
+        let (ui, inner) = (ui.as_weak(), inner.clone());
+        move |disk| {
+            if let Some(ui) = ui.upgrade() {
+                let form = ui.global::<Form>();
+                form.set_hud_show_disk(disk);
+                (inner.send)(Request::HudItems {
+                    temps: form.get_hud_show_temps(),
+                    net: form.get_hud_show_net(),
+                    disk,
+                });
+            }
+        }
+    });
     form.on_set_start_with_windows({
         let inner = inner.clone();
         move |on| (inner.send)(Request::StartWithWindows(on))
@@ -1104,6 +1177,10 @@ fn listen(ui: &SettingsWindow, inner: &Rc<Inner>) {
             inner.job(ui, Section::Alerts, "", work);
         }
     }));
+    form.on_snooze_alerts({
+        let inner = inner.clone();
+        move |minutes| (inner.send)(Request::SnoozeAlerts(minutes.max(0) as u32))
+    });
 
     form.on_open_settings_file(with(|ui, inner| {
         inner.job(ui, Section::About, "", Work::Open(OpenTarget::Settings));
@@ -1134,6 +1211,29 @@ fn listen(ui: &SettingsWindow, inner: &Rc<Inner>) {
 
     form.on_minimize(with(|_, inner| (inner.send)(Request::Minimize)));
     form.on_close(with(|_, inner| (inner.send)(Request::Close)));
+}
+
+/// Formats remaining alert snooze duration for the Alerts panel.
+fn format_snooze_remaining(until_ms: Option<u64>) -> Option<String> {
+    let until = until_ms?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis().min(u64::MAX as u128) as u64);
+    if until <= now {
+        return None;
+    }
+    let rem_mins = until.saturating_sub(now).div_ceil(60_000).max(1);
+    if rem_mins >= 60 {
+        let h = rem_mins / 60;
+        let m = rem_mins % 60;
+        if m == 0 {
+            Some(format!("Muted for {h}h"))
+        } else {
+            Some(format!("Muted for {h}h {m}m"))
+        }
+    } else {
+        Some(format!("Muted for {rem_mins} min"))
+    }
 }
 
 /// Condenses Markdown release notes into clean, readable plain text for the

@@ -1,13 +1,27 @@
 <script setup lang="ts">
+import { computed } from "vue";
 import SectionHeader from "@/components/SectionHeader.vue";
 import type { Incident } from "@/composables/useEvents";
 
-defineProps<{
+const props = defineProps<{
   events: Incident[];
   activeCount: number;
   severity: "ok" | "warning" | "critical";
   now: number;
+  snoozedUntilMs?: number | null;
 }>();
+
+const muteLabel = computed(() => {
+  const until = props.snoozedUntilMs;
+  if (!until || until <= props.now) return "";
+  const mins = Math.max(1, Math.ceil((until - props.now) / 60_000));
+  if (mins >= 60) {
+    const h = Math.floor(mins / 60);
+    const m = mins % 60;
+    return m > 0 ? `Muted · ${h}h ${m}m` : `Muted · ${h}h`;
+  }
+  return `Muted · ${mins}m`;
+});
 
 function formatRelative(startedMs: number, nowMs: number): string {
   const diffSec = Math.max(0, Math.floor((nowMs - startedMs) / 1000));
@@ -45,25 +59,31 @@ function formatProcValue(value: number): string {
       icon="fa-solid fa-bell"
     >
       <template #right>
-        <span
-          class="incident-summary-pill"
-          :class="
-            activeCount > 0
-              ? severity === 'critical'
-                ? 'pill-crit'
-                : 'pill-warn'
-              : 'pill-ok'
-          "
-        >
-          <span class="pill-dot"></span>
-          {{
-            activeCount === 0
-              ? "All clear"
-              : activeCount === 1
-                ? "1 active"
-                : `${activeCount} active`
-          }}
-        </span>
+        <div class="incident-header-pills">
+          <span v-if="muteLabel" class="incident-summary-pill pill-warn">
+            <font-awesome-icon icon="fa-solid fa-bell-slash" />
+            {{ muteLabel }}
+          </span>
+          <span
+            class="incident-summary-pill"
+            :class="
+              activeCount > 0
+                ? severity === 'critical'
+                  ? 'pill-crit'
+                  : 'pill-warn'
+                : 'pill-ok'
+            "
+          >
+            <span class="pill-dot"></span>
+            {{
+              activeCount === 0
+                ? "All clear"
+                : activeCount === 1
+                  ? "1 active"
+                  : `${activeCount} active`
+            }}
+          </span>
+        </div>
       </template>
     </SectionHeader>
     <div class="panel-body p-0">
@@ -115,6 +135,12 @@ function formatProcValue(value: number): string {
 </template>
 
 <style scoped>
+.incident-header-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  flex-wrap: wrap;
+}
 .incident-summary-pill {
   display: inline-flex;
   align-items: center;

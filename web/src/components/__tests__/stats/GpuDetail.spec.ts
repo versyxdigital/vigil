@@ -46,4 +46,16 @@ describe("GpuDetail", () => {
     await pills[1].trigger("click");
     expect(multi.emitted("select")).toEqual([[1]]);
   });
+
+  it("shows optional power and fan rows only when reported", () => {
+    expect(mount(GpuDetail, { props: { detail } }).text()).not.toContain("POWER");
+    const both = mount(GpuDetail, {
+      props: { detail: { ...detail, power_watts: 142.4, fan_rpm: 1450 } },
+    });
+    expect(both.text()).toContain("POWER / FAN142 W · 1450 RPM");
+    const fanOnly = mount(GpuDetail, {
+      props: { detail: { ...detail, fan_rpm: 1200 } },
+    });
+    expect(fanOnly.text()).toContain("FAN1200 RPM");
+  });
 });

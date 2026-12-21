@@ -30,6 +30,23 @@ const WEBHOOK_TIMEOUT: Duration = Duration::from_secs(10);
 /// Cap on concurrent outbound webhook POST tasks so a slow endpoint or zero
 /// cooldown cannot accumulate unbounded background tasks.
 const MAX_CONCURRENT_WEBHOOKS: usize = 8;
+/// Maximum alert snooze duration (24 hours).
+pub const MAX_SNOOZE_MINUTES: u32 = 1_440;
+/// Grace period after system resume from sleep/hibernate during which pending
+/// breach timers stay reset so wake spikes never trigger false sustained alerts.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+const WAKE_GRACE_MS: u64 = 15_000;
+/// Sustained slow service probe thresholds (matching dashboard slow threshold).
+const SLOW_PROBE_MS: u64 = 800;
+const SLOW_PROBE_RECOVER_MS: u64 = 700;
+const SLOW_PROBE_CONSECUTIVE: u32 = 2;
+/// Fast-fill disk warning constants (rolling ~3 min lookback, 30 s sample stride).
+const DISK_GROWTH_SAMPLE_MS: u64 = 30_000;
+const DISK_GROWTH_MIN_SPAN_MS: u64 = 60_000;
+const DISK_GROWTH_MAX_SAMPLES: usize = 6;
+const DISK_GROWTH_MIN_DROP_GIB: f64 = 0.5;
+const DISK_GROWTH_WARN_MINS: f64 = 60.0;
+const DISK_GROWTH_RECOVER_MINS: f64 = 90.0;
 
 /// Read-only archive/image filesystems whose capacity is permanently 100% and
 /// must never trigger disk-full alerts (matches compact/web disk filtering).
@@ -122,6 +139,10 @@ pub struct EventsResponse {
     pub now_ms: u64,
     pub active_count: usize,
     pub severity: &'static str,
+    /// Wall-clock Unix ms until outbound alert notifications are muted, when
+    /// snooze is active.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snoozed_until_ms: Option<u64>,
     pub events: Vec<Incident>,
 }
 
@@ -220,6 +241,18 @@ struct EngineInner {
     rules: HashMap<RuleKey, RuleState>,
     ring: VecDeque<Incident>,
     last_probe_mono_ms: Option<u64>,
+    /// Active maintenance mute expiry (monotonic and wall-clock ms).
+    snoozed_until_mono_ms: Option<u64>,
+    snoozed_until_wall_ms: Option<u64>,
+    /// Post-sleep wake grace window (monotonic ms).
+    wake_grace_until_mono_ms: Option<u64>,
+    /// Previous per-interface ``(mono_ms, drops + errors)`` for rate-of-change
+    /// network error alerts (boot-time counters never alert).
+    net_err_prev: HashMap<String, (u64, u64)>,
+    /// Consecutive slow-sweep counters keyed by ``name\0url``.
+    slow_probe_streaks: HashMap<String, u32>,
+    /// Rolling free-GiB baselines keyed by mountpoint for fast-fill alerts.
+    disk_free_baseline: HashMap<String, VecDeque<(u64, f64)>>,
 }
 
 /// Thread-safe sustained-breach alert engine and bounded incident store.
@@ -255,6 +288,12 @@ impl AlertEngine {
                 rules: HashMap::new(),
                 ring: VecDeque::with_capacity(CAPACITY),
                 last_probe_mono_ms: None,
+                snoozed_until_mono_ms: None,
+                snoozed_until_wall_ms: None,
+                wake_grace_until_mono_ms: None,
+                net_err_prev: HashMap::new(),
+                slow_probe_streaks: HashMap::new(),
+                disk_free_baseline: HashMap::new(),
             }),
             started: Instant::now(),
             level: AtomicU8::new(AlertLevel::Ok as u8),
@@ -308,6 +347,63 @@ impl AlertEngine {
     pub fn summary_counts(&self) -> (AlertLevel, usize) {
         let s = *self.state_tx.borrow();
         (s.level, s.active_count)
+    }
+
+    /// Mutes outbound desktop and webhook notifications for ``duration``
+    /// (capped at 24 hours; ``Duration::ZERO`` clears the mute). Incidents
+    /// continue recording and resolving normally in ``GET /events``.
+    pub fn snooze(&self, duration: Duration) -> Option<u64> {
+        self.snooze_at(duration, now_unix_ms(), self.now_mono_ms())
+    }
+
+    pub(crate) fn snooze_at(&self, duration: Duration, wall_ms: u64, mono_ms: u64) -> Option<u64> {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if duration.is_zero() {
+            inner.snoozed_until_mono_ms = None;
+            inner.snoozed_until_wall_ms = None;
+            return None;
+        }
+        let max_ms = u64::from(MAX_SNOOZE_MINUTES).saturating_mul(60_000);
+        let dur_ms = (duration.as_millis().min(u64::MAX as u128) as u64).min(max_ms);
+        let until_mono = mono_ms.saturating_add(dur_ms);
+        let until_wall = wall_ms.saturating_add(dur_ms);
+        inner.snoozed_until_mono_ms = Some(until_mono);
+        inner.snoozed_until_wall_ms = Some(until_wall);
+        Some(until_wall)
+    }
+
+    /// Wall-clock Unix ms when the active snooze expires, or ``None`` if not
+    /// muted (auto-clearing an expired snooze).
+    pub fn snoozed_until_ms(&self) -> Option<u64> {
+        let now_mono = self.now_mono_ms();
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.active_snooze_wall_ms(now_mono)
+    }
+
+    /// Whether outbound notifications are currently muted by snooze.
+    pub fn is_snoozed(&self) -> bool {
+        self.snoozed_until_ms().is_some()
+    }
+
+    /// Called when the host wakes from sleep/hibernate: clears pending
+    /// non-active breach timers and rate baselines for a short grace window so
+    /// wake-up spikes never trigger false sustained alerts.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn note_system_resume(&self) {
+        self.note_system_resume_at(self.now_mono_ms());
+    }
+
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    pub(crate) fn note_system_resume_at(&self, mono_ms: u64) {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.wake_grace_until_mono_ms = Some(mono_ms.saturating_add(WAKE_GRACE_MS));
+        for rule in inner.rules.values_mut() {
+            if rule.active_incident_id.is_none() {
+                rule.breach_since_mono_ms = None;
+            }
+        }
+        inner.net_err_prev.clear();
+        inner.disk_free_baseline.clear();
     }
 
     /// Whether background probe alert checks should run now: alerts must be
@@ -373,10 +469,20 @@ impl AlertEngine {
             if !inner.config.alerts.enabled {
                 return (Vec::new(), inner.config.alerts.clone());
             }
+            if inner
+                .wake_grace_until_mono_ms
+                .is_some_and(|until| mono_ms < until)
+            {
+                // During the post-sleep wake grace window, skip snapshot
+                // evaluations so brief resume bursts never open false alerts.
+                let settings = inner.config.alerts.clone();
+                return (Vec::new(), settings);
+            }
+            inner.wake_grace_until_mono_ms = None;
             let usage = inner.config.usage;
             let temp = inner.config.temp;
             let mut notifications = Vec::new();
-            let mut seen_keys = Vec::with_capacity(12);
+            let mut seen_keys = Vec::with_capacity(16);
 
             // CPU utilisation & temperature.
             seen_keys.push(RuleKey {
@@ -512,9 +618,132 @@ impl AlertEngine {
                 &mut notifications,
             );
 
-            // Disk capacity & temperature per real writable volume (filtering
-            // Linux loop/squashfs/iso9660/zero-size/duplicate-device mounts).
+            // Swap thrashing (zero extra syscalls: already in ``Snapshot::mem``).
+            if snapshot.mem.swap_total.is_finite() && snapshot.mem.swap_total > 0.0 {
+                seen_keys.push(RuleKey {
+                    metric: "swap",
+                    target: String::new(),
+                });
+                inner.eval_numeric(
+                    RuleEval {
+                        metric: "swap",
+                        target: "",
+                        label: "Swap usage",
+                        value: snapshot.mem.swap_percent,
+                        warning: 80.0,
+                        critical: 95.0,
+                        hysteresis: UTIL_HYSTERESIS,
+                        unit: "%",
+                        wall_ms,
+                        mono_ms,
+                    },
+                    || top_mem_processes(snapshot),
+                    &mut notifications,
+                );
+            }
+
+            // Low battery while discharging on battery power (<= 20% warning,
+            // <= 10% critical; recovers on AC or >= 25%).
+            if let Some(bat) = &snapshot.battery
+                && bat.percent.is_finite()
+            {
+                seen_keys.push(RuleKey {
+                    metric: "battery",
+                    target: String::new(),
+                });
+                inner.eval_low_battery(bat, wall_ms, mono_ms, &mut notifications);
+            }
+
+            // Linux PSI stall pressure (CPU some, Memory full, I/O full).
+            if let Some(psi) = &snapshot.pressure {
+                let psi_rules: [(&str, &str, f64, bool); 3] = [
+                    ("CPU", "CPU stall pressure", psi.cpu_some_avg10, true),
+                    ("Memory", "Memory stall pressure", psi.mem_full_avg10, false),
+                    ("I/O", "I/O stall pressure", psi.io_full_avg10, false),
+                ];
+                for (target, label, val, use_cpu_procs) in psi_rules {
+                    seen_keys.push(RuleKey {
+                        metric: "pressure",
+                        target: target.into(),
+                    });
+                    let capture = || {
+                        if use_cpu_procs {
+                            top_cpu_processes(snapshot)
+                        } else if target == "Memory" {
+                            top_mem_processes(snapshot)
+                        } else {
+                            Vec::new()
+                        }
+                    };
+                    inner.eval_numeric(
+                        RuleEval {
+                            metric: "pressure",
+                            target,
+                            label,
+                            value: val,
+                            warning: 25.0,
+                            critical: 50.0,
+                            hysteresis: UTIL_HYSTERESIS,
+                            unit: "%",
+                            wall_ms,
+                            mono_ms,
+                        },
+                        capture,
+                        &mut notifications,
+                    );
+                }
+            }
+
+            // Network drop / error bursts (delta rate per second so historical
+            // counters since boot never trigger false alerts).
+            let mut seen_ifaces: HashSet<&str> = HashSet::new();
+            for iface in &snapshot.network_interfaces {
+                seen_ifaces.insert(iface.name.as_str());
+                let total = iface
+                    .dropin
+                    .saturating_add(iface.dropout)
+                    .saturating_add(iface.error_in)
+                    .saturating_add(iface.error_out);
+                let prev = inner
+                    .net_err_prev
+                    .insert(iface.name.clone(), (mono_ms, total));
+                if let Some((prev_mono, prev_total)) = prev
+                    && mono_ms > prev_mono
+                    && total >= prev_total
+                {
+                    let elapsed_s = (mono_ms - prev_mono) as f64 / 1000.0;
+                    let rate = (total - prev_total) as f64 / elapsed_s;
+                    seen_keys.push(RuleKey {
+                        metric: "net_errors",
+                        target: iface.name.clone(),
+                    });
+                    inner.eval_numeric(
+                        RuleEval {
+                            metric: "net_errors",
+                            target: &iface.name,
+                            label: "Network drops/errors",
+                            value: rate,
+                            warning: 5.0,
+                            critical: 25.0,
+                            hysteresis: 2.0,
+                            unit: "/s",
+                            wall_ms,
+                            mono_ms,
+                        },
+                        Vec::new,
+                        &mut notifications,
+                    );
+                }
+            }
+            inner
+                .net_err_prev
+                .retain(|name, _| seen_ifaces.contains(name.as_str()));
+
+            // Disk capacity, temperature & fast-fill projection per real
+            // writable volume (filtering Linux loop/squashfs/iso9660/zero-size/
+            // duplicate-device mounts).
             if snapshot.disks.is_empty() {
+                inner.disk_free_baseline.clear();
                 if snapshot.disk.total.is_finite() && snapshot.disk.total > 0.0 {
                     seen_keys.push(RuleKey {
                         metric: "disk",
@@ -538,7 +767,13 @@ impl AlertEngine {
                     );
                 }
             } else {
-                for disk in alertable_disks(&snapshot.disks) {
+                let alertable = alertable_disks(&snapshot.disks);
+                let seen_mounts: HashSet<&str> =
+                    alertable.iter().map(|d| d.mountpoint.as_str()).collect();
+                inner
+                    .disk_free_baseline
+                    .retain(|m, _| seen_mounts.contains(m.as_str()));
+                for disk in alertable {
                     seen_keys.push(RuleKey {
                         metric: "disk",
                         target: disk.mountpoint.clone(),
@@ -581,6 +816,11 @@ impl AlertEngine {
                             &mut notifications,
                         );
                     }
+                    seen_keys.push(RuleKey {
+                        metric: "disk_growth",
+                        target: disk.mountpoint.clone(),
+                    });
+                    inner.eval_disk_growth(disk, wall_ms, mono_ms, &mut notifications);
                 }
             }
 
@@ -588,7 +828,7 @@ impl AlertEngine {
             // disappeared (e.g. sleeping dGPU or unmounted drive), emitting a
             // recovery notice when appropriate while preserving cooldown state.
             inner.handle_unseen(
-                |k| !matches!(k.metric, "probe" | "probe_tls"),
+                |k| !matches!(k.metric, "probe" | "probe_tls" | "probe_slow"),
                 &seen_keys,
                 wall_ms,
                 mono_ms,
@@ -617,14 +857,18 @@ impl AlertEngine {
                 return (Vec::new(), inner.config.alerts.clone());
             }
             let cooldown_ms = inner.config.alerts.cooldown_seconds.saturating_mul(1000);
+            let snoozed = inner.is_snoozed_at(mono_ms);
             let mut notifications = Vec::new();
-            let mut seen_keys = Vec::with_capacity(probes.len());
+            let mut seen_keys = Vec::with_capacity(probes.len() * 3);
+            let mut seen_probe_targets: HashSet<String> = HashSet::with_capacity(probes.len());
 
             for probe in probes {
                 // Key by (name, url) so duplicate probe labels never flap.
+                let probe_target = format!("{}\0{}", probe.name, probe.url);
+                seen_probe_targets.insert(probe_target.clone());
                 let key = RuleKey {
                     metric: "probe",
-                    target: format!("{}\0{}", probe.name, probe.url),
+                    target: probe_target.clone(),
                 };
                 seen_keys.push(key.clone());
 
@@ -659,9 +903,10 @@ impl AlertEngine {
                         };
                         let should_notify = {
                             let rule = inner.rules.entry(key).or_default();
-                            let notify = rule
-                                .last_notified_mono_ms
-                                .is_none_or(|t| mono_ms.saturating_sub(t) >= cooldown_ms);
+                            let notify = !snoozed
+                                && rule
+                                    .last_notified_mono_ms
+                                    .is_none_or(|t| mono_ms.saturating_sub(t) >= cooldown_ms);
                             rule.active_incident_id = Some(id);
                             rule.active_severity = Some(AlertSeverity::Critical);
                             rule.notified_active = notify;
@@ -698,7 +943,7 @@ impl AlertEngine {
                         incident.active = false;
                         incident.resolved_ms = Some(wall_ms.max(incident.started_ms));
                     }
-                    if was_notified {
+                    if was_notified && !snoozed {
                         notifications.push(AlertNotification {
                             kind: NotificationKind::Resolved,
                             title: format!("{} recovered", probe.name),
@@ -758,23 +1003,28 @@ impl AlertEngine {
                             }
                             if sev == AlertSeverity::Critical && prev_sev == AlertSeverity::Warning
                             {
+                                let notify = !snoozed;
                                 if let Some(rule) = inner.rules.get_mut(&tls_key) {
                                     rule.active_severity = Some(AlertSeverity::Critical);
-                                    rule.notified_active = true;
-                                    rule.last_notified_mono_ms = Some(mono_ms);
+                                    if notify {
+                                        rule.notified_active = true;
+                                        rule.last_notified_mono_ms = Some(mono_ms);
+                                    }
                                 }
-                                notifications.push(AlertNotification {
-                                    kind: NotificationKind::Critical,
-                                    title: format!("TLS certificate critical: {}", probe.name),
-                                    body: message,
-                                    metric: "probe_tls".into(),
-                                    target: probe.name.clone(),
-                                    value: days as f64,
-                                    threshold,
-                                    unit: "d".into(),
-                                    top_processes: Vec::new(),
-                                    timestamp_ms: wall_ms,
-                                });
+                                if notify {
+                                    notifications.push(AlertNotification {
+                                        kind: NotificationKind::Critical,
+                                        title: format!("TLS certificate critical: {}", probe.name),
+                                        body: message,
+                                        metric: "probe_tls".into(),
+                                        target: probe.name.clone(),
+                                        value: days as f64,
+                                        threshold,
+                                        unit: "d".into(),
+                                        top_processes: Vec::new(),
+                                        timestamp_ms: wall_ms,
+                                    });
+                                }
                             }
                         } else {
                             let id = inner.next_id;
@@ -795,9 +1045,10 @@ impl AlertEngine {
                             };
                             let should_notify = {
                                 let rule = inner.rules.entry(tls_key).or_default();
-                                let notify = rule
-                                    .last_notified_mono_ms
-                                    .is_none_or(|t| mono_ms.saturating_sub(t) >= cooldown_ms);
+                                let notify = !snoozed
+                                    && rule
+                                        .last_notified_mono_ms
+                                        .is_none_or(|t| mono_ms.saturating_sub(t) >= cooldown_ms);
                                 rule.active_incident_id = Some(id);
                                 rule.active_severity = Some(sev);
                                 rule.notified_active = notify;
@@ -837,7 +1088,7 @@ impl AlertEngine {
                             incident.active = false;
                             incident.resolved_ms = Some(wall_ms.max(incident.started_ms));
                         }
-                        if was_notified {
+                        if was_notified && !snoozed {
                             notifications.push(AlertNotification {
                                 kind: NotificationKind::Resolved,
                                 title: format!("TLS certificate renewed: {}", probe.name),
@@ -861,10 +1112,121 @@ impl AlertEngine {
                     // outage), rather than falsely reporting "TLS certificate cleared".
                     seen_keys.push(tls_key);
                 }
+
+                // Sustained slow service probe warning (>= 800 ms for 2
+                // consecutive sweeps; clears when < 700 ms or offline).
+                let slow_key = RuleKey {
+                    metric: "probe_slow",
+                    target: probe_target.clone(),
+                };
+                seen_keys.push(slow_key.clone());
+                if probe.ok && probe.latency_ms >= SLOW_PROBE_MS {
+                    let streak = inner.slow_probe_streaks.entry(probe_target).or_insert(0);
+                    *streak = streak.saturating_add(1);
+                    if *streak >= SLOW_PROBE_CONSECUTIVE {
+                        let message =
+                            format!("Service {} is slow ({} ms)", probe.name, probe.latency_ms);
+                        let existing_id = inner
+                            .rules
+                            .get(&slow_key)
+                            .and_then(|r| r.active_incident_id);
+                        if let Some(id) = existing_id {
+                            if let Some(incident) = inner.find_incident_mut(id) {
+                                incident.peak = incident.peak.max(probe.latency_ms as f64);
+                                incident.message = format!(
+                                    "Service {} is slow (peak {} ms)",
+                                    probe.name,
+                                    incident.peak.round() as u64
+                                );
+                            }
+                        } else {
+                            let id = inner.next_id;
+                            inner.next_id = inner.next_id.wrapping_add(1).max(1);
+                            let incident = Incident {
+                                id,
+                                metric: "probe_slow".into(),
+                                target: probe.name.clone(),
+                                severity: AlertSeverity::Warning,
+                                active: true,
+                                started_ms: wall_ms,
+                                resolved_ms: None,
+                                peak: probe.latency_ms as f64,
+                                threshold: SLOW_PROBE_MS as f64,
+                                unit: "ms".into(),
+                                message: message.clone(),
+                                top_processes: Vec::new(),
+                            };
+                            let should_notify = {
+                                let rule = inner.rules.entry(slow_key).or_default();
+                                let notify = !snoozed
+                                    && rule
+                                        .last_notified_mono_ms
+                                        .is_none_or(|t| mono_ms.saturating_sub(t) >= cooldown_ms);
+                                rule.active_incident_id = Some(id);
+                                rule.active_severity = Some(AlertSeverity::Warning);
+                                rule.notified_active = notify;
+                                rule.last_subject = format!("Slow service {}", probe.name);
+                                rule.last_display_target = probe.name.clone();
+                                if notify {
+                                    rule.last_notified_mono_ms = Some(mono_ms);
+                                }
+                                notify
+                            };
+                            if should_notify {
+                                notifications.push(AlertNotification {
+                                    kind: NotificationKind::Warning,
+                                    title: format!("{} is slow", probe.name),
+                                    body: message,
+                                    metric: "probe_slow".into(),
+                                    target: probe.name.clone(),
+                                    value: probe.latency_ms as f64,
+                                    threshold: SLOW_PROBE_MS as f64,
+                                    unit: "ms".into(),
+                                    top_processes: Vec::new(),
+                                    timestamp_ms: wall_ms,
+                                });
+                            }
+                            inner.push_incident(incident);
+                        }
+                    }
+                } else if !probe.ok || probe.latency_ms < SLOW_PROBE_RECOVER_MS {
+                    inner.slow_probe_streaks.remove(&probe_target);
+                    if let Some(rule) = inner.rules.get_mut(&slow_key)
+                        && let Some(id) = rule.active_incident_id.take()
+                    {
+                        let was_notified = rule.notified_active;
+                        rule.active_severity = None;
+                        rule.notified_active = false;
+                        if let Some(incident) = inner.find_incident_mut(id) {
+                            incident.active = false;
+                            incident.resolved_ms = Some(wall_ms.max(incident.started_ms));
+                        }
+                        if was_notified && !snoozed && probe.ok {
+                            notifications.push(AlertNotification {
+                                kind: NotificationKind::Resolved,
+                                title: format!("{} latency recovered", probe.name),
+                                body: format!(
+                                    "Service {} responded in {} ms",
+                                    probe.name, probe.latency_ms
+                                ),
+                                metric: "probe_slow".into(),
+                                target: probe.name.clone(),
+                                value: probe.latency_ms as f64,
+                                threshold: SLOW_PROBE_MS as f64,
+                                unit: "ms".into(),
+                                top_processes: Vec::new(),
+                                timestamp_ms: wall_ms,
+                            });
+                        }
+                    }
+                }
             }
+            inner
+                .slow_probe_streaks
+                .retain(|target, _| seen_probe_targets.contains(target));
 
             inner.handle_unseen(
-                |k| matches!(k.metric, "probe" | "probe_tls"),
+                |k| matches!(k.metric, "probe" | "probe_tls" | "probe_slow"),
                 &seen_keys,
                 wall_ms,
                 mono_ms,
@@ -883,13 +1245,16 @@ impl AlertEngine {
     /// current active count, worst severity, and collector wall clock.
     pub fn response(&self, limit: usize) -> EventsResponse {
         let limit = limit.clamp(1, CAPACITY);
-        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let now_mono = self.now_mono_ms();
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let snoozed_until_ms = inner.active_snooze_wall_ms(now_mono);
         let summary = inner.summary();
         let events = inner.ring.iter().rev().take(limit).cloned().collect();
         EventsResponse {
             now_ms: now_unix_ms(),
             active_count: summary.active_count,
             severity: summary.level.as_str(),
+            snoozed_until_ms,
             events,
         }
     }
@@ -1080,6 +1445,22 @@ struct RuleEval<'a> {
 }
 
 impl EngineInner {
+    fn is_snoozed_at(&mut self, mono_ms: u64) -> bool {
+        self.active_snooze_wall_ms(mono_ms).is_some()
+    }
+
+    fn active_snooze_wall_ms(&mut self, mono_ms: u64) -> Option<u64> {
+        match self.snoozed_until_mono_ms {
+            Some(until) if mono_ms < until => self.snoozed_until_wall_ms,
+            Some(_) => {
+                self.snoozed_until_mono_ms = None;
+                self.snoozed_until_wall_ms = None;
+                None
+            }
+            None => None,
+        }
+    }
+
     fn summary(&self) -> AlertStateSummary {
         let mut active_count = 0usize;
         let mut level = AlertLevel::Ok;
@@ -1153,7 +1534,7 @@ impl EngineInner {
                 } else {
                     0.0
                 };
-                if was_notified && !subject.is_empty() {
+                if was_notified && !subject.is_empty() && !self.is_snoozed_at(mono_ms) {
                     notifications.push(AlertNotification {
                         kind: NotificationKind::Resolved,
                         title: format!("{subject} cleared"),
@@ -1210,6 +1591,7 @@ impl EngineInner {
         }
         let sustain_ms = self.config.alerts.sustain_seconds.saturating_mul(1000);
         let cooldown_ms = self.config.alerts.cooldown_seconds.saturating_mul(1000);
+        let snoozed = self.is_snoozed_at(eval.mono_ms);
         // Clamp hysteresis so small user-configured warning thresholds still
         // have a reachable positive recovery value.
         let recovery_floor = eval.warning - eval.hysteresis.min(eval.warning * 0.5);
@@ -1243,19 +1625,23 @@ impl EngineInner {
                     let escalated = rule.active_severity == Some(AlertSeverity::Warning)
                         && severity == AlertSeverity::Critical;
                     if escalated {
+                        let notify = !snoozed;
                         rule.active_severity = Some(AlertSeverity::Critical);
-                        rule.notified_active = true;
-                        rule.last_notified_mono_ms = Some(eval.mono_ms);
-                        (RuleAction::Escalate, Some(id))
+                        if notify {
+                            rule.notified_active = true;
+                            rule.last_notified_mono_ms = Some(eval.mono_ms);
+                        }
+                        (RuleAction::Escalate { notify }, Some(id))
                     } else {
                         (RuleAction::UpdatePeak, Some(id))
                     }
                 } else if eval.mono_ms.saturating_sub(since) >= sustain_ms {
                     let id = self.next_id;
                     self.next_id = self.next_id.wrapping_add(1).max(1);
-                    let notify = rule
-                        .last_notified_mono_ms
-                        .is_none_or(|t| eval.mono_ms.saturating_sub(t) >= cooldown_ms);
+                    let notify = !snoozed
+                        && rule
+                            .last_notified_mono_ms
+                            .is_none_or(|t| eval.mono_ms.saturating_sub(t) >= cooldown_ms);
                     rule.active_incident_id = Some(id);
                     rule.active_severity = Some(severity);
                     rule.notified_active = notify;
@@ -1303,7 +1689,7 @@ impl EngineInner {
                         });
                     }
                 }
-                (RuleAction::Escalate, Some(id)) => {
+                (RuleAction::Escalate { notify }, Some(id)) => {
                     let (message, procs, peak) = if let Some(incident) = self.find_incident_mut(id)
                     {
                         incident.severity = AlertSeverity::Critical;
@@ -1328,18 +1714,20 @@ impl EngineInner {
                         );
                         (msg, Vec::new(), current_val)
                     };
-                    notifications.push(AlertNotification {
-                        kind: NotificationKind::Critical,
-                        title: format!("{subject} critical"),
-                        body: with_processes(&message, &procs),
-                        metric: eval.metric.into(),
-                        target: eval.target.into(),
-                        value: peak,
-                        threshold,
-                        unit: eval.unit.into(),
-                        top_processes: procs,
-                        timestamp_ms: eval.wall_ms,
-                    });
+                    if notify {
+                        notifications.push(AlertNotification {
+                            kind: NotificationKind::Critical,
+                            title: format!("{subject} critical"),
+                            body: with_processes(&message, &procs),
+                            metric: eval.metric.into(),
+                            target: eval.target.into(),
+                            value: peak,
+                            threshold,
+                            unit: eval.unit.into(),
+                            top_processes: procs,
+                            timestamp_ms: eval.wall_ms,
+                        });
+                    }
                 }
                 (RuleAction::UpdatePeak, Some(id)) => {
                     if let Some(incident) = self.find_incident_mut(id)
@@ -1378,7 +1766,7 @@ impl EngineInner {
                 } else {
                     eval.warning
                 };
-                if was_notified {
+                if was_notified && !snoozed {
                     let subject = format_subject(eval.label, eval.target);
                     let current_val = round1(eval.value);
                     notifications.push(AlertNotification {
@@ -1410,12 +1798,360 @@ impl EngineInner {
             }
         }
     }
+
+    /// Low-battery descending rule: <= 20% warning, <= 10% critical while
+    /// discharging off AC; recovers on AC power or >= 25% charge.
+    fn eval_low_battery(
+        &mut self,
+        bat: &crate::snapshot::Battery,
+        wall_ms: u64,
+        mono_ms: u64,
+        notifications: &mut Vec<AlertNotification>,
+    ) {
+        const WARN_PCT: f64 = 20.0;
+        const CRIT_PCT: f64 = 10.0;
+        const RECOVER_PCT: f64 = 25.0;
+
+        let key = RuleKey {
+            metric: "battery",
+            target: String::new(),
+        };
+        let sustain_ms = self.config.alerts.sustain_seconds.saturating_mul(1000);
+        let cooldown_ms = self.config.alerts.cooldown_seconds.saturating_mul(1000);
+        let snoozed = self.is_snoozed_at(mono_ms);
+        let discharging = !bat.ac_plugged && bat.state.eq_ignore_ascii_case("discharging");
+        let pct = round1(bat.percent.clamp(0.0, 100.0));
+
+        let band = if !discharging {
+            None
+        } else if pct <= CRIT_PCT {
+            Some((AlertSeverity::Critical, CRIT_PCT))
+        } else if pct <= WARN_PCT {
+            Some((AlertSeverity::Warning, WARN_PCT))
+        } else {
+            None
+        };
+
+        if let Some((severity, threshold)) = band {
+            let (action, incident_id) = {
+                let rule = self.rules.entry(key).or_default();
+                let since = *rule.breach_since_mono_ms.get_or_insert(mono_ms);
+                rule.last_subject = "Battery charge".into();
+                rule.last_display_target.clear();
+                if let Some(id) = rule.active_incident_id {
+                    let escalated = rule.active_severity == Some(AlertSeverity::Warning)
+                        && severity == AlertSeverity::Critical;
+                    if escalated {
+                        let notify = !snoozed;
+                        rule.active_severity = Some(AlertSeverity::Critical);
+                        if notify {
+                            rule.notified_active = true;
+                            rule.last_notified_mono_ms = Some(mono_ms);
+                        }
+                        (RuleAction::Escalate { notify }, Some(id))
+                    } else {
+                        (RuleAction::UpdatePeak, Some(id))
+                    }
+                } else if mono_ms.saturating_sub(since) >= sustain_ms {
+                    let id = self.next_id;
+                    self.next_id = self.next_id.wrapping_add(1).max(1);
+                    let notify = !snoozed
+                        && rule
+                            .last_notified_mono_ms
+                            .is_none_or(|t| mono_ms.saturating_sub(t) >= cooldown_ms);
+                    rule.active_incident_id = Some(id);
+                    rule.active_severity = Some(severity);
+                    rule.notified_active = notify;
+                    if notify {
+                        rule.last_notified_mono_ms = Some(mono_ms);
+                    }
+                    (RuleAction::Open { notify }, Some(id))
+                } else {
+                    (RuleAction::Pending, None)
+                }
+            };
+            let msg = format!(
+                "Battery low at {}% (below {}%)",
+                format_number(pct),
+                format_number(threshold)
+            );
+            match (action, incident_id) {
+                (RuleAction::Open { notify }, Some(id)) => {
+                    self.push_incident(Incident {
+                        id,
+                        metric: "battery".into(),
+                        target: String::new(),
+                        severity,
+                        active: true,
+                        started_ms: wall_ms,
+                        resolved_ms: None,
+                        peak: pct,
+                        threshold,
+                        unit: "%".into(),
+                        message: msg.clone(),
+                        top_processes: Vec::new(),
+                    });
+                    if notify {
+                        notifications.push(AlertNotification {
+                            kind: severity_kind(severity),
+                            title: format!("Battery {}", severity.as_str()),
+                            body: msg,
+                            metric: "battery".into(),
+                            target: String::new(),
+                            value: pct,
+                            threshold,
+                            unit: "%".into(),
+                            top_processes: Vec::new(),
+                            timestamp_ms: wall_ms,
+                        });
+                    }
+                }
+                (RuleAction::Escalate { notify }, Some(id)) => {
+                    if let Some(incident) = self.find_incident_mut(id) {
+                        incident.severity = AlertSeverity::Critical;
+                        incident.threshold = threshold;
+                        incident.peak = incident.peak.min(pct);
+                        incident.message = msg.clone();
+                    }
+                    if notify {
+                        notifications.push(AlertNotification {
+                            kind: NotificationKind::Critical,
+                            title: "Battery critical".into(),
+                            body: msg,
+                            metric: "battery".into(),
+                            target: String::new(),
+                            value: pct,
+                            threshold,
+                            unit: "%".into(),
+                            top_processes: Vec::new(),
+                            timestamp_ms: wall_ms,
+                        });
+                    }
+                }
+                (RuleAction::UpdatePeak, Some(id)) => {
+                    if let Some(incident) = self.find_incident_mut(id)
+                        && pct < incident.peak
+                    {
+                        incident.peak = pct;
+                        incident.message = msg;
+                    }
+                }
+                _ => {}
+            }
+        } else if !discharging || pct >= RECOVER_PCT {
+            let resolved = if let Some(rule) = self.rules.get_mut(&key) {
+                rule.breach_since_mono_ms = None;
+                let id = rule.active_incident_id.take();
+                let notified = rule.notified_active;
+                rule.active_severity = None;
+                rule.notified_active = false;
+                id.map(|id| (id, notified))
+            } else {
+                None
+            };
+            if let Some((id, was_notified)) = resolved {
+                if let Some(incident) = self.find_incident_mut(id) {
+                    incident.active = false;
+                    incident.resolved_ms = Some(wall_ms.max(incident.started_ms));
+                }
+                if was_notified && !snoozed {
+                    let body = if bat.ac_plugged {
+                        format!("AC power connected (battery at {}%)", format_number(pct))
+                    } else {
+                        format!("Battery charge recovered ({}%)", format_number(pct))
+                    };
+                    notifications.push(AlertNotification {
+                        kind: NotificationKind::Resolved,
+                        title: "Battery recovered".into(),
+                        body,
+                        metric: "battery".into(),
+                        target: String::new(),
+                        value: pct,
+                        threshold: WARN_PCT,
+                        unit: "%".into(),
+                        top_processes: Vec::new(),
+                        timestamp_ms: wall_ms,
+                    });
+                }
+            }
+        } else if let Some(rule) = self.rules.get_mut(&key)
+            && rule.active_incident_id.is_none()
+        {
+            rule.breach_since_mono_ms = None;
+        }
+    }
+
+    /// Fast-fill disk warning: tracks rolling free GiB per mountpoint and emits
+    /// a warning when a volume >= 70% full is losing space fast enough to fill
+    /// within ~60 minutes.
+    fn eval_disk_growth(
+        &mut self,
+        disk: &DiskInfo,
+        wall_ms: u64,
+        mono_ms: u64,
+        notifications: &mut Vec<AlertNotification>,
+    ) {
+        if !disk.free.is_finite() || !disk.percent.is_finite() {
+            return;
+        }
+        let samples = self
+            .disk_free_baseline
+            .entry(disk.mountpoint.clone())
+            .or_default();
+        let should_push = samples
+            .back()
+            .is_none_or(|&(ts, _)| mono_ms.saturating_sub(ts) >= DISK_GROWTH_SAMPLE_MS);
+        if should_push {
+            if samples.len() >= DISK_GROWTH_MAX_SAMPLES {
+                samples.pop_front();
+            }
+            samples.push_back((mono_ms, disk.free));
+        }
+
+        let projected_mins = samples.front().and_then(|&(old_mono, old_free)| {
+            let span_ms = mono_ms.saturating_sub(old_mono);
+            if span_ms < DISK_GROWTH_MIN_SPAN_MS || disk.free <= 0.0 {
+                return None;
+            }
+            let dropped = old_free - disk.free;
+            if dropped < DISK_GROWTH_MIN_DROP_GIB {
+                return None;
+            }
+            let rate_per_min = dropped / (span_ms as f64 / 60_000.0);
+            (rate_per_min > 0.0).then(|| disk.free / rate_per_min)
+        });
+
+        let key = RuleKey {
+            metric: "disk_growth",
+            target: disk.mountpoint.clone(),
+        };
+        let sustain_ms = self.config.alerts.sustain_seconds.saturating_mul(1000);
+        let cooldown_ms = self.config.alerts.cooldown_seconds.saturating_mul(1000);
+        let snoozed = self.is_snoozed_at(mono_ms);
+
+        let filling_fast =
+            disk.percent >= 70.0 && projected_mins.is_some_and(|m| m <= DISK_GROWTH_WARN_MINS);
+        let recovered =
+            disk.percent < 65.0 || projected_mins.is_none_or(|m| m > DISK_GROWTH_RECOVER_MINS);
+
+        if filling_fast {
+            let mins = round1(projected_mins.unwrap_or(0.0).max(1.0));
+            let msg = format!(
+                "Disk {} filling rapidly (~{} min to full, {:.1} GiB free)",
+                disk.mountpoint,
+                format_number(mins),
+                disk.free
+            );
+            let (action, incident_id) = {
+                let rule = self.rules.entry(key).or_default();
+                let since = *rule.breach_since_mono_ms.get_or_insert(mono_ms);
+                rule.last_subject = format!("Disk growth ({})", disk.mountpoint);
+                rule.last_display_target = disk.mountpoint.clone();
+                if let Some(id) = rule.active_incident_id {
+                    (RuleAction::UpdatePeak, Some(id))
+                } else if mono_ms.saturating_sub(since) >= sustain_ms {
+                    let id = self.next_id;
+                    self.next_id = self.next_id.wrapping_add(1).max(1);
+                    let notify = !snoozed
+                        && rule
+                            .last_notified_mono_ms
+                            .is_none_or(|t| mono_ms.saturating_sub(t) >= cooldown_ms);
+                    rule.active_incident_id = Some(id);
+                    rule.active_severity = Some(AlertSeverity::Warning);
+                    rule.notified_active = notify;
+                    if notify {
+                        rule.last_notified_mono_ms = Some(mono_ms);
+                    }
+                    (RuleAction::Open { notify }, Some(id))
+                } else {
+                    (RuleAction::Pending, None)
+                }
+            };
+            match (action, incident_id) {
+                (RuleAction::Open { notify }, Some(id)) => {
+                    self.push_incident(Incident {
+                        id,
+                        metric: "disk_growth".into(),
+                        target: disk.mountpoint.clone(),
+                        severity: AlertSeverity::Warning,
+                        active: true,
+                        started_ms: wall_ms,
+                        resolved_ms: None,
+                        peak: mins,
+                        threshold: DISK_GROWTH_WARN_MINS,
+                        unit: "m".into(),
+                        message: msg.clone(),
+                        top_processes: Vec::new(),
+                    });
+                    if notify {
+                        notifications.push(AlertNotification {
+                            kind: NotificationKind::Warning,
+                            title: format!("Disk {} filling rapidly", disk.mountpoint),
+                            body: msg,
+                            metric: "disk_growth".into(),
+                            target: disk.mountpoint.clone(),
+                            value: mins,
+                            threshold: DISK_GROWTH_WARN_MINS,
+                            unit: "m".into(),
+                            top_processes: Vec::new(),
+                            timestamp_ms: wall_ms,
+                        });
+                    }
+                }
+                (RuleAction::UpdatePeak, Some(id)) => {
+                    if let Some(incident) = self.find_incident_mut(id) {
+                        incident.peak = incident.peak.min(mins);
+                        incident.message = msg;
+                    }
+                }
+                _ => {}
+            }
+        } else if recovered {
+            let resolved = if let Some(rule) = self.rules.get_mut(&key) {
+                rule.breach_since_mono_ms = None;
+                let id = rule.active_incident_id.take();
+                let notified = rule.notified_active;
+                rule.active_severity = None;
+                rule.notified_active = false;
+                id.map(|id| (id, notified))
+            } else {
+                None
+            };
+            if let Some((id, was_notified)) = resolved {
+                if let Some(incident) = self.find_incident_mut(id) {
+                    incident.active = false;
+                    incident.resolved_ms = Some(wall_ms.max(incident.started_ms));
+                }
+                if was_notified && !snoozed {
+                    notifications.push(AlertNotification {
+                        kind: NotificationKind::Resolved,
+                        title: format!("Disk {} fill rate normalised", disk.mountpoint),
+                        body: format!(
+                            "Disk {} is no longer filling rapidly ({:.1} GiB free)",
+                            disk.mountpoint, disk.free
+                        ),
+                        metric: "disk_growth".into(),
+                        target: disk.mountpoint.clone(),
+                        value: disk.free,
+                        threshold: DISK_GROWTH_WARN_MINS,
+                        unit: "GiB".into(),
+                        top_processes: Vec::new(),
+                        timestamp_ms: wall_ms,
+                    });
+                }
+            }
+        } else if let Some(rule) = self.rules.get_mut(&key)
+            && rule.active_incident_id.is_none()
+        {
+            rule.breach_since_mono_ms = None;
+        }
+    }
 }
 
 enum RuleAction {
     Pending,
     Open { notify: bool },
-    Escalate,
+    Escalate { notify: bool },
     UpdatePeak,
 }
 
@@ -1781,6 +2517,7 @@ mod tests {
                     mem: 400.0,
                     cpu: 240.0,
                     gpu: None,
+                    count: None,
                 },
                 ProcessCpu {
                     pid: 102,
@@ -1789,6 +2526,7 @@ mod tests {
                     mem: 300.0,
                     cpu: 120.0,
                     gpu: None,
+                    count: None,
                 },
             ],
             ..Snapshot::default()
@@ -2142,6 +2880,7 @@ mod tests {
                 mem: 2048.5,
                 cpu: 5.0,
                 gpu: None,
+                count: None,
             },
             Process {
                 pid: 401,
@@ -2150,6 +2889,7 @@ mod tests {
                 mem: f64::INFINITY,
                 cpu: 2.0,
                 gpu: None,
+                count: None,
             },
         ];
         engine.evaluate_snapshot_at(&snap, 0, 0);
@@ -2252,5 +2992,249 @@ mod tests {
                 .iter()
                 .any(|e| e.active && e.metric == "probe_tls")
         );
+    }
+
+    #[test]
+    fn snooze_suppresses_notifications_while_recording_incidents_and_expires() {
+        let engine = engine_with(1, 0);
+        let until = engine.snooze_at(Duration::from_secs(60), 10_000, 1_000);
+        assert_eq!(until, Some(70_000));
+
+        // Sustained breach during snooze opens in /events, emits zero notifications.
+        engine.evaluate_snapshot_at(&snap_cpu(90.0, None), 10_000, 1_000);
+        let (notes, _) = engine.evaluate_snapshot_at(&snap_cpu(90.0, None), 12_000, 3_000);
+        assert!(notes.is_empty());
+        assert_eq!(engine.response(10).active_count, 1);
+
+        // Escalation to critical while snoozed still updates severity silently.
+        let (notes, _) = engine.evaluate_snapshot_at(&snap_cpu(98.0, None), 14_000, 5_000);
+        assert!(notes.is_empty());
+        assert_eq!(engine.level(), AlertLevel::Critical);
+
+        // Recovery after snooze expires emits no bogus recovery notice because
+        // onset/escalation was never notified.
+        let (notes, _) = engine.evaluate_snapshot_at(&snap_cpu(30.0, None), 80_000, 71_000);
+        assert!(notes.is_empty());
+        assert_eq!(engine.response(10).active_count, 0);
+
+        // New breach after snooze expiry notifies normally again.
+        engine.evaluate_snapshot_at(&snap_cpu(90.0, None), 82_000, 73_000);
+        let (notes, _) = engine.evaluate_snapshot_at(&snap_cpu(90.0, None), 84_000, 75_000);
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].kind, NotificationKind::Warning);
+
+        // Manual resume via Duration::ZERO clears active snooze immediately.
+        assert!(engine.snooze(Duration::from_secs(300)).is_some());
+        assert!(engine.is_snoozed());
+        assert!(engine.response(10).snoozed_until_ms.is_some());
+        assert_eq!(engine.snooze(Duration::ZERO), None);
+        assert!(!engine.is_snoozed());
+        assert_eq!(engine.response(10).snoozed_until_ms, None);
+    }
+
+    #[test]
+    fn wake_grace_suppresses_resume_spikes_and_clears_pending_breaches() {
+        let engine = engine_with(5, 0);
+        // Start a breach 4 s before sleep (1 s short of sustain).
+        engine.evaluate_snapshot_at(&snap_cpu(92.0, None), 1_000, 1_000);
+        engine.evaluate_snapshot_at(&snap_cpu(92.0, None), 5_000, 5_000);
+        assert_eq!(engine.response(10).active_count, 0);
+
+        // Host resumes at 5.5 s -> 15 s grace window (until 20.5 s).
+        engine.note_system_resume_at(5_500);
+        let (notes, _) = engine.evaluate_snapshot_at(&snap_cpu(99.0, None), 10_000, 10_000);
+        assert!(notes.is_empty());
+        assert_eq!(engine.response(10).active_count, 0);
+
+        // Even at 21 s (first tick after grace), pending breach was reset so
+        // it needs a fresh 5 s sustain rather than firing immediately.
+        let (notes, _) = engine.evaluate_snapshot_at(&snap_cpu(92.0, None), 21_000, 21_000);
+        assert!(notes.is_empty());
+        let (notes, _) = engine.evaluate_snapshot_at(&snap_cpu(92.0, None), 26_000, 26_000);
+        assert_eq!(notes.len(), 1);
+    }
+
+    #[test]
+    fn swap_low_battery_and_psi_rules_fire_and_recover() {
+        let engine = engine_with(2, 0);
+        let mut snap = snap_cpu(15.0, None);
+        snap.mem.swap_total = 8.0;
+        snap.mem.swap_used = 7.0;
+        snap.mem.swap_percent = 87.5;
+        snap.battery = Some(crate::snapshot::Battery {
+            percent: 15.0,
+            state: "Discharging".into(),
+            ac_plugged: false,
+            time_remaining_mins: Some(25),
+        });
+        snap.pressure = Some(crate::snapshot::Pressure {
+            cpu_some_avg10: 32.0,
+            mem_some_avg10: 0.0,
+            mem_full_avg10: 4.0,
+            io_some_avg10: 0.0,
+            io_full_avg10: 55.0,
+        });
+
+        engine.evaluate_snapshot_at(&snap, 0, 0);
+        let (notes, _) = engine.evaluate_snapshot_at(&snap, 2_000, 2_000);
+        // swap (warning), battery (warning), PSI CPU (warning), PSI I/O (critical).
+        assert_eq!(notes.len(), 4, "got {notes:?}");
+        assert!(notes.iter().any(|n| n.metric == "swap"));
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.metric == "battery" && n.kind == NotificationKind::Warning)
+        );
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.metric == "pressure" && n.target == "CPU")
+        );
+        assert!(notes.iter().any(|n| n.metric == "pressure"
+            && n.target == "I/O"
+            && n.kind == NotificationKind::Critical));
+
+        // Battery drops to 8% -> escalates to critical.
+        snap.battery.as_mut().unwrap().percent = 8.0;
+        let (notes, _) = engine.evaluate_snapshot_at(&snap, 3_000, 3_000);
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].metric, "battery");
+        assert_eq!(notes[0].kind, NotificationKind::Critical);
+
+        // Plug in AC, clear swap & PSI -> all 4 incidents resolve.
+        snap.mem.swap_percent = 10.0;
+        snap.battery = Some(crate::snapshot::Battery {
+            percent: 12.0,
+            state: "Charging".into(),
+            ac_plugged: true,
+            time_remaining_mins: None,
+        });
+        snap.pressure = Some(crate::snapshot::Pressure {
+            cpu_some_avg10: 0.0,
+            mem_some_avg10: 0.0,
+            mem_full_avg10: 0.0,
+            io_some_avg10: 0.0,
+            io_full_avg10: 0.0,
+        });
+        let (notes, _) = engine.evaluate_snapshot_at(&snap, 4_000, 4_000);
+        assert_eq!(notes.len(), 4);
+        assert!(notes.iter().all(|n| n.kind == NotificationKind::Resolved));
+        assert_eq!(engine.response(10).active_count, 0);
+    }
+
+    #[test]
+    fn network_error_rate_ignores_boot_counters_and_alerts_on_burst() {
+        let engine = engine_with(2, 0);
+        let mut snap = snap_cpu(10.0, None);
+        snap.network_interfaces = vec![crate::snapshot::NetInterface {
+            name: "eth0".into(),
+            rx_bytes_per_sec: 1000,
+            tx_bytes_per_sec: 1000,
+            dropin: 5000,
+            dropout: 200,
+            error_in: 10,
+            error_out: 0,
+            speed_mbps: Some(1000),
+        }];
+        // First sample establishes baseline -> large boot counters must not alert.
+        let (notes, _) = engine.evaluate_snapshot_at(&snap, 0, 0);
+        assert!(notes.is_empty());
+
+        // Stable counters next ticks -> 0/s, no alert.
+        let (notes, _) = engine.evaluate_snapshot_at(&snap, 1_000, 1_000);
+        assert!(notes.is_empty());
+
+        // Burst of 10 drops/sec sustained for 2 s -> warning opens.
+        for step in 1..=3u64 {
+            snap.network_interfaces[0].dropin += 10;
+            let t = 1_000 + step * 1_000;
+            let (notes, _) = engine.evaluate_snapshot_at(&snap, t, t);
+            if step == 3 {
+                assert_eq!(notes.len(), 1);
+                assert_eq!(notes[0].metric, "net_errors");
+                assert_eq!(notes[0].target, "eth0");
+                assert_eq!(notes[0].kind, NotificationKind::Warning);
+            }
+        }
+    }
+
+    #[test]
+    fn slow_probe_alerts_after_two_consecutive_sweeps_and_recovers() {
+        let engine = engine_with(10, 0);
+        let probe = |ok: bool, latency_ms: u64| {
+            vec![ProbeResult {
+                name: "Docs".into(),
+                url: "https://docs.example".into(),
+                ok,
+                status_code: ok.then_some(200),
+                latency_ms,
+                error: None,
+                tls_expiry_days: None,
+                uptime_percent: Some(100.0),
+                history_ms: Vec::new(),
+            }]
+        };
+        // First slow sweep alone must not alert.
+        let (notes, _) = engine.evaluate_probes_at(&probe(true, 950), 1_000, 1_000);
+        assert!(notes.is_empty());
+
+        // Second consecutive slow sweep opens warning.
+        let (notes, _) = engine.evaluate_probes_at(&probe(true, 1_100), 31_000, 31_000);
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].metric, "probe_slow");
+        assert_eq!(notes[0].kind, NotificationKind::Warning);
+
+        // Inside deadband (750 ms) stays active without notifying again.
+        let (notes, _) = engine.evaluate_probes_at(&probe(true, 750), 61_000, 61_000);
+        assert!(notes.is_empty());
+        assert_eq!(engine.response(10).active_count, 1);
+
+        // Below 700 ms recovery floor -> resolves & notifies.
+        let (notes, _) = engine.evaluate_probes_at(&probe(true, 180), 91_000, 91_000);
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].metric, "probe_slow");
+        assert_eq!(notes[0].kind, NotificationKind::Resolved);
+        assert_eq!(engine.response(10).active_count, 0);
+    }
+
+    #[test]
+    fn disk_growth_alerts_on_rapid_fill_and_recovers_when_rate_drops() {
+        let engine = engine_with(2, 0);
+        let disk_snap = |used: f64, free: f64| {
+            let mut snap = snap_cpu(10.0, None);
+            snap.disks = vec![DiskInfo {
+                device: "/dev/nvme0n1p1".into(),
+                mountpoint: "/data".into(),
+                label: String::new(),
+                fstype: "ext4".into(),
+                total: 100.0,
+                used,
+                free,
+                percent: used,
+                io: None,
+                temp: None,
+            }];
+            snap
+        };
+
+        // Baseline at t=0: 70% full (30 GiB free).
+        engine.evaluate_snapshot_at(&disk_snap(70.0, 30.0), 0, 0);
+        // 30 s later: 29 GiB free (span < 60 s -> not enough span yet).
+        engine.evaluate_snapshot_at(&disk_snap(71.0, 29.0), 30_000, 30_000);
+        // 60 s later: 28 GiB free -> losing 2 GiB/min, ~14 min to full -> breach starts.
+        let (notes, _) = engine.evaluate_snapshot_at(&disk_snap(72.0, 28.0), 60_000, 60_000);
+        assert!(notes.is_empty());
+        // 2 s later (sustain satisfied): opens disk_growth warning (still < 80% disk usage!).
+        let (notes, _) = engine.evaluate_snapshot_at(&disk_snap(72.1, 27.9), 62_000, 62_000);
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].metric, "disk_growth");
+        assert_eq!(notes[0].target, "/data");
+        assert_eq!(notes[0].kind, NotificationKind::Warning);
+
+        // Space freed back to 60% full -> resolves disk_growth cleanly.
+        let (notes, _) = engine.evaluate_snapshot_at(&disk_snap(60.0, 40.0), 65_000, 65_000);
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].metric, "disk_growth");
+        assert_eq!(notes[0].kind, NotificationKind::Resolved);
     }
 }

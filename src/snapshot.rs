@@ -55,6 +55,14 @@ pub struct Cpu {
     pub temp: f64,
     pub freq: f64,
     pub cores: u32,
+    /// Physical core count when the OS reports it separately from logical
+    /// threads (e.g. SMT / Hyper-Threading).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub physical_cores: Option<u32>,
+    /// Name of the active CPU temperature source (e.g. ``"HWiNFO"``,
+    /// ``"ACPI Thermal Zone"``, ``"hwmon"``) when a reading is available.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temp_source: Option<String>,
     pub load: Option<[f64; 3]>,
     /// Per-logical-core usage in percent, rounded to one decimal place.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -85,6 +93,14 @@ pub struct Gpu {
     pub temp: f64,
     /// Its video memory, in GiB like the machine's own.
     pub mem: GpuMemory,
+    /// Board power draw in watts when reported by the driver (Linux DRM
+    /// ``hwmon`` / NVML). Omitted when unavailable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub power_watts: Option<f64>,
+    /// Cooling fan speed in RPM when reported by the driver (Windows WDDM /
+    /// Linux DRM ``hwmon``). Omitted when unavailable or stopped.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fan_rpm: Option<u32>,
 }
 
 #[derive(Serialize, Clone, Debug, Default, PartialEq)]
@@ -107,6 +123,15 @@ pub struct Mem {
     #[serde(rename = "type")]
     pub kind: String,
     pub manufacturer: String,
+    /// Configured memory speed in MT/s from SMBIOS Type 17, when reported.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speed_mts: Option<u32>,
+    /// Populated DIMM slots from SMBIOS Type 17, when reported.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slots_used: Option<u32>,
+    /// Total DIMM slots from SMBIOS Type 17, when reported.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slots_total: Option<u32>,
     /// Total swap / pagefile capacity in GiB (``0.0`` when none is configured).
     pub swap_total: f64,
     /// Used swap / pagefile in GiB.
@@ -152,6 +177,17 @@ pub struct DiskIo {
     pub write_bytes_per_sec: u64,
     pub read_iops: u64,
     pub write_iops: u64,
+    /// Share of the interval the drive spent servicing I/O (``0.0``..=``100.0``).
+    /// For whole-machine totals, the busiest physical drive's utilisation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub busy_percent: Option<f64>,
+    /// Mean I/O completion latency across completed reads and writes, in ms.
+    /// Omitted when no operations completed in the interval or unsupported.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub avg_await_ms: Option<f64>,
+    /// Instantaneous number of in-flight I/O requests.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queue_depth: Option<u32>,
 }
 
 #[derive(Serialize, Clone, Debug, Default)]
@@ -184,6 +220,9 @@ pub struct Process {
     /// least).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gpu: Option<f64>,
+    /// Number of grouped processes sharing this name when more than one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub count: Option<u32>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -198,6 +237,9 @@ pub struct ProcessCpu {
     /// As ``Process::gpu``.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gpu: Option<f64>,
+    /// Number of grouped processes sharing this name when more than one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub count: Option<u32>,
 }
 
 #[derive(Serialize, Clone, Debug, Default, PartialEq)]
@@ -435,6 +477,8 @@ mod tests {
                     free: 12.0,
                     percent: 25.0,
                 },
+                power_watts: None,
+                fan_rpm: None,
             }),
             ..Snapshot::default()
         };
@@ -472,6 +516,7 @@ mod tests {
                         write_bytes_per_sec: 512,
                         read_iops: 2,
                         write_iops: 1,
+                        ..DiskIo::default()
                     }),
                 ),
                 disk("D:\\", None),
@@ -508,6 +553,7 @@ mod tests {
             mem: 1.0,
             cpu: 2.0,
             gpu: Some(63.5),
+            count: None,
         }];
         for json in [
             serde_json::to_value(snapshot.http_view()).unwrap(),
@@ -527,11 +573,16 @@ mod tests {
             mem: 1.0,
             cpu: 2.0,
             gpu: None,
+            count: None,
         };
         let json = serde_json::to_value(&process).unwrap();
         assert!(!json.as_object().unwrap().contains_key("gpu"));
+        assert!(!json.as_object().unwrap().contains_key("count"));
         process.gpu = Some(63.5);
-        assert_eq!(serde_json::to_value(&process).unwrap()["gpu"], 63.5);
+        process.count = Some(6);
+        let json = serde_json::to_value(&process).unwrap();
+        assert_eq!(json["gpu"], 63.5);
+        assert_eq!(json["count"], 6);
     }
 
     #[test]
@@ -549,16 +600,54 @@ mod tests {
             assert!(!obj.contains_key("battery"));
             assert!(!obj.contains_key("network_interfaces"));
             assert!(!json["cpu"].as_object().unwrap().contains_key("per_core"));
+            assert!(
+                !json["cpu"]
+                    .as_object()
+                    .unwrap()
+                    .contains_key("physical_cores")
+            );
+            assert!(!json["cpu"].as_object().unwrap().contains_key("temp_source"));
+            assert!(!json["mem"].as_object().unwrap().contains_key("speed_mts"));
+            assert!(!json["mem"].as_object().unwrap().contains_key("slots_used"));
+            assert!(!json["mem"].as_object().unwrap().contains_key("slots_total"));
+            assert!(
+                !json["disk_io"]
+                    .as_object()
+                    .unwrap()
+                    .contains_key("busy_percent")
+            );
+            assert!(
+                !json["disk_io"]
+                    .as_object()
+                    .unwrap()
+                    .contains_key("avg_await_ms")
+            );
+            assert!(
+                !json["disk_io"]
+                    .as_object()
+                    .unwrap()
+                    .contains_key("queue_depth")
+            );
             assert_eq!(json["mem"]["swap_total"], 0.0);
         }
 
         let mut full = Snapshot::default();
         full.cpu.per_core = vec![12.5, 45.0];
+        full.cpu.physical_cores = Some(8);
+        full.cpu.temp_source = Some("HWiNFO".into());
+        full.mem.speed_mts = Some(6000);
+        full.mem.slots_used = Some(2);
+        full.mem.slots_total = Some(4);
+        full.disk_io.busy_percent = Some(42.5);
+        full.disk_io.avg_await_ms = Some(1.35);
+        full.disk_io.queue_depth = Some(3);
         full.gpus = vec![Gpu {
             name: "GPU 0".into(),
             usage: 10.0,
             temp: 48.0,
             mem: GpuMemory::default(),
+            power_watts: Some(145.5),
+            fan_rpm: Some(1420),
         }];
         full.pressure = Some(Pressure {
             cpu_some_avg10: 1.25,
@@ -595,7 +684,17 @@ mod tests {
             serde_json::to_value(full.ws_view()).unwrap(),
         ] {
             assert_eq!(json["cpu"]["per_core"], serde_json::json!([12.5, 45.0]));
+            assert_eq!(json["cpu"]["physical_cores"], 8);
+            assert_eq!(json["cpu"]["temp_source"], "HWiNFO");
+            assert_eq!(json["mem"]["speed_mts"], 6000);
+            assert_eq!(json["mem"]["slots_used"], 2);
+            assert_eq!(json["mem"]["slots_total"], 4);
+            assert_eq!(json["disk_io"]["busy_percent"], 42.5);
+            assert_eq!(json["disk_io"]["avg_await_ms"], 1.35);
+            assert_eq!(json["disk_io"]["queue_depth"], 3);
             assert_eq!(json["gpus"][0]["name"], "GPU 0");
+            assert_eq!(json["gpus"][0]["power_watts"], 145.5);
+            assert_eq!(json["gpus"][0]["fan_rpm"], 1420);
             assert_eq!(json["pressure"]["cpu_some_avg10"], 1.25);
             assert_eq!(json["battery"]["percent"], 82.0);
             assert_eq!(json["battery"]["time_remaining_mins"], 45);

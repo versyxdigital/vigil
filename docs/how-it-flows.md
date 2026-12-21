@@ -181,7 +181,10 @@ $ vigil --port 4500
 17. [`supervisor.serve_on(listener)`](../src/supervisor.rs) spawns
     [`server::serve`](../src/server/mod.rs) on its own task, with a
     shutdown future over a `Notify` made for this run
-    (`Running.shutdown`). It logs `Listening on http://<addr>` and calls
+    (`Running.shutdown`). It logs `Listening on http://<addr>`, calls
+    `systemd::notify_ready()` (sending `READY=1` on Linux when `NOTIFY_SOCKET`
+    is set; spawns a `WATCHDOG=1` task at half `WATCHDOG_USEC` if configured,
+    pinging only while `SamplerStats::is_healthy` holds), and calls
     `tray::notify_listening`, which in the tray copy prints
     `vigil:listening` so the launcher can exit. As this comes
     after step 15, the launcher exits only once the tray's window is up
@@ -313,22 +316,27 @@ TCP accept -> axum router -> http::system handler -> response
    through `Serve` and outlives the run; a Stop, Restart or move drops only
    the run's unclaimed worker ids and `closing` channel. The state is cheap to
    clone per request: `Arc`s (the atomics included) and `watch::Receiver`s.
-2. [`http::system`](../src/server/http.rs) calls
-   `state.sampler_json.http_system()`, which checks the cached slot's
-   generation against the newest snapshot; on a hit it clones the
-   cached `Bytes` (a refcount bump, no copy of the JSON), and on the
-   first read of a new generation it serialises `http_view()` once and
-   caches it.
+2. [`http::system`](../src/server/http.rs) marks active reader demand
+   (`state.demand.note_http_read()`), checks the incoming `If-None-Match`
+   header against the current generation's weak `ETag` (`W/"<gen>"`, returning
+   `304 Not Modified` immediately on a hit), and otherwise calls
+   `state.sampler_json.http_system_versioned()`, which returns the cached
+   `Bytes` on a generation hit (a refcount bump, no copy of the JSON) or
+   serialises `http_view()` once on the first read of a new generation.
 3. `raw_json` wraps the `Bytes` in a `Body`, sets `Content-Type:
-   application/json`, and returns.
+   application/json`, `ETag: W/"<gen>"`, and `Cache-Control: no-cache`, and
+   returns.
 
-`/network` is identical against the `network` slot, `/metrics` lazily
+`/network` is identical against the `network` slot, `/healthz` checks
+`SamplerStats::is_healthy` without waking dormant demand or requiring auth
+(`200 {"status":"ok"}` or `503 {"status":"stale"}`), `/metrics` lazily
 renders Prometheus 0.0.4 text exposition from `sampler_json.latest_snapshot()`,
-`stats.snapshot()`, `probes.cached()` and `alerts.summary_counts()` (zero
-outbound network I/O on scrape), `/history` slices up to `?points=` newest
-entries out of `state.history` (returning `now_ms`, `interval_ms`, and
-columnar `points`), and `/events` returns up to `?limit=` newest incidents
-from `state.alerts` (`now_ms`, `active_count`, `severity`, `events[]`). On
+`stats.snapshot()`, `probes.cached()` and `alerts.summary_counts()` /
+`alerts.is_snoozed()` (zero outbound network I/O on scrape), `/history` slices
+up to `?points=` newest entries out of `state.history` (returning `now_ms`,
+`interval_ms`, and columnar `points`), and `/events` returns up to `?limit=`
+newest incidents from `state.alerts` (`now_ms`, `active_count`, `severity`,
+optional `snoozed_until_ms`, `events[]`). On
 the public server, `auth::guard` runs before these API and WebSocket
 handlers whenever `api_token` is non-empty, accepting Bearer, HTTP Basic, or
 the `HttpOnly` `vigil_auth` cookie set by `POST /auth`.
@@ -707,8 +715,9 @@ Shutdown starts when `Supervisor::run` returns. That happens on:
 
 Then, in order ([main.rs](../src/main.rs)):
 
-1. `main` drops the command receiver. A request still queued, or sent
-   from now on (a save in the Settings window, `PUT /control/settings`,
+1. `main` calls `systemd::notify_stopping()` (no-op off Linux or without
+   `NOTIFY_SOCKET`) and drops the command receiver. A request still queued, or
+   sent from now on (a save in the Settings window, `PUT /control/settings`,
    `POST /control/server/{start,stop,restart}`), is answered at once
    with `Vigil is shutting down.` (a 409 through the API) instead of
    waiting.

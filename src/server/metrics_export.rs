@@ -23,6 +23,7 @@ pub fn render(
     probes: &[ProbeResult],
     alert_level: AlertLevel,
     active_alerts: usize,
+    alerts_snoozed: bool,
 ) -> String {
     let mut out = String::with_capacity(4096);
 
@@ -214,6 +215,43 @@ pub fn render(
                 }
             }
         }
+        if gpus
+            .iter()
+            .any(|g| g.power_watts.is_some_and(|w| w.is_finite() && w > 0.0))
+        {
+            header(
+                &mut out,
+                "vigil_gpu_power_watts",
+                "gauge",
+                "GPU board power draw in watts.",
+            );
+            for (idx, gpu) in gpus.iter().enumerate() {
+                if let Some(w) = gpu.power_watts.filter(|w| w.is_finite() && *w > 0.0) {
+                    let name = escape_label(&gpu.name);
+                    let _ = writeln!(
+                        out,
+                        "vigil_gpu_power_watts{{gpu=\"{idx}\",name=\"{name}\"}} {w}"
+                    );
+                }
+            }
+        }
+        if gpus.iter().any(|g| g.fan_rpm.is_some_and(|r| r > 0)) {
+            header(
+                &mut out,
+                "vigil_gpu_fan_rpm",
+                "gauge",
+                "GPU cooling fan speed in revolutions per minute.",
+            );
+            for (idx, gpu) in gpus.iter().enumerate() {
+                if let Some(rpm) = gpu.fan_rpm.filter(|&r| r > 0) {
+                    let name = escape_label(&gpu.name);
+                    let _ = writeln!(
+                        out,
+                        "vigil_gpu_fan_rpm{{gpu=\"{idx}\",name=\"{name}\"}} {rpm}"
+                    );
+                }
+            }
+        }
     }
 
     // Disks
@@ -297,6 +335,42 @@ pub fn render(
                 }
             }
         }
+        if real_disks.iter().any(|d| d.io.is_some()) {
+            header(
+                &mut out,
+                "vigil_disk_mount_read_bytes_per_sec",
+                "gauge",
+                "Per-mount disk read throughput in bytes per second.",
+            );
+            for d in &real_disks {
+                if let Some(io) = &d.io {
+                    let mount = escape_label(&d.mountpoint);
+                    let device = escape_label(&d.device);
+                    let _ = writeln!(
+                        out,
+                        "vigil_disk_mount_read_bytes_per_sec{{mount=\"{mount}\",device=\"{device}\"}} {}",
+                        io.read_bytes_per_sec
+                    );
+                }
+            }
+            header(
+                &mut out,
+                "vigil_disk_mount_write_bytes_per_sec",
+                "gauge",
+                "Per-mount disk write throughput in bytes per second.",
+            );
+            for d in &real_disks {
+                if let Some(io) = &d.io {
+                    let mount = escape_label(&d.mountpoint);
+                    let device = escape_label(&d.device);
+                    let _ = writeln!(
+                        out,
+                        "vigil_disk_mount_write_bytes_per_sec{{mount=\"{mount}\",device=\"{device}\"}} {}",
+                        io.write_bytes_per_sec
+                    );
+                }
+            }
+        }
     }
     gauge(
         &mut out,
@@ -322,6 +396,34 @@ pub fn render(
         "Aggregate disk write operations per second.",
         snapshot.disk_io.write_iops as f64,
     );
+    if let Some(busy) = snapshot.disk_io.busy_percent {
+        gauge(
+            &mut out,
+            "vigil_disk_busy_percent",
+            "Peak physical disk active-time saturation percentage.",
+            busy,
+        );
+    }
+    if let Some(await_ms) = snapshot
+        .disk_io
+        .avg_await_ms
+        .filter(|ms| ms.is_finite() && *ms >= 0.0)
+    {
+        gauge(
+            &mut out,
+            "vigil_disk_avg_await_seconds",
+            "Average disk I/O request wait and service time in seconds.",
+            await_ms / 1000.0,
+        );
+    }
+    if let Some(qd) = snapshot.disk_io.queue_depth {
+        gauge(
+            &mut out,
+            "vigil_disk_queue_depth",
+            "Aggregate in-flight disk I/O queue depth.",
+            f64::from(qd),
+        );
+    }
 
     // Network
     gauge(
@@ -373,6 +475,64 @@ pub fn render(
                 "vigil_network_interface_tx_bytes_per_sec{{interface=\"{name}\"}} {}",
                 iface.tx_bytes_per_sec
             );
+        }
+        header(
+            &mut out,
+            "vigil_network_interface_drops_total",
+            "counter",
+            "Cumulative dropped packets per network interface and direction.",
+        );
+        for iface in &unique_ifaces {
+            let name = escape_label(&iface.name);
+            let _ = writeln!(
+                out,
+                "vigil_network_interface_drops_total{{interface=\"{name}\",direction=\"in\"}} {}",
+                iface.dropin
+            );
+            let _ = writeln!(
+                out,
+                "vigil_network_interface_drops_total{{interface=\"{name}\",direction=\"out\"}} {}",
+                iface.dropout
+            );
+        }
+        header(
+            &mut out,
+            "vigil_network_interface_errors_total",
+            "counter",
+            "Cumulative packet errors per network interface and direction.",
+        );
+        for iface in &unique_ifaces {
+            let name = escape_label(&iface.name);
+            let _ = writeln!(
+                out,
+                "vigil_network_interface_errors_total{{interface=\"{name}\",direction=\"in\"}} {}",
+                iface.error_in
+            );
+            let _ = writeln!(
+                out,
+                "vigil_network_interface_errors_total{{interface=\"{name}\",direction=\"out\"}} {}",
+                iface.error_out
+            );
+        }
+        if unique_ifaces
+            .iter()
+            .any(|i| i.speed_mbps.is_some_and(|s| s > 0))
+        {
+            header(
+                &mut out,
+                "vigil_network_interface_speed_mbps",
+                "gauge",
+                "Negotiated network interface link speed in Mbps.",
+            );
+            for iface in &unique_ifaces {
+                if let Some(mbps) = iface.speed_mbps.filter(|&s| s > 0) {
+                    let name = escape_label(&iface.name);
+                    let _ = writeln!(
+                        out,
+                        "vigil_network_interface_speed_mbps{{interface=\"{name}\"}} {mbps}"
+                    );
+                }
+            }
         }
     }
 
@@ -453,6 +613,27 @@ pub fn render(
                 }
             }
         }
+        if unique_probes
+            .iter()
+            .any(|p| p.uptime_percent.is_some_and(|u| u.is_finite()))
+        {
+            header(
+                &mut out,
+                "vigil_probe_uptime_percent",
+                "gauge",
+                "Rolling service probe success percentage.",
+            );
+            for p in &unique_probes {
+                if let Some(up) = p.uptime_percent.filter(|u| u.is_finite()) {
+                    let name = escape_label(&p.name);
+                    let target = escape_label(&p.url);
+                    let _ = writeln!(
+                        out,
+                        "vigil_probe_uptime_percent{{name=\"{name}\",target=\"{target}\"}} {up}"
+                    );
+                }
+            }
+        }
     }
 
     // Alerts & Vigil self-footprint
@@ -468,6 +649,20 @@ pub fn render(
         "Worst active alert severity (0 = ok, 1 = warning, 2 = critical).",
         f64::from(alert_level as u8),
     );
+    gauge(
+        &mut out,
+        "vigil_alerts_snoozed",
+        "Whether outbound alert notifications are currently muted (1 = muted, 0 = active).",
+        if alerts_snoozed { 1.0 } else { 0.0 },
+    );
+    header(
+        &mut out,
+        "vigil_build_info",
+        "gauge",
+        "Constant 1 labelled with the running Vigil version.",
+    );
+    let version = escape_label(env!("CARGO_PKG_VERSION"));
+    let _ = writeln!(out, "vigil_build_info{{version=\"{version}\"}} 1");
     gauge(
         &mut out,
         "vigil_sampler_last_tick_seconds",
@@ -598,6 +793,8 @@ mod tests {
                     free: 8.0,
                     percent: 33.3,
                 },
+                power_watts: Some(145.5),
+                fan_rpm: Some(1650),
             }),
             disks: vec![
                 DiskInfo {
@@ -607,6 +804,11 @@ mod tests {
                     used: 500.0,
                     free: 500.0,
                     percent: 50.0,
+                    io: Some(crate::snapshot::DiskIo {
+                        read_bytes_per_sec: 12_000,
+                        write_bytes_per_sec: 34_000,
+                        ..Default::default()
+                    }),
                     temp: Some(38.0),
                     ..Default::default()
                 },
@@ -620,6 +822,25 @@ mod tests {
                     ..Default::default()
                 },
             ],
+            disk_io: crate::snapshot::DiskIo {
+                read_bytes_per_sec: 12_000,
+                write_bytes_per_sec: 34_000,
+                read_iops: 10,
+                write_iops: 20,
+                busy_percent: Some(42.5),
+                avg_await_ms: Some(3.5),
+                queue_depth: Some(2),
+            },
+            network_interfaces: vec![crate::snapshot::NetInterface {
+                name: "eth0".into(),
+                rx_bytes_per_sec: 100,
+                tx_bytes_per_sec: 200,
+                dropin: 3,
+                dropout: 1,
+                error_in: 0,
+                error_out: 2,
+                speed_mbps: Some(1000),
+            }],
             battery: Some(Battery {
                 percent: 82.0,
                 state: "charging".into(),
@@ -653,7 +874,7 @@ mod tests {
             cpu_percent: 0.22,
         };
 
-        let text = render(&snap, &fp, &probes, AlertLevel::Warning, 2);
+        let text = render(&snap, &fp, &probes, AlertLevel::Warning, 2, true);
         assert!(text.contains("vigil_cpu_usage_percent 24.5\n"));
         assert!(text.contains("vigil_cpu_temp_celsius 52\n"));
         assert!(text.contains("vigil_load_average{period=\"1m\"} 1.2\n"));
@@ -662,7 +883,28 @@ mod tests {
                 "vigil_gpu_usage_percent{gpu=\"0\",name=\"NVIDIA \\\"RTX\\\" 4070\"} 30\n"
             )
         );
+        assert!(
+            text.contains(
+                "vigil_gpu_power_watts{gpu=\"0\",name=\"NVIDIA \\\"RTX\\\" 4070\"} 145.5\n"
+            )
+        );
+        assert!(
+            text.contains("vigil_gpu_fan_rpm{gpu=\"0\",name=\"NVIDIA \\\"RTX\\\" 4070\"} 1650\n")
+        );
         assert!(text.contains("vigil_disk_temp_celsius{mount=\"C:\\\\\",device=\"C:\"} 38\n"));
+        assert!(text.contains(
+            "vigil_disk_mount_read_bytes_per_sec{mount=\"C:\\\\\",device=\"C:\"} 12000\n"
+        ));
+        assert!(text.contains("vigil_disk_busy_percent 42.5\n"));
+        assert!(text.contains("vigil_disk_avg_await_seconds 0.0035\n"));
+        assert!(text.contains("vigil_disk_queue_depth 2\n"));
+        assert!(text.contains(
+            "vigil_network_interface_drops_total{interface=\"eth0\",direction=\"in\"} 3\n"
+        ));
+        assert!(text.contains(
+            "vigil_network_interface_errors_total{interface=\"eth0\",direction=\"out\"} 2\n"
+        ));
+        assert!(text.contains("vigil_network_interface_speed_mbps{interface=\"eth0\"} 1000\n"));
         assert!(!text.contains("/dev/loop0"));
         assert!(text.contains("vigil_battery_ac_plugged 1\n"));
         assert!(text.contains("vigil_probe_ok{name=\"API\",target=\"https://api.example\"} 1\n"));
@@ -672,8 +914,16 @@ mod tests {
         assert!(text.contains(
             "vigil_probe_tls_expiry_days{name=\"API\",target=\"https://api.example\"} 28\n"
         ));
+        assert!(text.contains(
+            "vigil_probe_uptime_percent{name=\"API\",target=\"https://api.example\"} 99.5\n"
+        ));
         assert!(text.contains("vigil_alerts_active 2\n"));
         assert!(text.contains("vigil_alert_severity 1\n"));
+        assert!(text.contains("vigil_alerts_snoozed 1\n"));
+        assert!(text.contains(&format!(
+            "vigil_build_info{{version=\"{}\"}} 1\n",
+            env!("CARGO_PKG_VERSION")
+        )));
         assert!(text.contains("vigil_self_cpu_percent 0.22\n"));
     }
 
@@ -694,6 +944,7 @@ mod tests {
                     free: 0.0,
                     percent: 0.0,
                 },
+                ..Default::default()
             }),
             pressure: Some(Pressure {
                 cpu_some_avg10: f64::NAN,
@@ -721,12 +972,30 @@ mod tests {
             &[dup_probe.clone(), dup_probe],
             AlertLevel::Ok,
             0,
+            false,
         );
         assert!(!text.contains("vigil_load_average"));
         assert!(!text.contains("vigil_pressure_avg10"));
         assert!(!text.contains("vigil_gpu_usage_percent"));
         assert!(!text.contains("vigil_gpu_memory_used_bytes"));
-        assert!(!text.contains("inf"));
+        assert!(!text.contains("vigil_gpu_power_watts"));
+        assert!(!text.contains("vigil_gpu_fan_rpm"));
+        assert!(!text.contains("vigil_disk_busy_percent"));
+        assert!(!text.contains("vigil_disk_avg_await_seconds"));
+        assert!(!text.contains("vigil_disk_queue_depth"));
+        assert!(!text.contains("vigil_alerts_snoozed 1"));
+        assert!(text.contains("vigil_alerts_snoozed 0\n"));
+        assert!(
+            !text
+                .lines()
+                .filter(|line| !line.starts_with('#'))
+                .any(|line| {
+                    let val = line.split_whitespace().last().unwrap_or("");
+                    val.eq_ignore_ascii_case("inf")
+                        || val.eq_ignore_ascii_case("-inf")
+                        || val.eq_ignore_ascii_case("nan")
+                })
+        );
         assert_eq!(text.matches("vigil_probe_ok{").count(), 1);
     }
 }

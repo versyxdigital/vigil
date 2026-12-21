@@ -932,6 +932,10 @@ pub struct WindowLook {
     pub live: bool,
     pub always_on_top: bool,
     pub hud: bool,
+    pub hud_click_through: bool,
+    pub hud_show_temps: bool,
+    pub hud_show_net: bool,
+    pub hud_show_disk: bool,
     pub cpu_cores_open: bool,
     pub net_interfaces_open: bool,
     pub services_open: bool,
@@ -945,6 +949,10 @@ impl Default for WindowLook {
             live: true,
             always_on_top: false,
             hud: false,
+            hud_click_through: false,
+            hud_show_temps: true,
+            hud_show_net: true,
+            hud_show_disk: false,
             cpu_cores_open: false,
             net_interfaces_open: false,
             services_open: false,
@@ -1025,6 +1033,14 @@ struct WindowState {
     always_on_top: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     hud_mode: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    hud_click_through: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    hud_hide_temps: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    hud_hide_net: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    hud_show_disk: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     cpu_cores_open: bool,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -1126,6 +1142,10 @@ pub fn window_look() -> WindowLook {
         live: !state.paused,
         always_on_top: state.always_on_top,
         hud: state.hud_mode,
+        hud_click_through: state.hud_click_through,
+        hud_show_temps: !state.hud_hide_temps,
+        hud_show_net: !state.hud_hide_net,
+        hud_show_disk: state.hud_show_disk,
         cpu_cores_open: state.cpu_cores_open,
         net_interfaces_open: state.net_interfaces_open,
         services_open: state.services_open,
@@ -1142,6 +1162,10 @@ pub fn remember_window_look(look: WindowLook) {
         || state.paused == look.live
         || state.always_on_top != look.always_on_top
         || state.hud_mode != look.hud
+        || state.hud_click_through != look.hud_click_through
+        || state.hud_hide_temps == look.hud_show_temps
+        || state.hud_hide_net == look.hud_show_net
+        || state.hud_show_disk != look.hud_show_disk
         || state.cpu_cores_open != look.cpu_cores_open
         || state.net_interfaces_open != look.net_interfaces_open
         || state.services_open != look.services_open
@@ -1151,6 +1175,10 @@ pub fn remember_window_look(look: WindowLook) {
         state.paused = !look.live;
         state.always_on_top = look.always_on_top;
         state.hud_mode = look.hud;
+        state.hud_click_through = look.hud_click_through;
+        state.hud_hide_temps = !look.hud_show_temps;
+        state.hud_hide_net = !look.hud_show_net;
+        state.hud_show_disk = look.hud_show_disk;
         state.cpu_cores_open = look.cpu_cores_open;
         state.net_interfaces_open = look.net_interfaces_open;
         state.services_open = look.services_open;
@@ -1379,6 +1407,10 @@ mod tests {
             hud: Some(hud),
             always_on_top: true,
             hud_mode: true,
+            hud_click_through: true,
+            hud_hide_temps: true,
+            hud_hide_net: true,
+            hud_show_disk: true,
             tray_meter: true,
             hotkey: "Ctrl+Shift+V".into(),
             ..WindowState::default()
@@ -1387,6 +1419,12 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&rich).unwrap()).unwrap();
         assert_eq!(back.hud, Some(hud));
         assert!(back.always_on_top && back.hud_mode && back.tray_meter);
+        assert!(
+            back.hud_click_through
+                && back.hud_hide_temps
+                && back.hud_hide_net
+                && back.hud_show_disk
+        );
         assert_eq!(back.hotkey, "Ctrl+Shift+V");
 
         let with_bom =

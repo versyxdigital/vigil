@@ -2,8 +2,7 @@ import { createApp } from "vue";
 import { createPinia } from "pinia";
 import piniaPluginPersistedstate from "pinia-plugin-persistedstate";
 
-import { http, useHttp } from "./plugins/http";
-import { useWebsocket } from "./plugins/websocket";
+import { http } from "./plugins/http";
 
 import App from "./App.vue";
 import router from "./router";
@@ -23,7 +22,5 @@ const pinia = createPinia()
 createApp(App)
   .use(pinia)
   .use(router)
-  .use(useHttp)
-  .use(useWebsocket)
   .component("font-awesome-icon", FontAwesomeIcon)
   .mount("#app");

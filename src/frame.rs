@@ -19,13 +19,14 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, DestroyIcon, GetSystemMetrics, GetWindowPlacement, GetWindowRect, HICON,
-    HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IsIconic, IsZoomed, MINMAXINFO, SM_CXICON,
-    SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SM_CXSMICON, SM_CYSIZEFRAME, SPI_GETWORKAREA, SW_HIDE,
-    SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWNORMAL, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetForegroundWindow,
+    DefWindowProcW, DestroyIcon, GWL_EXSTYLE, GetSystemMetrics, GetWindowLongPtrW,
+    GetWindowPlacement, GetWindowRect, HICON, HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL,
+    IsIconic, IsZoomed, LWA_ALPHA, MINMAXINFO, SM_CXICON, SM_CXPADDEDBORDER, SM_CXSIZEFRAME,
+    SM_CXSMICON, SM_CYSIZEFRAME, SPI_GETWORKAREA, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED,
+    SW_SHOWMINIMIZED, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW,
     SetWindowPlacement, SetWindowPos, ShowWindow, SystemParametersInfoW, WINDOWPLACEMENT,
-    WM_NCCALCSIZE, WM_SETICON, WPF_RESTORETOMAXIMIZED,
+    WM_NCCALCSIZE, WM_SETICON, WPF_RESTORETOMAXIMIZED, WS_EX_LAYERED, WS_EX_TRANSPARENT,
 };
 
 use crate::config::WindowPlace;
@@ -78,6 +79,42 @@ pub fn set_topmost(hwnd: HWND, on: bool) {
             0,
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+/// Enables or disables click-through (mouse pass-through) on the horizontal HUD
+/// strip, applying a subtle 88% translucency visual cue while active and
+/// restoring opaque interactive mode cleanly when disabled.
+pub fn set_click_through(hwnd: HWND, on: bool) {
+    const CLICK_THROUGH_ALPHA: u8 = 224;
+    // SAFETY: extended window style & layered alpha update on this thread's own
+    // live window handle.
+    unsafe {
+        let current = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let flags = WS_EX_LAYERED | WS_EX_TRANSPARENT;
+        if on {
+            let next = current | flags;
+            if next != current {
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next as isize);
+            }
+            SetLayeredWindowAttributes(hwnd, 0, CLICK_THROUGH_ALPHA, LWA_ALPHA);
+        } else if current & flags != 0 {
+            if current & WS_EX_LAYERED != 0 {
+                SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+            }
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (current & !flags) as isize);
+        } else {
+            return;
+        }
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
         );
     }
 }

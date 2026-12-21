@@ -1,65 +1,98 @@
-import type { App } from "vue";
-import axios, { type AxiosInstance, type AxiosRequestConfig, type AxiosResponse } from "axios";
 import { config } from "@/config";
-import { injectHttp } from "@/injection";
+
+export interface HttpRequestOptions {
+  params?: Record<string, string | number | boolean | undefined>;
+  headers?: Record<string, string>;
+  signal?: AbortSignal;
+}
+
+export interface HttpResponse<T = unknown> {
+  data: T;
+  status: number;
+}
+
+export class HttpError extends Error {
+  response: { status: number };
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "HttpError";
+    this.response = { status };
+  }
+}
+
+function buildUrl(
+  baseUrl: string,
+  path: string,
+  params?: Record<string, string | number | boolean | undefined>,
+): string {
+  const base = baseUrl.replace(/\/$/, "");
+  const cleanPath = path.replace(/^\//, "");
+  const url = /^https?:\/\//i.test(path) ? path : `${base}/${cleanPath}`;
+  if (!params) return url;
+  const search = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined) search.set(key, String(value));
+  }
+  const qs = search.toString();
+  if (!qs) return url;
+  return url.includes("?") ? `${url}&${qs}` : `${url}?${qs}`;
+}
 
 export class HttpMaker {
-  private instance: AxiosInstance | null = null;
-
-  private get http(): AxiosInstance {
-    return this.instance != null ? this.instance : this.init();
+  private async send<T>(
+    method: string,
+    url: string,
+    body?: unknown,
+    options?: HttpRequestOptions,
+  ): Promise<HttpResponse<T>> {
+    const target = buildUrl(config.api.urls.http, url, options?.params);
+    const headers: Record<string, string> = {
+      accept: "application/json",
+      ...(options?.headers ?? {}),
+    };
+    const init: RequestInit = {
+      method,
+      credentials: "same-origin",
+      cache: "no-store",
+      headers,
+      signal: options?.signal,
+    };
+    if (body !== undefined) {
+      headers["content-type"] = "application/json; charset=utf-8";
+      init.body = JSON.stringify(body);
+    }
+    const response = await fetch(target, init);
+    if (!response.ok) {
+      throw new HttpError(response.status, `HTTP ${response.status}`);
+    }
+    const data = (await response.json()) as T;
+    return { data, status: response.status };
   }
 
-  init() {
-    const http = axios.create({
-      baseURL: config.api.urls.http,
-      headers: {
-        accept: "application/json",
-        "content-type": "application/json; charset=utf-8",
-      },
-    });
-
-    this.instance = http;
-
-    return http;
+  async get<T>(url: string, options?: HttpRequestOptions): Promise<HttpResponse<T>> {
+    return this.send<T>("GET", url, undefined, options);
   }
 
-  async request<T, R = AxiosResponse<T>>(config: AxiosRequestConfig): Promise<R> {
-    return this.http.request(config);
-  }
-
-  async get<T, R = AxiosResponse<T>>(url: string, config?: AxiosRequestConfig): Promise<R> {
-    return this.http.get<T, R>(url, config);
-  }
-
-  async post<T, R = AxiosResponse<T>>(
+  async post<T, R = T>(
     url: string,
     data?: T,
-    config?: AxiosRequestConfig,
-  ): Promise<R> {
-    return this.http.post<T, R>(url, data, config);
+    options?: HttpRequestOptions,
+  ): Promise<HttpResponse<R>> {
+    return this.send<R>("POST", url, data, options);
   }
 
-  async put<T, R = AxiosResponse<T>>(
+  async put<T, R = T>(
     url: string,
     data?: T,
-    config?: AxiosRequestConfig,
-  ): Promise<R> {
-    return this.http.put<T, R>(url, data, config);
+    options?: HttpRequestOptions,
+  ): Promise<HttpResponse<R>> {
+    return this.send<R>("PUT", url, data, options);
   }
 
-  async delete<T, R = AxiosResponse<T>>(
-    url: string,
-    config?: AxiosRequestConfig,
-  ): Promise<R> {
-    return this.http.delete<T, R>(url, config);
+  async delete<T>(url: string, options?: HttpRequestOptions): Promise<HttpResponse<T>> {
+    return this.send<T>("DELETE", url, undefined, options);
   }
 }
 
 export const http = new HttpMaker();
-
-export const useHttp = {
-  install(app: App) {
-    app.provide(injectHttp, http);
-  },
-};

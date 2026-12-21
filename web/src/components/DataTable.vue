@@ -1,7 +1,30 @@
 <script setup lang="ts">
 import { ref, computed, watch, type Ref } from "vue";
-import { orderBy } from "lodash";
 import { sizeText } from "@/utilities/format-size";
+
+function sortRows<T extends Record<string, unknown>>(
+  rows: T[],
+  key: string | undefined,
+  order: "asc" | "desc",
+): T[] {
+  if (!key || rows.length <= 1) return rows.slice();
+  const dir = order === "asc" ? 1 : -1;
+  return rows.slice().sort((a, b) => {
+    const av = a?.[key];
+    const bv = b?.[key];
+    if (av === bv) return 0;
+    const aNull = av === null || av === undefined;
+    const bNull = bv === null || bv === undefined;
+    if (aNull !== bNull) return aNull ? dir : -dir;
+    if (typeof av === "number" && typeof bv === "number") {
+      if (Number.isNaN(av) !== Number.isNaN(bv)) return Number.isNaN(av) ? dir : -dir;
+      return (av - bv) * dir;
+    }
+    if (av! < bv!) return -dir;
+    if (av! > bv!) return dir;
+    return 0;
+  });
+}
 
 const props = defineProps<{
   type: string;
@@ -14,7 +37,7 @@ const props = defineProps<{
 
 // Resource columns sort largest first when switched to; identifiers and names
 // start ascending. Pressing the active column flips its direction.
-const DESC_FIRST_COLUMNS = new Set(["mem", "cpu", "gpu"]);
+const DESC_FIRST_COLUMNS = new Set(["mem", "cpu", "gpu", "count"]);
 
 // The column and direction the rows are sorted by: the caller's to begin
 // with, then the user's, from the headers. They stay as new data comes in,
@@ -48,12 +71,15 @@ const effectiveSortKey = computed(() => {
 const tableData = computed(() =>
   props.nested
     ? props.data
-    : orderBy(props.data ?? [], effectiveSortKey.value, tableSortOrder.value),
+    : sortRows(props.data ?? [], effectiveSortKey.value, tableSortOrder.value),
 );
 
 // Process memory (``mem``) arrives in MiB; show it in MiB / GiB / TiB.
-const formatCell = (key: string, value: unknown) =>
-  key === "mem" && isNumeric(value) ? sizeText(Number(value), "MiB") : (value ?? "");
+const formatCell = (key: string, value: unknown) => {
+  if (key === "mem" && isNumeric(value)) return sizeText(Number(value), "MiB");
+  if (key === "count") return value ?? 1;
+  return value ?? "";
+};
 
 const formatHeader = (header: string) => {
   header = header.charAt(0).toUpperCase() + header.slice(1);
@@ -120,7 +146,7 @@ const transpose = () => {
 
 const verticalData = computed(() => {
   const data = transpose();
-  return orderBy(data, props.sortKey, tableSortOrder.value);
+  return sortRows(data, props.sortKey, tableSortOrder.value);
 });
 </script>
 

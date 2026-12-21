@@ -24,6 +24,19 @@ const OWN_MEMORY_FROM: u64 = 512 * 1024 * 1024;
 /// Accepted temperature range in °C. Outside it the driver isn't
 /// reporting one (most integrated graphics say 0).
 const PLAUSIBLE_C: std::ops::RangeInclusive<f64> = 5.0..=125.0;
+/// Accepted fan speed range in RPM (0 = stopped / unsupported).
+const PLAUSIBLE_FAN_RPM: std::ops::RangeInclusive<u32> = 1..=20_000;
+/// Accepted board power draw in watts.
+const PLAUSIBLE_POWER_W: std::ops::RangeInclusive<f64> = 0.5..=2000.0;
+
+/// Optional telemetry returned alongside adapter utilisation (all read in
+/// one ``D3DKMT_ADAPTER_PERFDATA`` query on Windows).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PerfReading {
+    pub temp_c: Option<f64>,
+    pub power_watts: Option<f64>,
+    pub fan_rpm: Option<u32>,
+}
 
 /// The id Windows gives a card until the next restart.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -171,7 +184,7 @@ pub fn reading_with_usage(
     adapter_usage: f64,
     dedicated: Option<&Sample>,
     shared: Option<&Sample>,
-    celsius: Option<f64>,
+    perf: PerfReading,
 ) -> Gpu {
     let (total, counter) = if adapter.has_own_memory() {
         (adapter.dedicated, dedicated)
@@ -182,36 +195,44 @@ pub fn reading_with_usage(
     Gpu {
         name: adapter.name.clone(),
         usage: super::round1(adapter_usage),
-        temp: celsius
+        temp: perf
+            .temp_c
             .filter(|c| c.is_finite() && PLAUSIBLE_C.contains(c))
             .map_or(0.0, super::round1),
         mem: memory(total, used),
+        power_watts: perf
+            .power_watts
+            .filter(|w| w.is_finite() && PLAUSIBLE_POWER_W.contains(w))
+            .map(super::round1),
+        fan_rpm: perf.fan_rpm.filter(|rpm| PLAUSIBLE_FAN_RPM.contains(rpm)),
     }
 }
 
 /// ``adapter``'s reading. ``dedicated`` and ``shared`` are the two memory
-/// counters, either of which may not have been readable; ``celsius`` is
-/// what the driver gave as its temperature, if anything.
+/// counters, either of which may not have been readable; ``perf`` carries
+/// optional temperature, power and fan telemetry from the driver.
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn reading(
     adapter: &Adapter,
     engines: &Sample,
     dedicated: Option<&Sample>,
     shared: Option<&Sample>,
-    celsius: Option<f64>,
+    perf: PerfReading,
 ) -> Gpu {
     reading_with_usage(
         adapter,
         usage(engines, adapter.luid),
         dedicated,
         shared,
-        celsius,
+        perf,
     )
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Adapter, Instance, Luid, ordered, primary, reading, usage, usage_by_process};
+    use super::{
+        Adapter, Instance, Luid, PerfReading, ordered, primary, reading, usage, usage_by_process,
+    };
 
     const CARD: Luid = Luid {
         high: 0,
@@ -379,11 +400,17 @@ mod tests {
             &engines,
             Some(&dedicated),
             Some(&shared),
-            Some(54.0),
+            PerfReading {
+                temp_c: Some(54.0),
+                power_watts: Some(142.36),
+                fan_rpm: Some(1450),
+            },
         );
         assert_eq!(gpu.name, "NVIDIA GeForce RTX 3070");
         assert_eq!(gpu.usage, 37.5);
         assert_eq!(gpu.temp, 54.0);
+        assert_eq!(gpu.power_watts, Some(142.4));
+        assert_eq!(gpu.fan_rpm, Some(1450));
         assert_eq!((gpu.mem.total, gpu.mem.used, gpu.mem.free), (8.0, 2.0, 6.0));
         assert_eq!(gpu.mem.percent, 25.0);
     }
@@ -397,17 +424,23 @@ mod tests {
             &[],
             Some(&dedicated),
             Some(&shared),
-            Some(0.0),
+            PerfReading {
+                temp_c: Some(0.0),
+                power_watts: Some(0.0),
+                fan_rpm: Some(0),
+            },
         );
         assert_eq!((gpu.mem.total, gpu.mem.used), (16.0, 4.0));
-        // No temperature from the driver is none, as for the processor.
+        // No temperature, power or fan from the driver is none.
         assert_eq!(gpu.temp, 0.0);
+        assert_eq!(gpu.power_watts, None);
+        assert_eq!(gpu.fan_rpm, None);
         assert_eq!(gpu.usage, 0.0);
     }
 
     #[test]
     fn memory_that_cannot_be_read_is_none_in_use() {
-        let gpu = reading(&card(), &[], None, None, None);
+        let gpu = reading(&card(), &[], None, None, PerfReading::default());
         assert_eq!(
             (gpu.mem.total, gpu.mem.used, gpu.mem.percent),
             (8.0, 0.0, 0.0)

@@ -10,17 +10,33 @@ const props = defineProps<{
   thresholds?: UsageThresholds;
 }>();
 
-const rows = computed(() => props.disks.map((disk) => ({
-  disk,
-  band: usageBand(disk.percent, "disk", props.thresholds),
-})));
+const rows = computed(() =>
+  props.disks.map((disk) => {
+    const busy = disk.io?.busy_percent;
+    const hasBusy = typeof busy === "number" && Number.isFinite(busy) && busy >= 1;
+    const awaitMs = disk.io?.avg_await_ms;
+    const hasAwait = typeof awaitMs === "number" && Number.isFinite(awaitMs) && awaitMs > 0;
+    const ioBadge = hasBusy
+      ? hasAwait
+        ? `${Math.round(busy)}% busy · ${awaitMs.toFixed(1)} ms`
+        : `${Math.round(busy)}% busy`
+      : null;
+    const ioBand = hasBusy ? (busy >= 90 ? "critical" : busy >= 75 ? "warning" : "normal") : "normal";
+    return {
+      disk,
+      band: usageBand(disk.percent, "disk", props.thresholds),
+      ioBadge,
+      ioBand,
+    };
+  }),
+);
 
 const size = (gib: number) => formatSize(gib, "GiB", 1);
 </script>
 
 <template>
   <div class="disk-list">
-    <div v-for="{ disk, band } in rows" :key="disk.mountpoint" class="disk-row" :class="`usage-${band}`">
+    <div v-for="{ disk, band, ioBadge, ioBand } in rows" :key="disk.mountpoint" class="disk-row" :class="`usage-${band}`">
       <div class="disk-head">
         <div class="disk-meta">
           <span class="disk-mount">{{ disk.mountpoint }}</span>
@@ -33,6 +49,12 @@ const size = (gib: number) => formatSize(gib, "GiB", 1);
               :style="{ color: mapDriveTemperatureColor(disk.temp) }"
               title="Drive temperature"
             >{{ disk.temp.toFixed(0) }} °C</span>
+            <span
+              v-if="ioBadge"
+              class="disk-io-badge"
+              :class="`io-${ioBand}`"
+              :title="disk.io?.queue_depth != null ? `Queue depth: ${disk.io.queue_depth}` : 'Drive I/O saturation'"
+            >{{ ioBadge }}</span>
           </span>
         </div>
         <div class="disk-usage">
@@ -125,6 +147,13 @@ const size = (gib: number) => formatSize(gib, "GiB", 1);
   font-weight: 600;
   font-variant-numeric: tabular-nums;
 }
+.disk-io-badge {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+}
+.disk-io-badge.io-warning { color: var(--status-warn); }
+.disk-io-badge.io-critical { color: var(--status-crit); }
 
 .disk-usage {
   display: inline-flex;

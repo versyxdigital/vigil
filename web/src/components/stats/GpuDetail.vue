@@ -29,6 +29,31 @@ const memory = computed(() => {
     unit: total.unit,
   };
 });
+
+const powerFan = computed(() => {
+  const w =
+    typeof props.detail.power_watts === "number" &&
+    Number.isFinite(props.detail.power_watts) &&
+    props.detail.power_watts > 0
+      ? Math.round(props.detail.power_watts)
+      : null;
+  const rpm =
+    typeof props.detail.fan_rpm === "number" &&
+    Number.isFinite(props.detail.fan_rpm) &&
+    props.detail.fan_rpm > 0
+      ? Math.round(props.detail.fan_rpm)
+      : null;
+  if (w !== null && rpm !== null) {
+    return { label: "POWER / FAN", text: `${w} W · ${rpm} RPM` };
+  }
+  if (w !== null) {
+    return { label: "POWER", text: `${w} W` };
+  }
+  if (rpm !== null) {
+    return { label: "FAN", text: `${rpm} RPM` };
+  }
+  return null;
+});
 </script>
 
 <template>
@@ -79,6 +104,10 @@ const memory = computed(() => {
         <span class="row-unit">°C</span>
       </span>
       <span v-else class="row-value mono row-na" title="No temperature sensor available">n/a</span>
+    </div>
+    <div v-if="powerFan" class="metric-row">
+      <span class="row-label">{{ powerFan.label }}</span>
+      <span class="row-value mono">{{ powerFan.text }}</span>
     </div>
   </div>
 </template>

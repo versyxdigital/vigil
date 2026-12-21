@@ -269,13 +269,16 @@ fn read(counters: Option<&mut Counters>, adapters: &[Adapter]) -> Read {
             // temperature could wake it, so that waits until something uses it.
             let adapter_usage = gpu_counters::usage(&engines, adapter.luid);
             let awake = !adapter.sleeps || adapter_usage > 0.0;
-            let celsius = awake.then(|| kmt::temperature(adapter.luid)).flatten();
+            let perf = awake
+                .then(|| kmt::perf_data(adapter.luid))
+                .flatten()
+                .unwrap_or_default();
             gpu_counters::reading_with_usage(
                 adapter,
                 adapter_usage,
                 dedicated.as_deref(),
                 shared.as_deref(),
-                celsius,
+                perf,
             )
         })
         .collect();
@@ -298,7 +301,7 @@ mod kmt {
     };
     use windows_sys::Win32::Foundation::LUID;
 
-    use super::super::gpu_counters::{Adapter, Luid};
+    use super::super::gpu_counters::{Adapter, Luid, PerfReading};
 
     /// Bits of ``D3DKMT_ADAPTERTYPE``.
     const RENDERS: u32 = 1 << 0;
@@ -400,9 +403,11 @@ mod kmt {
         })
     }
 
-    /// The card's temperature in °C as its driver gives it, which is 0
-    /// from a driver that doesn't.
-    pub fn temperature(luid: Luid) -> Option<f64> {
+    /// The card's temperature in °C and fan speed in RPM from a single
+    /// ``D3DKMT_ADAPTER_PERFDATA`` query. Note that ``data.Power`` is in
+    /// tenths of a percent of TDP rather than watts, so ``power_watts`` is
+    /// left ``None`` here to avoid mislabelled units.
+    pub fn perf_data(luid: Luid) -> Option<PerfReading> {
         let mut open = D3DKMT_OPENADAPTERFROMLUID {
             AdapterLuid: LUID {
                 LowPart: luid.low,
@@ -418,8 +423,12 @@ mod kmt {
         // SAFETY: the structure this query answers with.
         let answered = unsafe { ask(open.hAdapter, KMTQAITYPE_ADAPTERPERFDATA, &mut data) };
         close(open.hAdapter);
-        // Tenths of a degree.
-        answered.then(|| f64::from(data.Temperature) / 10.0)
+        answered.then(|| PerfReading {
+            // Tenths of a degree.
+            temp_c: Some(f64::from(data.Temperature) / 10.0),
+            power_watts: None,
+            fan_rpm: (data.FanRPM > 0).then_some(data.FanRPM),
+        })
     }
 }
 
@@ -460,7 +469,7 @@ mod tests {
         let adapters = kmt::adapters();
         for adapter in &adapters {
             assert!(!adapter.name.is_empty());
-            let _ = kmt::temperature(adapter.luid);
+            let _ = kmt::perf_data(adapter.luid);
         }
         let mut counters = Counters::open();
         for _ in 0..2 {

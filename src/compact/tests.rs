@@ -34,6 +34,8 @@ pub(super) fn snapshot(second: u32) -> Snapshot {
             free: 8.0 - used,
             percent: used / 8.0 * 100.0,
         },
+        power_watts: None,
+        fan_rpm: None,
     });
     // Who is using it, which the same machine can tell.
     let share = |name: &str| match name {
@@ -124,6 +126,7 @@ pub(super) fn without_a_graphics_card(second: u32) -> Snapshot {
             cpu: *cpu,
             mem: *mem,
             gpu: None,
+            count: None,
         })
         .collect();
     let mut by_memory: Vec<_> = names.to_vec();
@@ -138,6 +141,7 @@ pub(super) fn without_a_graphics_card(second: u32) -> Snapshot {
             mem: *mem,
             cpu: *cpu,
             gpu: None,
+            count: None,
         })
         .collect();
     s
@@ -671,6 +675,23 @@ fn draws_hud_strip_in_dark_light_and_without_gpu() {
     hud_no_gpu.paint();
     hud_no_gpu.save("compact-hud-no-gpu");
     assert_eq!((hud_no_gpu.frame.width, hud_no_gpu.frame.height), (430, 36));
+}
+
+#[test]
+fn hud_strip_toggles_temps_net_disk_and_click_through() {
+    let mut hud = Shown::new(620, 36, 1.0, true);
+    hud.ui.set_hud(true);
+    hud.ui.set_hud_show_disk(true);
+    hud.ui.set_hud_click_through(true);
+    hud.paint();
+    hud.save("compact-hud-disk");
+    assert!(!hud.ui.get_hud_disk_io().is_empty());
+    let with_all = hud.frame.pixels.clone();
+
+    hud.ui.set_hud_show_temps(false);
+    hud.ui.set_hud_show_net(false);
+    hud.paint();
+    assert_ne!(with_all, hud.frame.pixels);
 }
 
 #[test]

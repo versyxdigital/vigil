@@ -46,17 +46,18 @@ src/
 │                        install eligibility, atomic .new/.old swap with rollback,
 │                        relaunch handoff and shared UpdateManager state machine
 ├── alerts.rs            sustained-breach alert engine (hysteresis, escalation, cooldowns,
-│                        probe outages and HTTPS TLS expiry alerts), bounded 100-entry
-│                        in-memory incident ring (GET /events), top-3 process capture at
-│                        onset, desktop sink hook and async webhook dispatcher
+│                        maintenance snooze/mute, wake-from-sleep grace, swap/battery/PSI/
+│                        net-error/slow-probe/fast-fill-disk/probe-outage/TLS-expiry rules),
+│                        bounded 100-entry in-memory incident ring (GET /events), top-3
+│                        process capture at onset, desktop sink hook and async webhook dispatcher
 ├── config.rs            settings.json: load (first-run defaults, legacy directory migration,
 │                        BOM), peek_settings (a read that never writes), validate,
 │                        is_web_address, is_probe_address, parse_tcp_target, merged,
 │                        atomic save; utilisation & temperature thresholds, alert settings,
 │                        optional api_token; MIN_/MAX_PROBE_TIMEOUT;
 │                        window.json (private port, Compact/HUD/Full/Settings places,
-│                        theme, live, always-on-top pin, HUD mode, expanded panel states,
-│                        tray meter, hotkey, and updater preferences)
+│                        theme, live, always-on-top pin, HUD mode, click-through & strip item
+│                        toggles, expanded panel states, tray meter, hotkey, and updater prefs)
 ├── desktop.rs           Windows desktop & tray helpers: global hotkey parser, HKCU Run
 │                        startup registry helper, live tray tooltip formatter, 8-step
 │                        quantised CPU/RAM tray meter icon & alert badge renderer
@@ -65,18 +66,21 @@ src/
 ├── log.rs               tracing: stdout, app.log (4 MiB cap; written only while logging
 │                        is on) and the last 2000 lines in memory; level and on/off
 │                        changed at run time; colour decisions
+├── systemd.rs           Linux pure-stdlib systemd sd_notify(3) helper (READY=1, WATCHDOG=1,
+│                        STOPPING=1 over NOTIFY_SOCKET; inert when unset or off Linux)
 ├── tray.rs              Windows: the launcher hand-off, the single-instance mutex, the
 │                        `tray` thread (icon, opt-in 8-step meter icon, live tooltip,
-│                        alert badges & NIF_INFO notifications, update menu item &
+│                        alert badges, mute/resume & click-through HUD toggles, NIF_INFO
+│                        notifications, WM_POWERBROADCAST wake guard, update menu item &
 │                        balloon click-through, global hotkey, menu, message loop) that
 │                        opens and owns every window, and what each opener falls back to;
 │                        retries an icon the taskbar can't take; holds a sign-out until
 │                        Vigil stops
 ├── frame.rs             Windows: what all the windows share (no title bar, remembered
-│                        place, always-on-top pin, mode switching, track bounds, DPI
-│                        changes, taskbar icons)
-├── history.rs           bounded in-memory ring buffer (900 samples, columnar) feeding
-│                        GET /history and seeding the compact window's sparklines on open
+│                        place, always-on-top pin, HUD click-through transparency, mode
+│                        switching, track bounds, DPI changes, taskbar icons)
+├── history.rs           bounded in-memory ring buffer (900 samples, columnar, including
+│                        CPU/GPU temps) feeding GET /history and seeding compact sparklines
 ├── window.rs            Windows: the full dashboard's window, a WebView2 control;
 │                        a quit while it is being made is no failure (not_made)
 ├── window_none.rs       its stand-in where it isn't built (MinGW without the feature)
@@ -107,46 +111,53 @@ src/
 │   └── tests.rs         draws, presses and types on it on every platform
 ├── snapshot.rs          shared data model + per-endpoint projections (views)
 ├── sampler.rs           the tick loop and its Clock (the period on a watch channel, so
-│                        set_interval retimes the running loop), refresh tiers,
-│                        SamplerState, the lazy per-generation ArcSwap JSON cache,
-│                        SamplerStats (self-footprint) and the readings watch channel
+│                        set_interval retimes the running loop), refresh tiers, lock-free
+│                        SamplerDemand (dormant 30-tick process throttling), SamplerState,
+│                        the lazy per-generation ArcSwap JSON cache, SamplerStats
+│                        (self-footprint + liveness timestamp) and the readings watch channel
 ├── metrics/             per-domain collectors, called from SamplerState::refresh
 │   ├── mod.rs           which collectors each platform compiles; bytes_to_gib, round1,
 │   │                    round2, without_marks (trademark signs out of CPU/GPU names)
 │   ├── battery.rs       battery & AC power (Windows GetSystemPowerStatus, Linux sysfs,
 │   │                    macOS IOKit; omitted on desktops; 15-tick slow tier)
-│   ├── cpu.rs           model, usage, per_core, freq, package temp, load average (Unix)
+│   ├── cgroup.rs        Linux cgroup v2 container memory-cap detector & reader (detected once;
+│   │                    zero per-tick syscalls on bare metal)
+│   ├── cpu.rs           model, usage, per_core, freq, physical_cores, package temp & source,
+│   │                    load average (Unix)
 │   ├── temp_windows.rs  Windows: the `cpu-temp` reader thread (shared memory, WMI, PDH)
 │   ├── temp_parse.rs    parsers for those sources (tested on every platform)
 │   ├── gpu.rs           the graphics cards: primary + full list across platforms
-│   ├── gpu_windows.rs   Windows: the `gpu` reader thread (PDH counters, D3DKMT multi-GPU)
+│   ├── gpu_windows.rs   Windows: the `gpu` reader thread (PDH counters, D3DKMT multi-GPU,
+│   │                    temp & fan RPM)
 │   ├── gpu_counters.rs  orders adapters and adds counters up (tested on every platform)
-│   ├── gpu_linux.rs     Linux: DRM sysfs (amdgpu) combined with optional NVML cards
+│   ├── gpu_linux.rs     Linux: DRM sysfs (amdgpu, hwmon power/fan) combined with NVML cards
 │   ├── gpu_nvidia_linux.rs Linux: optional `gpu-nvml` thread via `dlopen("libnvidia-ml.so.1")`
-│   │                    (dormant without NVIDIA PCI hardware; respects runtime_status)
+│   │                    (power draw, temp, VRAM; dormant without NVIDIA hardware; respects PM)
 │   ├── pdh.rs           Windows: one performance counter over all its instances
 │   ├── pressure.rs      Linux Pressure Stall Information (/proc/pressure; 5-tick slow tier)
-│   ├── smbios.rs        kind and maker of the memory fitted, from the firmware
-│   ├── mem.rs           total/used/free/percent + swap/pagefile (zero extra syscalls)
+│   ├── smbios.rs        memory type, maker, configured speed (MT/s) & DIMM slot counts
+│   ├── mem.rs           total/used/free/percent (cgroup v2 aware on Linux) + swap/pagefile
 │   ├── disk.rs          root + all mounts (statvfs / GetDiskFreeSpaceExW)
-│   │                    + I/O deltas (/proc/diskstats / IOCTL_DISK_PERFORMANCE)
+│   │                    + cached Windows PhysicalDrives slots (60-tick) + I/O deltas,
+│   │                    busy saturation, avg await latency & queue depth
 │   │                    + drive temperatures (hwmon / IOCTL_STORAGE_QUERY_PROPERTY, 30-tick)
 │   ├── net.rs           aggregate & per-iface live rates (no loopback; Windows NDIS filters,
 │   │                    discards & link speeds via one GetIfTable2 pass; Linux drops & speeds)
 │   ├── platform.rs      distro, kernel, uptime string, current user
-│   └── process.rs       top-N by memory, by CPU and by GPU share; PSS-or-RSS detection
+│   └── process.rs       top-N by memory, by CPU and by GPU share (with instance counts);
+│                        PSS-or-RSS detection
 └── server/              axum HTTP + WS layer
-    ├── mod.rs           routes() both listeners serve, the public (with optional auth::guard)
-    │                    and private routers, AppState, serve(), bind (port search),
-    │                    resolve_addr (host names looked up on the blocking pool),
-    │                    browsable, the probes client
+    ├── mod.rs           routes() both listeners serve, the public (with optional auth::guard
+    │                    plus unauthenticated GET /healthz) and private routers, AppState,
+    │                    serve(), bind (port search), resolve_addr, browsable, probes client
     ├── auth.rs          optional public read-only auth middleware (Bearer, Basic, HttpOnly
     │                    vigil_auth cookie) backed by hot-reloadable Arc<ArcSwap<String>>;
     │                    GET /auth/status, POST /auth, DELETE /auth
-    ├── control.rs       Panel (what Settings changes, test alerts, diagnostics export),
+    ├── control.rs       Panel (what Settings changes, test & snooze alerts, diagnostics export),
     │                    guard, and the /control API
-    ├── http.rs          POST /worker, GET /system, /network, /history, /events, /probes,
-    │                    /metrics; the dashboard's files; the public /control 404
+    ├── http.rs          POST /worker, GET /system & /network (with weak ETag/304), /history,
+    │                    /events, /probes, /metrics, /healthz; dashboard files (ETag/304 on
+    │                    non-hashed assets); the public /control 404
     ├── metrics_export.rs lazy Prometheus 0.0.4 exposition renderer for GET /metrics
     ├── ws.rs            WebSocket upgrade, connection cap and per-client push loop
     ├── worker.rs        single-use 5-second ids for the WS handshake; generate_id
@@ -195,14 +206,15 @@ payload (`skip_serializing_if`):
 | Metric | Linux | Windows | macOS |
 |---|---|---|---|
 | Disk usage | `statvfs` (psutil/df arithmetic) | `GetDiskFreeSpaceExW` | `statvfs` |
-| Disk I/O + IOPS | `/proc/diskstats`, every `/sys/block` device but `loop*` and `ram*` (whole disks, and stacked `dm-N` / `mdN` counted again on top of them) | `IOCTL_DISK_PERFORMANCE` on `\\.\PhysicalDriveN` | zeros |
+| Disk I/O, IOPS, saturation & latency | `/proc/diskstats` (bytes, IOPS, `busy_percent`, `avg_await_ms`, `queue_depth`), every `/sys/block` device but `loop*` and `ram*` (whole disks, and stacked `dm-N` / `mdN` counted again on top of them) | `IOCTL_DISK_PERFORMANCE` on cached active `\\.\PhysicalDriveN` slots (bytes, IOPS, `busy_percent`, `avg_await_ms`, `queue_depth`) | zeros / left out |
 | Disk I/O per partition (`disks[].io`) | `/proc/diskstats`, the partition's row | `IOCTL_DISK_PERFORMANCE` on `\\.\C:` (drive letters only) | left out |
 | Drive temperature (`disks[].temp`) | `/sys/block/<dev>/device/hwmon` (unwrapping `dm-` slaves; 30-tick) | `IOCTL_STORAGE_QUERY_PROPERTY` (`StorageDeviceTemperatureProperty`, admin-free on NVMe; 30-tick) | left out |
-| CPU temperature | sysinfo components, then `/sys/class/thermal` | HWiNFO / Afterburner shared memory, LibreHardwareMonitor or OpenHardwareMonitor WMI, live ACPI thermal zone, else `0` | sysinfo components |
-| GPU (`gpu`, `gpus[]`) | `/sys/class/drm` (`amdgpu`) + optional `gpu-nvml` thread via `dlopen("libnvidia-ml.so.1")`, multi-GPU | "GPU Engine" / "GPU Adapter Memory" PDH counters, `D3DKMT` for name, memory size and temperature, multi-GPU | `null` / left out |
+| CPU temperature & source | sysinfo components, then `/sys/class/thermal` | HWiNFO / Afterburner shared memory, LibreHardwareMonitor or OpenHardwareMonitor WMI, live ACPI thermal zone, else `0` | sysinfo components |
+| GPU (`gpu`, `gpus[]`) | `/sys/class/drm` (`amdgpu`, `hwmon` power/fan) + optional `gpu-nvml` thread via `dlopen("libnvidia-ml.so.1")` (power draw), multi-GPU | "GPU Engine" / "GPU Adapter Memory" PDH counters, `D3DKMT` for name, memory size, temperature and fan RPM, multi-GPU | `null` / left out |
 | GPU per process (`gpu`, `processes_by_gpu`) | left out | the same counters, by pid | left out |
-| Memory type and maker | SMBIOS table, root only, else `""` | SMBIOS table (`GetSystemFirmwareTable`) | `""` |
+| Memory hardware & container limits | SMBIOS Type 17 (root only: type, maker, speed MT/s, slots); cgroup v2 memory cap & working set when capped | SMBIOS Type 17 (`GetSystemFirmwareTable`: type, maker, speed MT/s, slots) | `""` / left out |
 | Swap / pagefile (`mem.swap_*`) | `sys.total_swap()` / `used_swap()` | `sys.total_swap()` / `used_swap()` | `sys.total_swap()` / `used_swap()` |
+| Service integration | `systemd` `sd_notify(3)` (`READY=1`, `WATCHDOG=1`, `STOPPING=1`) when `NOTIFY_SOCKET` is set | system tray, native Slint windows, WebView2 window, wake-from-sleep guard (`WM_POWERBROADCAST`) | headless (`launchd`) |
 | Pressure Stall (`pressure`) | `/proc/pressure/{cpu,memory,io}` (5-tick) | left out | left out |
 | Battery / AC power (`battery`) | `/sys/class/power_supply` (15-tick; left out on desktops) | `GetSystemPowerStatus` (15-tick; left out on desktops) | IOKit `IOPSCopyPowerSourcesInfo` (15-tick; left out on desktops) |
 | Load average | `getloadavg(3)` | `null` | `getloadavg(3)` |
@@ -286,7 +298,10 @@ WebSocket frames are not tied to sampler ticks: each session runs its own
 timer and re-reads `AppState::push_interval_ms` before every frame, so a
 frame carries whatever buffer is newest when it goes out.
 
-On the public API (guarded by `auth::guard` whenever `api_token` is non-empty),
+On the public API (guarded by `auth::guard` whenever `api_token` is non-empty,
+with `GET /healthz` intentionally mounted outside the guard for unauthenticated
+liveness probes), `/system` and `/network` emit weak generation `ETag`s
+(`W/"<gen>"`) and return `304 Not Modified` on matching `If-None-Match`,
 `/probes` deduplicates live HTTP/HTTPS (`HEAD` → `GET` on 405, plus hourly TLS
 leaf expiry) and `tcp://host:port` checks through a shared single-flight
 `ProbeRunner` (15 s TTL cache, 60-sample rolling history) and feeds results
@@ -337,6 +352,9 @@ supervisor and start programs.
             +-- probe monitor -------- 30 s fallback task checking configured
             |                          probes when alerts are on and no viewer
             |                          has polled /probes recently
+            +-- systemd watchdog ----- Linux only, spawned only when NOTIFY_SOCKET
+            |                          and WATCHDOG_USEC are set; pings WATCHDOG=1
+            |                          at half the watchdog period while healthy
             +-- startup update check - one-shot task 5 s after launch (when
             |                          enabled); queries GitHub Releases with
             |                          ETag and notifies the Windows tray on hit
@@ -460,10 +478,13 @@ first add fails.
 Menu choices reach the supervisor as `supervisor::Command`s over one
 unbounded channel, the same one `Panel` (Settings and the control API) sends
 on. The menu's connection count is the public server's `active_ws` counter,
-which `main` creates and shares with both. The hidden window also takes
-`WM_COMMAND` with a menu id in the low word of `wParam`, which `tray.rs`
-offers to scripts: 1 Restart, 2 Quit, 5 Open Vigil, 7 Open in browser,
-8 Settings, 9 Stop or Start serving, 10 Full dashboard.
+which `main` creates and shares with both. The hidden window also takes `WM_COMMAND` with a menu id in the low word of
+`wParam`, which `tray.rs` offers to scripts: 1 Restart, 2 Quit, 5 Open Vigil,
+7 Open in browser, 8 Settings, 9 Stop or Start serving, 10 Full dashboard,
+11 Update, 12 Mute alerts (30 min), 13 Mute alerts (2 hours), 14 Resume alerts,
+and 15 Toggle click-through HUD. It also handles `WM_POWERBROADCAST`
+(`PBT_APMRESUMESUSPEND` / `PBT_APMRESUMEAUTOMATIC`) to trigger the 15-second
+wake-from-sleep alert grace window.
 
 What each opener shows, and what it falls back to (each fallback is logged
 as a warning once per run):
@@ -757,13 +778,14 @@ failing test.
 | Route | Does |
 |---|---|
 | `GET /control/session?token=&next=` | Starts the window's session (303 + cookie; 401 for a wrong token) |
-| `GET /control/status` | `version`; the supervisor's `Status` (`serving`, `listen`, `url`, `address`, `port`, `address_from_cli`, `port_from_cli`, `error`); the public server's `connections {active, max}`; `uptime_secs`; `paths {settings, log}`; `log_level_locked`; `footprint {last_tick_ms, avg_tick_ms, rss_mib, cpu_percent}` |
+| `GET /control/status` | `version`; the supervisor's `Status` (`serving`, `listen`, `url`, `address`, `port`, `address_from_cli`, `port_from_cli`, `error`); the public server's `connections {active, max}`; `uptime_secs`; `paths {settings, log}`; `log_level_locked`; `footprint {last_tick_ms, avg_tick_ms, rss_mib, cpu_percent}`; optional `alerts_snoozed_until_ms` |
 | `GET /control/settings` | The settings file, read on the blocking pool with `config::peek_settings`, which never writes it: the defaults if it is missing, can't be read or doesn't parse |
 | `PUT /control/settings` | A JSON object of the keys to change, laid over the file (not the settings in use): validated, applied to the running server, then saved. 200 `{settings, status}` |
 | `POST /control/server/{start,stop,restart}` | Same as the tray menu; 200 with the status body |
 | `GET /control/logs?after=N` | `{lines: [{seq, text}], newest}`: lines numbered above `N` from the in-memory buffer (the last 2000) |
 | `POST /control/open/{logs,settings,browser}` | Opens the log folder, the settings file, or the public dashboard in the default browser (with `explorer.exe`, `open` or `xdg-open`); 204 |
 | `POST /control/alerts/test` | Sends a synthetic test alert through the Windows tray and/or configured webhook (optional JSON overrides for unsaved form fields); 200 `{message}`, 400 invalid/no channels, 502 upstream webhook failure |
+| `POST /control/alerts/snooze` | Mutes alert notifications for `{ "minutes": 1..=1440 }` (`0` clears the mute immediately); 200 `{ snoozed_until_ms }`, 400 out of range |
 | `GET /control/update` | Current `UpdateSnapshot` (phase, current/latest version, release info, progress, staged binary metadata, install eligibility, preferences, error) |
 | `POST /control/update/check` | Triggers a manual GitHub Releases check (deduplicated if already busy); 200 `UpdateSnapshot` |
 | `POST /control/update/download` | Starts streaming and verifying `SHA256SUMS.txt` and `vigil.exe` in the background; 200 `UpdateSnapshot`, 409 if no update is available |
@@ -905,10 +927,17 @@ renderer, with no WebView2, no GPU and no windowing library.
   `window.json`. The compress/expand buttons (`Ask::EnterHud` /
   `Ask::LeaveHud`) persist the outgoing mode's `WindowPlace`, flip `hud_mode`,
   and resize into the 36-logical-px horizontal HUD strip (live CPU, GPU, RAM,
-  and compact network rates) or back to the vertical card stack. While in HUD
-  mode, the 30 s service-check timer is paused (the background probe monitor
-  handles alerting if enabled). The tray's global hotkey (`WM_HOTKEY`) calls
-  `compact::toggle` to show/restore or hide the window.
+  optional temperatures, compact network rates and optional disk I/O) or back
+  to the vertical card stack. Optional **Click-through HUD** mode
+  (`frame::set_click_through`) adds `WS_EX_LAYERED | WS_EX_TRANSPARENT` at 88%
+  opacity (with a subtle violet border cue) strictly while in HUD mode,
+  always restoring opaque interactive mode when switched off or leaving HUD
+  mode, and can always be toggled back off from the tray menu or Settings →
+  Connections. While in HUD mode (or minimised/closed), the compact window
+  marks `SamplerDemand::set_compact_processes(false)` and pauses its 30 s
+  service-check timer (the background probe monitor handles alerting if
+  enabled). The tray's global hotkey (`WM_HOTKEY`) calls `compact::toggle` to
+  show/restore or hide the window.
 - **Shared with Settings.** Everything above that isn't about readings is
   in [src/native/](../src/native/mod.rs) and frame.rs: `surface.rs`,
   `bar.rs`, `keys.rs`, `clipboard.rs`, and `shell.rs`, the
@@ -1160,6 +1189,10 @@ can't read counts as empty.
 | `paused` | `true` while the compact window is static (written only while true) |
 | `always_on_top` | `true` while the compact/HUD window is pinned above other windows (written only while true) |
 | `hud_mode` | `true` while the compact window is collapsed into the 36 px HUD strip (written only while true) |
+| `hud_click_through` | `true` when HUD strip click-through transparency is enabled (written only while true) |
+| `hud_hide_temps` | `true` when CPU/GPU temperatures are hidden in the HUD strip (written only while true) |
+| `hud_hide_net` | `true` when network rates are hidden in the HUD strip (written only while true) |
+| `hud_show_disk` | `true` when the compact disk I/O pill is shown in the HUD strip (written only while true) |
 | `cpu_cores_open` | `true` while the compact window's CPU card per-core grid is expanded (written only while true) |
 | `net_interfaces_open` | `true` while the compact window's Network card interface list is expanded (written only while true) |
 | `services_open` | `true` while the compact window's Services panel is expanded (written only while true) |
@@ -1244,17 +1277,17 @@ collector.
 | `compact/view.rs`, `compact/spark.rs`, `desktop.rs`, `settings/form.rs`, `settings/log.rs`, `native/{surface,bar,keys,clipboard}.rs`, `ico.rs` | every platform | the wording, compact HUD rates, non-finite process guards, disk and history rules, sparkline curves and HiDPI tint padding, hotkey parsing, startup command quoting, live tray tooltips, 8-step meter icon and badge rendering, form verdicts, log folding, pixel blending, hit-test parts (compact and HUD), key mapping, bounded UTF-16 clipboard decoding, icon picking (including the real favicon.ico) |
 | `compact/host.rs`, `settings/host.rs` | Windows | the real windows: open, paint, mouse, keys (Settings, with a stand-in supervisor), close, and close again; which service links open (`link_to_open`) |
 | `tray.rs`, `window.rs`, `frame.rs`, `native/shell.rs` | Windows | the menu's status words, tooltip, colour-code stripping, the menu's dot, `PendingUrl` coalescing, the sign-out wait (`ShutDown`); the page's words and theme script, theme canvas colour (`canvas_colorref`), coordinate packing, which links leave, closing again or mid-borrow, a quit while the control is made (`not_made`); the place check; position decoding and lost mouse capture (`WM_CAPTURECHANGED`, `WM_CANCELMODE`) |
-| `sampler.rs`, `history.rs` | every platform | the tick's range; the `Clock` taking on a new period (from the last tick, no burst, ending with its `Sampler`); `set_interval` passing on only real changes; the real sampler starting at an interval set while stopped, and retimed without starting again; lazy `CachedJson` on-demand serialisation and generation reuse; `SamplerStats` EMA and self-footprint; `HistoryStore` ring capping, per-mount alignment/pruning, single-disk zero-rate fallback and `f32` overflow clamping |
+| `sampler.rs`, `history.rs`, `systemd.rs` | every platform | the tick's range; the `Clock` taking on a new period (from the last tick, no burst, ending with its `Sampler`); `set_interval` passing on only real changes; the real sampler starting at an interval set while stopped, and retimed without starting again; `SamplerDemand` dormant/active wake-up rules; lazy `CachedJson` on-demand serialisation and generation reuse; `SamplerStats` EMA, self-footprint and `is_healthy` staleness window; `HistoryStore` ring capping (including CPU/GPU temperatures), per-mount alignment/pruning, single-disk zero-rate fallback and `f32` overflow clamping; `systemd::parse_watchdog_usec` |
 | `supervisor.rs` | every platform | binds real `127.0.0.1` ports: stop and start, moving ports, a taken port leaving the server as it was, a live cap change, a CLI port holding until one is chosen, `run` answering commands; a server that stops by itself ending a run nothing else can end, and not one that stays up; in a searching copy, choosing the configured port or the one in use, and a new address keeping the port found; the same address by another name. It never starts the sampler |
-| `alerts.rs` | every platform | sustained breach timing, recovery hysteresis, cooldowns, top-3 process capture, webhook payload formatting (`generic`, `ntfy`, `discord`, `slack`), probe outage & HTTPS TLS expiry rules (including keeping active TLS alerts open while an expired-cert HTTPS probe is down) |
+| `alerts.rs` | every platform | sustained breach timing, recovery hysteresis, cooldowns, maintenance mute/snooze and wake-from-sleep grace, swap/battery/PSI/network-error-burst/slow-probe/fast-fill-disk rules, top-3 process capture, webhook payload formatting (`generic`, `ntfy`, `discord`, `slack`), probe outage & HTTPS TLS expiry rules (including keeping active TLS alerts open while an expired-cert HTTPS probe is down) |
 | `diagnostics.rs` | every platform | privacy-safe Markdown snapshot rendering (token/webhook redaction, disk filtering/deduplication, failed HTTP status formatting, CPU process fallback) |
 | `updater.rs` | every platform | SemVer 2.0.0 parsing and ordering, pinned HTTPS and redirect downgrade allowlist, `SHA256SUMS.txt` parsing (BOM/CRLF/GNU `*`/conflicting-entry rejection), install eligibility detection, verified `.new`/`.old` swap and automatic rollback, `.old`/staging cleanup, and end-to-end mock loopback HTTP checks (ETag `304`, rate limits, streaming download, PE + SHA-256 verification and mismatch rejection) |
-| `server/mod.rs` (`bind_tests` & router tests), `server/auth.rs`, `server/control.rs`, `server/metrics_export.rs`, `server/probes.rs` | every platform | `resolve_addr`, `browsable`, the port search, route-layered public auth and `DELETE /auth` cookie clearing; constant-time token matching, multiple `Cookie` headers, conditional `Secure` attribute, `Cache-Control: no-store`; the `Host` and `Origin` allow-lists and `/control/update/*` preference/refusal paths; Prometheus 0.0.4 exposition (label escaping, byte formatting, orphan header prevention, duplicate label deduplication, `vigil_probe_latency_seconds`); `ProbeRunner` timeout clamping, single-flight coalescing & leader-cancellation wakeup, `tcp://` & IPv6 probing, and X.509 ASN.1 `Validity.notAfter` DER parsing |
-| `config.rs`, `log.rs` | every platform | `window.json` from older versions, partial settings, `validate` (HTTP/HTTPS/TCP/IPv6 addresses, cookie-safe `api_token`, thresholds and alerts), `is_web_address`, `is_probe_address`, `Debug` secret redaction, `merged`, the BOM, `peek_settings` never writing, each settings problem logged once; the log file written only while logging is on, the log buffer's numbering, the level directive |
+| `server/mod.rs` (`bind_tests` & router tests), `server/auth.rs`, `server/control.rs`, `server/http.rs`, `server/metrics_export.rs`, `server/probes.rs` | every platform | `resolve_addr`, `browsable`, the port search, route-layered public auth, unauthenticated `GET /healthz` (200 ok / 503 stale, no dormant demand wake), and `DELETE /auth` cookie clearing; constant-time token matching, multiple `Cookie` headers, conditional `Secure` attribute, `Cache-Control: no-store`; `If-None-Match` / `ETag` `304` handling on `/system`, `/network` and static assets; the `Host` and `Origin` allow-lists, `/control/alerts/snooze`, and `/control/update/*` preference/refusal paths; Prometheus 0.0.4 exposition (`vigil_build_info`, GPU power/fan, disk saturation/await/queue/per-mount rates, net errors/drops/speed, probe uptime, alerts snoozed, label escaping, orphan header prevention, duplicate label deduplication); `ProbeRunner` timeout clamping, single-flight coalescing & leader-cancellation wakeup, `tcp://` & IPv6 probing, and X.509 ASN.1 `Validity.notAfter` DER parsing |
+| `config.rs`, `log.rs` | every platform | `window.json` from older versions (including HUD strip toggles), partial settings, `validate` (HTTP/HTTPS/TCP/IPv6 addresses, cookie-safe `api_token`, thresholds and alerts), `is_web_address`, `is_probe_address`, `Debug` secret redaction, `merged`, the BOM, `peek_settings` never writing, each settings problem logged once; the log file written only while logging is on, the log buffer's numbering, the level directive |
 | `snapshot.rs` | every platform | the wire format: temperature 0, `gpu` null, `disks` and `io`, when `processes_by_gpu` and process `gpu` appear |
-| `metrics/` | every platform, except as noted | `temp_parse` (including corrupt-header overflow bounds), `gpu_counters` (multi-GPU ordering and counter sums), `gpu_nvidia_linux` (PCI display filter, bus ID normalisation, temperature plausibility), `smbios`, `mem` (swap conversions), `pressure` (`/proc/pressure` parser), `battery` (Windows status mapping and Linux sysfs/UPS/signed-current parsing), `disk` (block device stripping, hwmon & Windows temperature descriptor parsing; one volume-counter test on Windows only), CPU brand tidying, per-core sanitisation and Unix temperature plausibility, uptime wording, `without_marks`, GPU memory, process list tie-breaking and GPU ordering, network aggregate + per-adapter rates and link speeds; `gpu_linux` multi-GPU tests over a made-up `/sys/class/drm`, on Linux only; on Windows, `gpu_windows` smoke, TDR recovery and memory-counter retry tests, and `temp_windows` WMI naming and empty-namespace fallback |
+| `metrics/` | every platform, except as noted | `temp_parse` (including corrupt-header overflow bounds), `gpu_counters` (multi-GPU ordering and counter sums), `gpu_nvidia_linux` (PCI display filter, bus ID normalisation, temperature plausibility), `smbios` (type, maker, speed MT/s, DIMM slots), `mem` (swap conversions), `cgroup` (Linux cgroup v2 `memory.max`, `inactive_file` and working-set calculation), `pressure` (`/proc/pressure` parser), `battery` (Windows status mapping and Linux sysfs/UPS/signed-current parsing), `disk` (block device stripping, saturation/await/queue-depth computation, hwmon & Windows temperature descriptor parsing; one volume-counter test on Windows only), CPU brand tidying, per-core sanitisation and Unix temperature plausibility, uptime wording, `without_marks`, GPU memory, process list tie-breaking, instance counts and GPU ordering, network aggregate + per-adapter rates and link speeds; `gpu_linux` multi-GPU & hwmon power/fan tests over a made-up `/sys/class/drm`, on Linux only; on Windows, `gpu_windows` smoke, TDR recovery and memory-counter retry tests, and `temp_windows` WMI naming and empty-namespace fallback |
 
-Nothing unit-tests `ws.rs`, `worker.rs`, `http.rs`, `pdh.rs`, the process
+Nothing unit-tests `ws.rs`, `worker.rs`, `pdh.rs`, the process
 collectors (`collect_top`, `collect_top_cpu`, `collect_top_gpu`,
 `detect_pss`) or the guard as middleware.
 

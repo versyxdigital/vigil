@@ -286,47 +286,175 @@ fn nodev_filesystems() -> std::collections::HashSet<String> {
     set
 }
 
-/// Cumulative disk counters since boot: one device's own (a partition or
-/// volume), or the sum over the whole disks.
+/// How a platform's disk counters express busy time, carried inside the same
+/// read or IOCTL that already collects byte and op counts.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum BusySource {
+    #[default]
+    None,
+    /// Linux ``/proc/diskstats`` column 12: cumulative milliseconds spent doing I/O.
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    BusyTimeMs(u64),
+    /// Windows ``DISK_PERFORMANCE``: cumulative 100-ns ``IdleTime`` and ``QueryTime``.
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    WindowsIdleQuery { idle_100ns: u64, query_100ns: u64 },
+}
+
+/// Cumulative disk counters since boot for one device (a partition, volume,
+/// or whole physical drive).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct IoCounters {
     read_bytes: u64,
     write_bytes: u64,
     read_ops: u64,
     write_ops: u64,
+    /// Cumulative time spent servicing read + write requests, in microseconds.
+    rw_time_us: u64,
+    busy: BusySource,
+    /// Instantaneous number of in-flight I/O operations.
+    queue_depth: Option<u32>,
 }
 
-impl IoCounters {
-    // No counters to add up on macOS.
-    #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
-    fn add(&mut self, other: &IoCounters) {
-        self.read_bytes = self.read_bytes.saturating_add(other.read_bytes);
-        self.write_bytes = self.write_bytes.saturating_add(other.write_bytes);
-        self.read_ops = self.read_ops.saturating_add(other.read_ops);
-        self.write_ops = self.write_ops.saturating_add(other.write_ops);
+/// Busy share of ``elapsed`` seconds in percent (``0.0``..=``100.0``), or
+/// ``None`` when counters reset or busy timing is unavailable.
+fn busy_percent(now: BusySource, last: BusySource, elapsed: f64) -> Option<f64> {
+    if elapsed <= 0.0 || !elapsed.is_finite() {
+        return None;
+    }
+    match (now, last) {
+        (BusySource::BusyTimeMs(cur), BusySource::BusyTimeMs(old)) => {
+            if cur < old {
+                return None;
+            }
+            let delta_ms = (cur - old) as f64;
+            Some(super::round1(
+                (delta_ms / (elapsed * 1000.0) * 100.0).clamp(0.0, 100.0),
+            ))
+        }
+        (
+            BusySource::WindowsIdleQuery {
+                idle_100ns: cur_idle,
+                query_100ns: cur_query,
+            },
+            BusySource::WindowsIdleQuery {
+                idle_100ns: old_idle,
+                query_100ns: old_query,
+            },
+        ) => {
+            if cur_query < old_query {
+                return None;
+            }
+            let dq = cur_query - old_query;
+            if dq == 0 {
+                return Some(0.0);
+            }
+            let di = cur_idle.saturating_sub(old_idle);
+            let pct = ((1.0 - di as f64 / dq as f64) * 100.0).clamp(0.0, 100.0);
+            Some(super::round1(pct))
+        }
+        _ => None,
     }
 }
 
 /// What was read and written between two readings of the same counters,
-/// ``elapsed`` seconds apart, per second. Counters that went backwards
-/// (a volume taken away and put back) count as nothing.
+/// ``elapsed`` seconds apart, per second, alongside saturation and mean
+/// request latency. Counters that went backwards (a volume taken away and
+/// put back) count as nothing.
 fn rates(now: IoCounters, last: IoCounters, elapsed: f64) -> DiskIo {
     if elapsed <= 0.0 {
         return DiskIo::default();
     }
     let rate = |cur: u64, old: u64| (cur.saturating_sub(old) as f64 / elapsed).round() as u64;
+    let delta_ops = now
+        .read_ops
+        .saturating_sub(last.read_ops)
+        .saturating_add(now.write_ops.saturating_sub(last.write_ops));
+    let avg_await_ms =
+        if delta_ops > 0 && now.busy != BusySource::None && now.rw_time_us >= last.rw_time_us {
+            let delta_us = now.rw_time_us - last.rw_time_us;
+            Some(super::round2(delta_us as f64 / 1000.0 / delta_ops as f64))
+        } else {
+            None
+        };
     DiskIo {
         read_bytes_per_sec: rate(now.read_bytes, last.read_bytes),
         write_bytes_per_sec: rate(now.write_bytes, last.write_bytes),
         read_iops: rate(now.read_ops, last.read_ops),
         write_iops: rate(now.write_ops, last.write_ops),
+        busy_percent: busy_percent(now.busy, last.busy, elapsed),
+        avg_await_ms,
+        queue_depth: now.queue_depth,
+    }
+}
+
+/// Combines per-physical-drive deltas into whole-machine ``DiskIo``: sums
+/// throughput, IOPS and queue depth, takes the maximum busy% across drives
+/// (bottleneck saturation), and computes the ops-weighted mean latency.
+#[cfg_attr(not(any(target_os = "linux", windows, test)), allow(dead_code))]
+fn aggregate_rates(
+    now_map: &HashMap<String, IoCounters>,
+    last_map: &HashMap<String, IoCounters>,
+    elapsed: f64,
+) -> DiskIo {
+    if elapsed <= 0.0 {
+        return DiskIo::default();
+    }
+    let mut read_bps: u64 = 0;
+    let mut write_bps: u64 = 0;
+    let mut read_iops: u64 = 0;
+    let mut write_iops: u64 = 0;
+    let mut max_busy: Option<f64> = None;
+    let mut total_rw_us: u64 = 0;
+    let mut total_ops_for_await: u64 = 0;
+    let mut total_queue: u32 = 0;
+    let mut any_queue = false;
+
+    for (key, &now_c) in now_map {
+        let Some(&last_c) = last_map.get(key) else {
+            continue;
+        };
+        let one = rates(now_c, last_c, elapsed);
+        read_bps = read_bps.saturating_add(one.read_bytes_per_sec);
+        write_bps = write_bps.saturating_add(one.write_bytes_per_sec);
+        read_iops = read_iops.saturating_add(one.read_iops);
+        write_iops = write_iops.saturating_add(one.write_iops);
+        if let Some(b) = one.busy_percent {
+            max_busy = Some(max_busy.map_or(b, |prev| prev.max(b)));
+        }
+        if now_c.busy != BusySource::None && now_c.rw_time_us >= last_c.rw_time_us {
+            let d_ops = now_c
+                .read_ops
+                .saturating_sub(last_c.read_ops)
+                .saturating_add(now_c.write_ops.saturating_sub(last_c.write_ops));
+            if d_ops > 0 {
+                total_rw_us = total_rw_us.saturating_add(now_c.rw_time_us - last_c.rw_time_us);
+                total_ops_for_await = total_ops_for_await.saturating_add(d_ops);
+            }
+        }
+        if let Some(q) = one.queue_depth {
+            total_queue = total_queue.saturating_add(q);
+            any_queue = true;
+        }
+    }
+
+    let avg_await_ms = (total_ops_for_await > 0)
+        .then(|| super::round2(total_rw_us as f64 / 1000.0 / total_ops_for_await as f64));
+
+    DiskIo {
+        read_bytes_per_sec: read_bps,
+        write_bytes_per_sec: write_bps,
+        read_iops,
+        write_iops,
+        busy_percent: max_busy,
+        avg_await_ms,
+        queue_depth: any_queue.then_some(total_queue),
     }
 }
 
 #[derive(Clone, Debug)]
 pub struct DiskIoPrev {
     at: Instant,
-    counters: IoCounters,
+    drives: HashMap<String, IoCounters>,
 }
 
 #[cfg(target_os = "linux")]
@@ -372,9 +500,12 @@ fn parse_diskstats(raw: &str) -> HashMap<String, IoCounters> {
         }
         // /proc/diskstats column order (0-indexed, after the leading
         // major/minor/dev fields):
-        //   3: reads completed   5: sectors read
-        //   7: writes completed  9: sectors written
+        //   3: reads completed    5: sectors read      6: ms spent reading
+        //   7: writes completed   9: sectors written  10: ms spent writing
+        //  11: I/Os in progress  12: ms spent doing I/Os
         let num = |i: usize| f[i].parse::<u64>().unwrap_or(0);
+        let rw_ms = num(6).saturating_add(num(10));
+        let queue = u32::try_from(num(11)).unwrap_or(u32::MAX);
         all.insert(
             f[2].to_string(),
             IoCounters {
@@ -384,6 +515,9 @@ fn parse_diskstats(raw: &str) -> HashMap<String, IoCounters> {
                 // sector size — see Documentation/iostats.rst.
                 read_bytes: num(5).saturating_mul(512),
                 write_bytes: num(9).saturating_mul(512),
+                rw_time_us: rw_ms.saturating_mul(1000),
+                busy: BusySource::BusyTimeMs(num(12)),
+                queue_depth: Some(queue),
             },
         );
     }
@@ -401,17 +535,17 @@ fn stat_name(device: &str) -> Option<String> {
 }
 
 #[cfg(target_os = "linux")]
-fn read_io_counters() -> Option<IoCounters> {
+fn read_io_counters(_drives: &mut PhysicalDrives) -> Option<HashMap<String, IoCounters>> {
     let stats = diskstats();
     if stats.is_empty() {
         return None;
     }
     let allowed = whole_disks();
-    let mut c = IoCounters::default();
-    for (_, one) in stats.iter().filter(|(name, _)| allowed.contains(*name)) {
-        c.add(one);
-    }
-    Some(c)
+    let per_drive: HashMap<String, IoCounters> = stats
+        .into_iter()
+        .filter(|(name, _)| allowed.contains(name))
+        .collect();
+    (!per_drive.is_empty()).then_some(per_drive)
 }
 
 /// ``IOCTL_DISK_PERFORMANCE`` on one device: a physical drive
@@ -466,34 +600,68 @@ fn disk_performance(device: &str) -> Option<IoCounters> {
     if ok == 0 {
         return None;
     }
+    // ``ReadTime``, ``WriteTime``, ``IdleTime`` and ``QueryTime`` are in
+    // 100-nanosecond ticks.
+    let rw_100ns = (perf.ReadTime.max(0) as u64).saturating_add(perf.WriteTime.max(0) as u64);
     Some(IoCounters {
         read_bytes: perf.BytesRead.max(0) as u64,
         write_bytes: perf.BytesWritten.max(0) as u64,
         read_ops: u64::from(perf.ReadCount),
         write_ops: u64::from(perf.WriteCount),
+        rw_time_us: rw_100ns / 10,
+        busy: BusySource::WindowsIdleQuery {
+            idle_100ns: perf.IdleTime.max(0) as u64,
+            query_100ns: perf.QueryTime.max(0) as u64,
+        },
+        queue_depth: Some(perf.QueueDepth),
     })
 }
 
-/// Sum the counters of every ``\\.\PhysicalDriveN``, the same source
+/// Cached indices of active Windows physical drives (``\\.\PhysicalDriveN``)
+/// discovered on the 60-tick disk list cadence so fast ticks do not issue 32
+/// failing ``CreateFileW`` syscalls every second. Zero-sized on non-Windows.
+#[derive(Debug, Default)]
+pub struct PhysicalDrives {
+    #[cfg(windows)]
+    indices: Vec<u32>,
+    #[cfg(windows)]
+    scanned: bool,
+}
+
+impl PhysicalDrives {
+    /// Re-scans physical drive slots (called on tick 0 and every 60 ticks).
+    pub fn refresh(&mut self) {
+        #[cfg(windows)]
+        {
+            const MAX_PHYSICAL_DRIVES: u32 = 32;
+            self.indices.clear();
+            for n in 0..MAX_PHYSICAL_DRIVES {
+                if disk_performance(&format!(r"\\.\PhysicalDrive{n}")).is_some() {
+                    self.indices.push(n);
+                }
+            }
+            self.scanned = true;
+        }
+    }
+}
+
+/// Read counters for every discovered ``\\.\PhysicalDriveN``, the same source
 /// psutil's ``disk_io_counters`` uses. Querying physical drives rather
 /// than volumes avoids double-counting a disk with several partitions,
 /// the Windows analogue of the whole-disk filter on Linux.
 #[cfg(windows)]
-fn read_io_counters() -> Option<IoCounters> {
-    // psutil's upper bound. Drive numbers can have gaps (an unplugged USB
-    // disk keeps its slot until reboot), so probe the whole range; a
-    // missing drive fails ``CreateFileW`` immediately.
-    const MAX_PHYSICAL_DRIVES: u32 = 32;
-
-    let mut c = IoCounters::default();
-    let mut any = false;
-    for n in 0..MAX_PHYSICAL_DRIVES {
-        if let Some(one) = disk_performance(&format!(r"\\.\PhysicalDrive{n}")) {
-            any = true;
-            c.add(&one);
+fn read_io_counters(drives: &mut PhysicalDrives) -> Option<HashMap<String, IoCounters>> {
+    if !drives.scanned {
+        drives.refresh();
+    }
+    let mut map = HashMap::with_capacity(drives.indices.len());
+    for &n in &drives.indices {
+        let dev = format!(r"\\.\PhysicalDrive{n}");
+        if let Some(one) = disk_performance(&dev) {
+            map.insert(dev, one);
         }
     }
-    any.then_some(c)
+    (!map.is_empty()).then_some(map)
 }
 
 /// The counters of the volume mounted at a drive root (``C:\``). A volume
@@ -518,24 +686,27 @@ fn volume_device(mountpoint: &str) -> Option<String> {
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]
-fn read_io_counters() -> Option<IoCounters> {
+fn read_io_counters(_drives: &mut PhysicalDrives) -> Option<HashMap<String, IoCounters>> {
     None
 }
 
-pub fn collect_io(prev: &mut Option<DiskIoPrev>) -> DiskIo {
-    let Some(now_c) = read_io_counters() else {
+pub fn collect_io(prev: &mut Option<DiskIoPrev>, drives: &mut PhysicalDrives) -> DiskIo {
+    let Some(now_map) = read_io_counters(drives) else {
         return DiskIo::default();
     };
     let now = Instant::now();
     let Some(last) = prev.replace(DiskIoPrev {
         at: now,
-        counters: now_c,
+        drives: now_map,
     }) else {
         return DiskIo::default();
     };
-    rates(
-        now_c,
-        last.counters,
+    let Some(current) = prev.as_ref() else {
+        return DiskIo::default();
+    };
+    aggregate_rates(
+        &current.drives,
+        &last.drives,
         now.duration_since(last.at).as_secs_f64(),
     )
 }
@@ -852,8 +1023,8 @@ fn collect_temps_windows(disks: &Disks) -> HashMap<String, f64> {
 #[cfg(test)]
 mod tests {
     use super::{
-        IoCounters, Usage, base_block_device, parse_diskstats, parse_hwmon_drive_temp, rates,
-        volume_device,
+        BusySource, IoCounters, Usage, aggregate_rates, base_block_device, parse_diskstats,
+        parse_hwmon_drive_temp, rates, volume_device,
     };
 
     #[test]
@@ -888,8 +1059,8 @@ mod tests {
     #[test]
     fn diskstats_are_read_by_device_name() {
         let raw = "\
-   8       0 sda 1000 0 80000 0 500 0 40000 0 0 0 0 0 0 0 0 0 0
-   8       1 sda1 900 0 64000 0 400 0 32000 0 0 0 0 0 0 0 0 0 0
+   8       0 sda 1000 0 80000 120 500 0 40000 80 3 450 0 0 0 0 0 0 0
+   8       1 sda1 900 0 64000 100 400 0 32000 50 2 300 0 0 0 0 0 0 0
  253       0 dm-0 10 0 16 0 20 0 8 0 0 0 0 0 0 0 0 0 0
  too short
 ";
@@ -903,6 +1074,9 @@ mod tests {
                 write_bytes: 32000 * 512,
                 read_ops: 900,
                 write_ops: 400,
+                rw_time_us: 150_000,
+                busy: BusySource::BusyTimeMs(300),
+                queue_depth: Some(2),
             }
         );
         assert_eq!(stats["dm-0"].write_bytes, 8 * 512);
@@ -915,6 +1089,7 @@ mod tests {
             write_bytes: bytes * 2,
             read_ops: ops,
             write_ops: ops * 2,
+            ..IoCounters::default()
         };
         let io = rates(counters(3000, 30), counters(1000, 10), 2.0);
         assert_eq!(
@@ -922,6 +1097,8 @@ mod tests {
             (1000, 2000)
         );
         assert_eq!((io.read_iops, io.write_iops), (10, 20));
+        assert_eq!(io.busy_percent, None);
+        assert_eq!(io.avg_await_ms, None);
         // Counters that start again from nothing, and no time passing.
         let io = rates(counters(10, 1), counters(1000, 10), 1.0);
         assert_eq!((io.read_bytes_per_sec, io.write_iops), (0, 0));
@@ -929,6 +1106,92 @@ mod tests {
             rates(counters(3000, 30), counters(1000, 10), 0.0).read_bytes_per_sec,
             0
         );
+    }
+
+    #[test]
+    fn disk_saturation_latency_and_multi_drive_aggregation_work() {
+        // Linux busy ms + await calculation.
+        let linux_old = IoCounters {
+            read_bytes: 0,
+            write_bytes: 0,
+            read_ops: 100,
+            write_ops: 50,
+            rw_time_us: 200_000,
+            busy: BusySource::BusyTimeMs(1000),
+            queue_depth: Some(1),
+        };
+        let linux_new = IoCounters {
+            read_bytes: 1024,
+            write_bytes: 2048,
+            read_ops: 120,
+            write_ops: 80,
+            rw_time_us: 350_000, // +150 ms across 50 ops = 3.0 ms await
+            busy: BusySource::BusyTimeMs(1500), // +500 ms over 1.0 s = 50% busy
+            queue_depth: Some(4),
+        };
+        let io = rates(linux_new, linux_old, 1.0);
+        assert_eq!(io.busy_percent, Some(50.0));
+        assert_eq!(io.avg_await_ms, Some(3.0));
+        assert_eq!(io.queue_depth, Some(4));
+
+        // Windows 100-ns IdleTime / QueryTime busy% calculation + multi-drive aggregation.
+        let win_a_old = IoCounters {
+            read_ops: 10,
+            write_ops: 10,
+            rw_time_us: 10_000,
+            busy: BusySource::WindowsIdleQuery {
+                idle_100ns: 1_000_000,
+                query_100ns: 10_000_000,
+            },
+            queue_depth: Some(0),
+            ..IoCounters::default()
+        };
+        let win_a_new = IoCounters {
+            read_ops: 20, // +10 ops
+            write_ops: 10,
+            rw_time_us: 30_000, // +20 ms (2.0 ms avg)
+            busy: BusySource::WindowsIdleQuery {
+                idle_100ns: 3_000_000,   // +2M idle
+                query_100ns: 20_000_000, // +10M query -> 80% busy
+            },
+            queue_depth: Some(3),
+            ..IoCounters::default()
+        };
+        let win_b_old = IoCounters {
+            read_ops: 0,
+            write_ops: 0,
+            rw_time_us: 0,
+            busy: BusySource::WindowsIdleQuery {
+                idle_100ns: 0,
+                query_100ns: 10_000_000,
+            },
+            queue_depth: Some(0),
+            ..IoCounters::default()
+        };
+        let win_b_new = IoCounters {
+            read_ops: 30, // +30 ops
+            write_ops: 0,
+            rw_time_us: 180_000, // +180 ms (6.0 ms avg)
+            busy: BusySource::WindowsIdleQuery {
+                idle_100ns: 9_000_000,   // +9M idle
+                query_100ns: 20_000_000, // +10M query -> 10% busy
+            },
+            queue_depth: Some(1),
+            ..IoCounters::default()
+        };
+        let old_map = std::collections::HashMap::from([
+            ("a".to_string(), win_a_old),
+            ("b".to_string(), win_b_old),
+        ]);
+        let new_map = std::collections::HashMap::from([
+            ("a".to_string(), win_a_new),
+            ("b".to_string(), win_b_new),
+        ]);
+        let agg = aggregate_rates(&new_map, &old_map, 1.0);
+        // Max busy% across drives = 80%; ops-weighted await = (20+180) / (10+30) = 5.0 ms; queue = 3+1.
+        assert_eq!(agg.busy_percent, Some(80.0));
+        assert_eq!(agg.avg_await_ms, Some(5.0));
+        assert_eq!(agg.queue_depth, Some(4));
     }
 
     #[test]
@@ -1010,5 +1273,18 @@ mod tests {
 
         // Short buffer returns None safely.
         assert_eq!(super::parse_windows_temp_descriptor(&buf[..8]), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn physical_drive_cache_discovers_drives_once_and_collects_io() {
+        let mut drives = super::PhysicalDrives::default();
+        assert!(!drives.scanned);
+        drives.refresh();
+        assert!(drives.scanned);
+        // Should never panic even if no drives exist (e.g. minimal container).
+        let mut prev = None;
+        let first = super::collect_io(&mut prev, &mut drives);
+        assert_eq!(first, crate::snapshot::DiskIo::default());
     }
 }

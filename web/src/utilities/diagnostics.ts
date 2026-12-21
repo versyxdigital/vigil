@@ -77,21 +77,35 @@ export function buildDiagnosticsMarkdown(input: DiagnosticsInput): string {
   lines.push("");
   lines.push("## Hardware");
   const cpuTemp =
-    cpu?.temp && Number.isFinite(cpu.temp) && cpu.temp > 0 ? ` · ${Math.round(cpu.temp)} °C` : "";
+    cpu?.temp && Number.isFinite(cpu.temp) && cpu.temp > 0
+      ? ` · ${Math.round(cpu.temp)} °C${cpu.temp_source ? ` (${cpu.temp_source})` : ""}`
+      : "";
   const cpuFreq =
     cpu?.freq && Number.isFinite(cpu.freq) && cpu.freq > 0
       ? ` · ${(cpu.freq / 1000).toFixed(2)} GHz`
       : "";
+  const cpuCoresLabel =
+    cpu?.physical_cores && cpu.physical_cores > 0 && cpu.physical_cores < (cpu?.cores ?? 0)
+      ? `${cpu.physical_cores}C / ${cpu.cores}T`
+      : `${cpu?.cores ?? 0} cores`;
   lines.push(
-    `- **CPU:** ${orDash(cpu?.name)} (${cpu?.cores ?? 0} cores) — ${num(cpu?.usage)}%${cpuFreq}${cpuTemp}`,
+    `- **CPU:** ${orDash(cpu?.name)} (${cpuCoresLabel}) — ${num(cpu?.usage)}%${cpuFreq}${cpuTemp}`,
   );
 
   gpus.forEach((gpu, idx) => {
     const label = gpus.length > 1 ? `GPU ${idx + 1}` : "GPU";
     const temp =
       gpu.temp && Number.isFinite(gpu.temp) && gpu.temp > 0 ? ` · ${Math.round(gpu.temp)} °C` : "";
+    const power =
+      typeof gpu.power_watts === "number" && Number.isFinite(gpu.power_watts) && gpu.power_watts > 0
+        ? ` · ${Math.round(gpu.power_watts)} W`
+        : "";
+    const fan =
+      typeof gpu.fan_rpm === "number" && Number.isFinite(gpu.fan_rpm) && gpu.fan_rpm > 0
+        ? ` · ${Math.round(gpu.fan_rpm)} RPM`
+        : "";
     lines.push(
-      `- **${label}:** ${orDash(gpu.name)} — ${num(gpu.usage)}% · ${num(gpu.mem?.used)} / ${num(gpu.mem?.total)} GiB${temp}`,
+      `- **${label}:** ${orDash(gpu.name)} — ${num(gpu.usage)}% · ${num(gpu.mem?.used)} / ${num(gpu.mem?.total)} GiB${temp}${power}${fan}`,
     );
   });
 
@@ -99,7 +113,14 @@ export function buildDiagnosticsMarkdown(input: DiagnosticsInput): string {
     mem?.swap_total && Number.isFinite(mem.swap_total) && mem.swap_total > 0
       ? ` (swap ${num(mem.swap_used)} / ${num(mem.swap_total)} GiB)`
       : "";
-  lines.push(`- **Memory:** ${num(mem?.percent)}% (${num(mem?.used)} / ${num(mem?.total)} GiB)${swap}`);
+  let memMeta = "";
+  if (mem?.type) {
+    memMeta += ` · ${mem.type}${mem.speed_mts && mem.speed_mts > 0 ? `-${Math.round(mem.speed_mts)}` : ""}`;
+  }
+  if (mem?.slots_used != null && mem?.slots_total && mem.slots_total > 0) {
+    memMeta += ` · ${mem.slots_used}/${mem.slots_total} slots`;
+  }
+  lines.push(`- **Memory:** ${num(mem?.percent)}% (${num(mem?.used)} / ${num(mem?.total)} GiB)${memMeta}${swap}`);
 
   if (battery) {
     const ac = battery.ac_plugged ? "AC" : "Battery";
@@ -109,8 +130,16 @@ export function buildDiagnosticsMarkdown(input: DiagnosticsInput): string {
   lines.push(
     `- **Network:** ↓ ${formatRate(net?.rx_bytes_per_sec)} · ↑ ${formatRate(net?.tx_bytes_per_sec)}`,
   );
+  const dioBusy =
+    typeof dio?.busy_percent === "number" && Number.isFinite(dio.busy_percent) && dio.busy_percent >= 1
+      ? ` · ${Math.round(dio.busy_percent)}% busy`
+      : "";
+  const dioAwait =
+    typeof dio?.avg_await_ms === "number" && Number.isFinite(dio.avg_await_ms) && dio.avg_await_ms > 0
+      ? ` · ${dio.avg_await_ms.toFixed(1)} ms await`
+      : "";
   lines.push(
-    `- **Disk I/O:** R ${formatRate(dio?.read_bytes_per_sec)} · W ${formatRate(dio?.write_bytes_per_sec)}`,
+    `- **Disk I/O:** R ${formatRate(dio?.read_bytes_per_sec)} · W ${formatRate(dio?.write_bytes_per_sec)}${dioBusy}${dioAwait}`,
   );
 
   const visibleDisks = disks.filter(

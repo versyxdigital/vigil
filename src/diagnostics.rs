@@ -42,7 +42,10 @@ pub fn build_markdown(
     let _ = writeln!(out);
     let _ = writeln!(out, "## Hardware");
     let cpu_temp = if snapshot.cpu.temp.is_finite() && snapshot.cpu.temp > 0.0 {
-        format!(" · {:.0} °C", snapshot.cpu.temp)
+        match snapshot.cpu.temp_source.as_deref() {
+            Some(src) if !src.is_empty() => format!(" · {:.0} °C ({src})", snapshot.cpu.temp),
+            _ => format!(" · {:.0} °C", snapshot.cpu.temp),
+        }
     } else {
         String::new()
     };
@@ -51,23 +54,37 @@ pub fn build_markdown(
     } else {
         String::new()
     };
+    let core_label = match snapshot.cpu.physical_cores {
+        Some(phys) if phys > 0 && phys < snapshot.cpu.cores => {
+            format!("{phys}C / {}T", snapshot.cpu.cores)
+        }
+        _ => format!("{} cores", snapshot.cpu.cores),
+    };
     let _ = writeln!(
         out,
-        "- **CPU:** {} ({} cores) — {:.1}%{cpu_freq}{cpu_temp}",
+        "- **CPU:** {} ({core_label}) — {:.1}%{cpu_freq}{cpu_temp}",
         or_dash(&snapshot.cpu.name),
-        snapshot.cpu.cores,
         snapshot.cpu.usage
     );
+    let format_gpu_extras = |gpu: &crate::snapshot::Gpu| -> String {
+        let mut extra = String::new();
+        if gpu.temp.is_finite() && gpu.temp > 0.0 {
+            let _ = write!(extra, " · {:.0} °C", gpu.temp);
+        }
+        if let Some(w) = gpu.power_watts.filter(|w| w.is_finite() && *w > 0.0) {
+            let _ = write!(extra, " · {w:.0} W");
+        }
+        if let Some(rpm) = gpu.fan_rpm.filter(|&r| r > 0) {
+            let _ = write!(extra, " · {rpm} RPM");
+        }
+        extra
+    };
     if !snapshot.gpus.is_empty() {
         for (i, gpu) in snapshot.gpus.iter().enumerate() {
-            let temp = if gpu.temp.is_finite() && gpu.temp > 0.0 {
-                format!(" · {:.0} °C", gpu.temp)
-            } else {
-                String::new()
-            };
+            let extra = format_gpu_extras(gpu);
             let _ = writeln!(
                 out,
-                "- **GPU {}:** {} — {:.1}% · {:.1} / {:.1} GiB{temp}",
+                "- **GPU {}:** {} — {:.1}% · {:.1} / {:.1} GiB{extra}",
                 i + 1,
                 or_dash(&gpu.name),
                 gpu.usage,
@@ -76,14 +93,10 @@ pub fn build_markdown(
             );
         }
     } else if let Some(gpu) = &snapshot.gpu {
-        let temp = if gpu.temp.is_finite() && gpu.temp > 0.0 {
-            format!(" · {:.0} °C", gpu.temp)
-        } else {
-            String::new()
-        };
+        let extra = format_gpu_extras(gpu);
         let _ = writeln!(
             out,
-            "- **GPU:** {} — {:.1}% · {:.1} / {:.1} GiB{temp}",
+            "- **GPU:** {} — {:.1}% · {:.1} / {:.1} GiB{extra}",
             or_dash(&gpu.name),
             gpu.usage,
             gpu.mem.used,
@@ -98,9 +111,21 @@ pub fn build_markdown(
     } else {
         String::new()
     };
+    let mut mem_meta = String::new();
+    if !snapshot.mem.kind.is_empty() {
+        let _ = write!(mem_meta, " · {}", snapshot.mem.kind);
+        if let Some(mts) = snapshot.mem.speed_mts.filter(|&s| s > 0) {
+            let _ = write!(mem_meta, "-{mts}");
+        }
+    }
+    if let (Some(used_s), Some(total_s)) = (snapshot.mem.slots_used, snapshot.mem.slots_total)
+        && total_s > 0
+    {
+        let _ = write!(mem_meta, " · {used_s}/{total_s} slots");
+    }
     let _ = writeln!(
         out,
-        "- **Memory:** {:.1}% ({:.1} / {:.1} GiB){swap}",
+        "- **Memory:** {:.1}% ({:.1} / {:.1} GiB){mem_meta}{swap}",
         snapshot.mem.percent, snapshot.mem.used, snapshot.mem.total
     );
     if let Some(bat) = &snapshot.battery {
@@ -117,9 +142,24 @@ pub fn build_markdown(
         format_rate(snapshot.network.rx_bytes_per_sec),
         format_rate(snapshot.network.tx_bytes_per_sec)
     );
+    let mut dio_extra = String::new();
+    if let Some(busy) = snapshot
+        .disk_io
+        .busy_percent
+        .filter(|b| b.is_finite() && *b >= 1.0)
+    {
+        let _ = write!(dio_extra, " · {busy:.0}% busy");
+    }
+    if let Some(ms) = snapshot
+        .disk_io
+        .avg_await_ms
+        .filter(|m| m.is_finite() && *m > 0.0)
+    {
+        let _ = write!(dio_extra, " · {ms:.1} ms await");
+    }
     let _ = writeln!(
         out,
-        "- **Disk I/O:** R {} · W {}",
+        "- **Disk I/O:** R {} · W {}{dio_extra}",
         format_rate(snapshot.disk_io.read_bytes_per_sec),
         format_rate(snapshot.disk_io.write_bytes_per_sec)
     );

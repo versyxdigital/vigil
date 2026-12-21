@@ -90,12 +90,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow,
     DispatchMessageW, FindWindowW, GetCursorPos, GetIconInfo, GetMessageW, GetSystemMetrics,
     GetWindowTextW, HICON, ICONINFO, KillTimer, LR_DEFAULTCOLOR, MB_ICONERROR, MB_OK,
-    MENUITEMINFOW, MF_GRAYED, MF_SEPARATOR, MF_STRING, MIIM_BITMAP, MSG, MSGFLT_ALLOW, MessageBoxW,
-    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SW_HIDE,
-    SW_SHOWNORMAL, SetForegroundWindow, SetMenuDefaultItem, SetMenuItemInfoW, SetTimer,
-    SetWindowTextW, ShowWindow, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP,
-    WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONDBLCLK,
-    WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
+    MENUITEMINFOW, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MIIM_BITMAP, MSG, MSGFLT_ALLOW,
+    MessageBoxW, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PostMessageW, PostQuitMessage,
+    RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SW_HIDE, SW_SHOWNORMAL,
+    SetForegroundWindow, SetMenuDefaultItem, SetMenuItemInfoW, SetTimer, SetWindowTextW,
+    ShowWindow, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND,
+    WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_NULL,
+    WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
 };
 
 /// Set on the tray process so it knows it is the copy, not the launcher.
@@ -126,6 +127,10 @@ const ID_SETTINGS: usize = 8;
 const ID_SERVING: usize = 9;
 const ID_FULL: usize = 10;
 const ID_UPDATE: usize = 11;
+const ID_SNOOZE_30M: usize = 12;
+const ID_SNOOZE_2H: usize = 13;
+const ID_SNOOZE_RESUME: usize = 14;
+const ID_HUD_CLICK_THROUGH: usize = 15;
 const WM_TRAY: u32 = WM_APP + 1;
 /// Posted by a second copy to the running one: open the Vigil window.
 const WM_OPEN_DASHBOARD: u32 = WM_APP + 2;
@@ -1464,17 +1469,20 @@ pub(crate) fn load_icon(size: i32) -> HICON {
 /// While the server is stopped the dot is grey, the status line says so,
 /// and there is no address or browser to open.
 unsafe fn show_menu(hwnd: HWND) {
-    let Some((connections, url, alert_level, alert_count, update_snap)) = STATE.with_borrow(|s| {
-        s.as_ref().map(|s| {
-            (
-                s.connections.load(Ordering::Acquire),
-                s.url.clone(),
-                s.alert_level,
-                s.alert_count,
-                s.panel.update_status(),
-            )
+    let Some((connections, url, alert_level, alert_count, update_snap, alerts_snoozed)) = STATE
+        .with_borrow(|s| {
+            s.as_ref().map(|s| {
+                (
+                    s.connections.load(Ordering::Acquire),
+                    s.url.clone(),
+                    s.alert_level,
+                    s.alert_count,
+                    s.panel.update_status(),
+                    s.panel.alerts.snoozed_until_ms().is_some(),
+                )
+            })
         })
-    }) else {
+    else {
         return;
     };
     let serving = url.is_some();
@@ -1483,7 +1491,16 @@ unsafe fn show_menu(hwnd: HWND) {
     let browser = wide("Open in browser");
     let settings = wide("Settings");
     let update_label = wide(update_menu_label(&update_snap));
-    let status = wide(status_text(serving.then_some(connections), alert_count));
+    let status = wide(status_text_with_snooze(
+        serving.then_some(connections),
+        alert_count,
+        alerts_snoozed,
+    ));
+    let snooze_30m = wide("Mute alerts (30 min)");
+    let snooze_2h = wide("Mute alerts (2 hrs)");
+    let snooze_resume = wide("Resume alerts");
+    let hud_click_through = config::window_look().hud_click_through;
+    let hud_click_through_label = wide("Click-through HUD");
     let address = wide(url.unwrap_or_default());
     let toggle = wide(if serving {
         "Stop serving"
@@ -1517,6 +1534,18 @@ unsafe fn show_menu(hwnd: HWND) {
         AppendMenuW(menu, MF_STRING, ID_CONNECTIONS, status.as_ptr());
         if serving {
             AppendMenuW(menu, MF_STRING | MF_GRAYED, ID_ADDRESS, address.as_ptr());
+        }
+        AppendMenuW(
+            menu,
+            MF_STRING | if hud_click_through { MF_CHECKED } else { 0 },
+            ID_HUD_CLICK_THROUGH,
+            hud_click_through_label.as_ptr(),
+        );
+        if alerts_snoozed {
+            AppendMenuW(menu, MF_STRING, ID_SNOOZE_RESUME, snooze_resume.as_ptr());
+        } else {
+            AppendMenuW(menu, MF_STRING, ID_SNOOZE_30M, snooze_30m.as_ptr());
+            AppendMenuW(menu, MF_STRING, ID_SNOOZE_2H, snooze_2h.as_ptr());
         }
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         AppendMenuW(menu, MF_STRING, ID_SERVING, toggle.as_ptr());
@@ -1579,6 +1608,19 @@ fn update_menu_label(snap: &crate::updater::UpdateSnapshot) -> String {
         (UpdatePhase::Downloading, Some(v)) => format!("Downloading update (v{v})…"),
         (UpdatePhase::Installing, Some(v)) => format!("Installing update (v{v})…"),
         _ => "Check for updates…".into(),
+    }
+}
+
+fn status_text_with_snooze(
+    connections: Option<usize>,
+    active_alerts: usize,
+    snoozed: bool,
+) -> String {
+    let base = status_text(connections, active_alerts);
+    if snoozed {
+        format!("{base} \u{b7} alerts muted")
+    } else {
+        base
     }
 }
 
@@ -1663,6 +1705,21 @@ fn toggle_vigil() {
         }
         open_full();
     }
+}
+
+/// Mutes or resumes outbound alert notifications from the tray menu.
+fn snooze_alerts(minutes: u32) {
+    let panel = STATE.with_borrow(|s| s.as_ref().map(|s| s.panel.clone()));
+    if let Some(panel) = panel {
+        let _ = panel.snooze_alerts(minutes);
+    }
+}
+
+/// Toggles click-through on the horizontal HUD strip from the tray menu so the
+/// user can always recover interactivity even while the strip passes clicks.
+fn toggle_hud_click_through() {
+    let next = !config::window_look().hud_click_through;
+    compact::set_hud_click_through(next);
 }
 
 /// Shows Settings: Vigil's own window. If that can't be opened, the
@@ -2023,9 +2080,29 @@ unsafe extern "system" fn window_proc(
                             Request::Start(None)
                         });
                     }
+                    ID_SNOOZE_30M => snooze_alerts(30),
+                    ID_SNOOZE_2H => snooze_alerts(120),
+                    ID_SNOOZE_RESUME => snooze_alerts(0),
+                    ID_HUD_CLICK_THROUGH => toggle_hud_click_through(),
                     _ => {}
                 }
                 0
+            }
+            // Waking from sleep or hibernation can produce transient CPU,
+            // temperature, or rate spikes; reset pending alert breach timers
+            // for a short grace window so false alerts never fire on resume.
+            WM_POWERBROADCAST
+                if !ending
+                    && matches!(wparam as u32, PBT_APMRESUMESUSPEND | PBT_APMRESUMEAUTOMATIC) =>
+            {
+                let alerts = STATE.with_borrow(|s| s.as_ref().map(|s| s.panel.alerts.clone()));
+                if let Some(alerts) = alerts {
+                    alerts.note_system_resume();
+                    tracing::info!(
+                        "System resumed from sleep; resetting pending alert breach timers"
+                    );
+                }
+                1
             }
             // Signing out or shutting down: stop cleanly before answering.
             WM_ENDSESSION if wparam != 0 => {
@@ -2067,7 +2144,7 @@ unsafe extern "system" fn window_proc(
 mod tests {
     use super::{
         DOT_RGB, PendingAlertState, PendingTelemetry, PendingUrl, ShutDown, TrayMetrics,
-        dot_pixels, premultiply, status_text, strip_ansi, write_wide_buf,
+        dot_pixels, premultiply, status_text, status_text_with_snooze, strip_ansi, write_wide_buf,
     };
     use crate::alerts::AlertLevel;
     use std::sync::Arc;
@@ -2154,6 +2231,10 @@ mod tests {
         assert_eq!(
             status_text(None, 1),
             "Stopped \u{b7} not serving \u{b7} 1 alert"
+        );
+        assert_eq!(
+            status_text_with_snooze(Some(0), 0, true),
+            "Monitoring \u{b7} no dashboards connected \u{b7} alerts muted"
         );
     }
 

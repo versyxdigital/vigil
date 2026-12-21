@@ -1,12 +1,16 @@
 import { describe, expect, it } from "vitest";
 import {
   decimatePoints,
+  formatHoverTime,
+  nearestPoint,
   pushOrUpdateSample,
   renderMinStepMs,
   sampleIntervalMs,
   seedSeries,
   tickFormatSpec,
   tickStepMs,
+  windowSummary,
+  zipNullableSeries,
   zipSeries,
 } from "../chart-window";
 
@@ -75,5 +79,29 @@ describe("chart-window helpers", () => {
     expect(reduced[0]).toEqual(dense[0]);
     expect(reduced[reduced.length - 1]).toEqual(dense[dense.length - 1]);
     expect(reduced.some((p) => p.value === 99)).toBe(true);
+  });
+
+  it("zips nullable series, binary-searches nearest point, and computes window stats", () => {
+    expect(zipNullableSeries([1000, 2000, 3000], [42.5, null, 50.0])).toEqual([
+      { time: 1000, value: 42.5 },
+      { time: 3000, value: 50.0 },
+    ]);
+
+    const pts = [
+      { time: 1000, value: 10 },
+      { time: 2000, value: 40 },
+      { time: 4000, value: 25 },
+    ];
+    expect(nearestPoint([], 1500)).toBeNull();
+    expect(nearestPoint(pts, 500)).toEqual(pts[0]);
+    expect(nearestPoint(pts, 1400)).toEqual(pts[0]);
+    expect(nearestPoint(pts, 1600)).toEqual(pts[1]);
+    expect(nearestPoint(pts, 3500)).toEqual(pts[2]);
+    expect(nearestPoint(pts, 9000)).toEqual(pts[2]);
+
+    expect(windowSummary(pts, 1500, 4000)).toEqual({ avg: 32.5, peak: 40, count: 2 });
+    expect(windowSummary(pts, 5000, 6000)).toBeNull();
+
+    expect(formatHoverTime(new Date(2026, 0, 1, 9, 5, 3).getTime())).toBe("09:05:03");
   });
 });

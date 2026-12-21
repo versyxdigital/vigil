@@ -65,7 +65,9 @@ export interface RealtimeSystemResponse {
 export interface HistoryPoints {
   ts_ms: number[];
   cpu: number[];
+  cpu_temp?: Array<number | null>;
   gpu: Array<number | null>;
+  gpu_temp?: Array<number | null>;
   mem_percent: number[];
   mem_used: number[];
   disk_read: number[];

@@ -95,6 +95,15 @@ export global Form {
     // Whether the compact window follows the readings live.
     in property <bool> live: true;
     callback set-live(bool);
+    // Horizontal HUD strip options (persisted in window.json).
+    in property <bool> hud-click-through;
+    in property <bool> hud-show-temps: true;
+    in property <bool> hud-show-net: true;
+    in property <bool> hud-show-disk;
+    callback set-hud-click-through(bool);
+    callback set-hud-show-temps(bool);
+    callback set-hud-show-net(bool);
+    callback set-hud-show-disk(bool);
 
     // Desktop & tray preferences (Windows).
     in property <bool> start-with-windows;
@@ -171,10 +180,13 @@ export global Form {
     in-out property <int> alerts-edits;
     in property <bool> alerts-busy;
     in property <Note> alerts-note;
+    in property <bool> alerts-snoozed;
+    in property <string> alerts-snooze-label;
     pure callback alerts-verdict(/* edits */ int, /* revision */ int) -> Verdict;
     callback save-alerts();
     callback reset-alerts();
     callback test-alert();
+    callback snooze-alerts(int);
 
     // About.
     in property <string> version;
@@ -1050,6 +1062,51 @@ component LivePanel inherits Panel {
         text: Form.live ? "The compact window follows every reading as it is taken."
             : "The compact window is static: it is brought up to date every 30 seconds.";
     }
+    Rule { }
+    VerticalLayout {
+        spacing: 6px;
+        Label {
+            text: "HUD STRIP";
+        }
+        HorizontalLayout {
+            alignment: start;
+            spacing: 12px;
+            Toggle {
+                label: "Temps";
+                on: Form.hud-show-temps;
+                toggled => {
+                    Form.set-hud-show-temps(!Form.hud-show-temps);
+                }
+            }
+            Toggle {
+                label: "Network";
+                on: Form.hud-show-net;
+                toggled => {
+                    Form.set-hud-show-net(!Form.hud-show-net);
+                }
+            }
+            Toggle {
+                label: "Disk I/O";
+                on: Form.hud-show-disk;
+                toggled => {
+                    Form.set-hud-show-disk(!Form.hud-show-disk);
+                }
+            }
+        }
+        HorizontalLayout {
+            alignment: start;
+            Toggle {
+                label: "Click-through HUD";
+                on: Form.hud-click-through;
+                toggled => {
+                    Form.set-hud-click-through(!Form.hud-click-through);
+                }
+            }
+        }
+        Help {
+            text: "In HUD mode, clicks pass through the strip. Toggle off here or from the tray menu.";
+        }
+    }
 }
 
 component HotkeyPicker inherits Rectangle {
@@ -1667,8 +1724,8 @@ component AlertsPanel inherits Panel {
 
     title: "ALERTS & NOTIFICATIONS";
     glyph: Icons.bell;
-    pill: Form.alerts-enabled ? "ON" : "OFF";
-    pill-color: Form.alerts-enabled ? Theme.ok : Theme.muted;
+    pill: !Form.alerts-enabled ? "OFF" : Form.alerts-snoozed ? "MUTED" : "ON";
+    pill-color: !Form.alerts-enabled ? Theme.muted : Form.alerts-snoozed ? Theme.warn : Theme.ok;
 
     HorizontalLayout {
         alignment: start;
@@ -1778,6 +1835,48 @@ component AlertsPanel inherits Panel {
                     Form.alerts-webhook-format = fmt;
                     Form.alerts-edits += 1;
                 }
+            }
+        }
+    }
+    HorizontalLayout {
+        spacing: 6px;
+        alignment: start;
+        if Form.alerts-snoozed: Text {
+            text: Form.alerts-snooze-label;
+            font-size: 10px;
+            font-weight: 600;
+            color: Theme.warn;
+            vertical-alignment: center;
+        }
+        if Form.alerts-snoozed: Button {
+            text: "Resume alerts";
+            kind: 3;
+            enabled: !Form.alerts-busy;
+            clicked => {
+                Form.snooze-alerts(0);
+            }
+        }
+        if !Form.alerts-snoozed: Text {
+            text: "Maintenance mute";
+            font-size: 10px;
+            font-weight: 500;
+            color: Theme.soft;
+            vertical-alignment: center;
+        }
+        if !Form.alerts-snoozed: Button {
+            text: "Mute 30 min";
+            kind: 3;
+            enabled: !Form.alerts-busy;
+            clicked => {
+                Form.snooze-alerts(30);
+            }
+        }
+        if !Form.alerts-snoozed: Button {
+            text: "Mute 2 hrs";
+            kind: 3;
+            enabled: !Form.alerts-busy;
+            clicked => {
+                Form.snooze-alerts(120);
             }
         }
     }

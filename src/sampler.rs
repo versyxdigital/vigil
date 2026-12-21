@@ -1,14 +1,14 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use bytes::Bytes;
 use serde::Serialize;
 use sysinfo::{
-    CpuRefreshKind, DiskRefreshKind, Disks, MemoryRefreshKind, Networks, Pid, RefreshKind, System,
-    Users,
+    CpuRefreshKind, DiskRefreshKind, Disks, MemoryRefreshKind, Networks, Pid, ProcessRefreshKind,
+    ProcessesToUpdate, RefreshKind, System, Users,
 };
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
@@ -19,21 +19,113 @@ use crate::config::{AlertSettings, TempThresholds, UsageThresholds};
 use crate::history::HistoryStore;
 use crate::metrics;
 use crate::metrics::cpu::Sensors;
-use crate::metrics::disk::{DiskIoPrev, VolumeIoPrev};
+use crate::metrics::disk::{DiskIoPrev, PhysicalDrives, VolumeIoPrev};
 use crate::metrics::net::NetIoPrev;
 use crate::snapshot::{Battery, Pressure, Process, ProcessCpu, Snapshot};
 
 // Slow-tick cadences for the heavy or slow-moving refresh phases.
 //
 // All count ticks, and a tick is ``ws_push_interval`` (1 s by default):
-// PROCESS_SCAN_EVERY = 5       → top-N processes, CPU freq, PSI, Linux NIC speeds (5 s)
-// BATTERY_REFRESH_EVERY = 15   → battery / AC status (15 s)
-// DISK_TEMP_REFRESH_EVERY = 30 → drive/NVMe temperatures (30 s)
-// DISK_LIST_REFRESH_EVERY = 60 → mount table re-scan (60 s)
+// PROCESS_SCAN_EVERY = 5           → active top-N processes, CPU freq, PSI, Linux NIC speeds (5 s)
+// DORMANT_PROCESS_SCAN_EVERY = 30  → idle/dormant fallback process scan when no viewers are active (30 s)
+// BATTERY_REFRESH_EVERY = 15       → battery / AC status (15 s)
+// DISK_TEMP_REFRESH_EVERY = 30     → drive/NVMe temperatures (30 s)
+// DISK_LIST_REFRESH_EVERY = 60     → mount table & Windows physical-drive re-scan (60 s)
 const PROCESS_SCAN_EVERY: u64 = 5;
+const DORMANT_PROCESS_SCAN_EVERY: u64 = 30;
 const BATTERY_REFRESH_EVERY: u64 = 15;
 const DISK_TEMP_REFRESH_EVERY: u64 = 30;
 const DISK_LIST_REFRESH_EVERY: u64 = 60;
+
+/// Grace window after startup and after an HTTP API read during which full
+/// process scans stay on the active 5-tick cadence.
+const ACTIVE_HTTP_WINDOW_MS: u64 = 30_000;
+
+/// Lock-free demand tracker telling the sampler whether any viewer is actively
+/// inspecting telemetry so idle background runs can stretch heavy process scans
+/// from 5 ticks to 30 ticks without delaying wake-ups.
+pub struct SamplerDemand {
+    started: std::time::Instant,
+    ws_viewers: AtomicUsize,
+    compact_processes_visible: AtomicBool,
+    /// Monotonic milliseconds since ``started`` plus 1 (0 means never read).
+    last_http_mono_ms_plus_one: AtomicU64,
+}
+
+impl Default for SamplerDemand {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SamplerDemand {
+    pub fn new() -> Self {
+        Self {
+            started: std::time::Instant::now(),
+            ws_viewers: AtomicUsize::new(0),
+            compact_processes_visible: AtomicBool::new(false),
+            last_http_mono_ms_plus_one: AtomicU64::new(0),
+        }
+    }
+
+    fn now_mono_ms(&self) -> u64 {
+        self.started.elapsed().as_millis().min(u64::MAX as u128) as u64
+    }
+
+    /// Records a WebSocket viewer opening on either listener.
+    pub fn ws_enter(&self) {
+        self.ws_viewers.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Records a WebSocket viewer closing on either listener.
+    pub fn ws_leave(&self) {
+        let mut n = self.ws_viewers.load(Ordering::Acquire);
+        while let Some(next) = n.checked_sub(1) {
+            match self.ws_viewers.compare_exchange_weak(
+                n,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(current) => n = current,
+            }
+        }
+    }
+
+    /// Records whether the native compact window is currently visible and
+    /// displaying its process list (closed, minimised, or HUD strip → false).
+    #[cfg(any(windows, test))]
+    pub fn set_compact_processes(&self, visible: bool) {
+        self.compact_processes_visible
+            .store(visible, Ordering::Release);
+    }
+
+    /// Records a recent HTTP API read (``/system``, ``/metrics``, etc.).
+    pub fn note_http_read(&self) {
+        self.last_http_mono_ms_plus_one
+            .store(self.now_mono_ms().saturating_add(1), Ordering::Release);
+    }
+
+    /// Returns ``true`` when a live viewer or recent HTTP reader expects active
+    /// 5-tick process scanning.
+    pub fn is_active(&self) -> bool {
+        self.is_active_at(self.now_mono_ms())
+    }
+
+    fn is_active_at(&self, now_ms: u64) -> bool {
+        if now_ms < ACTIVE_HTTP_WINDOW_MS {
+            return true;
+        }
+        if self.ws_viewers.load(Ordering::Acquire) > 0
+            || self.compact_processes_visible.load(Ordering::Acquire)
+        {
+            return true;
+        }
+        let last = self.last_http_mono_ms_plus_one.load(Ordering::Acquire);
+        last > 0 && now_ms.saturating_sub(last - 1) < ACTIVE_HTTP_WINDOW_MS
+    }
+}
 
 /// Everything a tick reads from and carries over to the next. It is built
 /// when the sampler starts and kept for as long as the loop runs: a new
@@ -47,15 +139,25 @@ struct SamplerState {
     gpu: metrics::gpu::Reader,
     users: Users,
     cores: u32,
+    physical_cores: Option<u32>,
     /// The processor's model and the memory fitted: read when the state
     /// is built, as neither changes while the machine runs.
     cpu_name: String,
     modules: metrics::smbios::Modules,
+    /// Detected once at startup: ``Some`` only inside a memory-capped Linux
+    /// cgroup v2 container (bare metal pays zero per-tick syscalls).
+    cgroup_mem: Option<metrics::cgroup::CgroupMem>,
     disk_io_prev: Option<DiskIoPrev>,
+    physical_drives: PhysicalDrives,
     /// The same for each listed volume's own counters.
     volume_io_prev: VolumeIoPrev,
     net_io_prev: Option<NetIoPrev>,
     tick: u64,
+    /// Whether a dormant 5-tick mark skipped the full process scan so a
+    /// newly arriving viewer or rising load triggers an immediate refresh.
+    process_scan_deferred: bool,
+    /// Whether the previous tick saw any metric nearing alert thresholds.
+    last_near_threshold: bool,
     cached_processes: Vec<Process>,
     cached_processes_metric: String,
     cached_processes_by_cpu: Vec<ProcessCpu>,
@@ -82,20 +184,43 @@ pub struct Footprint {
     pub cpu_percent: f64,
 }
 
-/// Lock-free atomic store for ``Footprint``, written solely by the sampler.
-#[derive(Default)]
+/// Lock-free atomic store for ``Footprint`` and sampler liveness, written
+/// solely by the sampler.
 pub struct SamplerStats {
+    started: std::time::Instant,
     last_tick_us: AtomicU64,
     avg_tick_us: AtomicU64,
     self_rss_bytes: AtomicU64,
     /// Whole-machine CPU percentage scaled by 100 (e.g. ``23`` = 0.23%).
     self_cpu_x100: AtomicU64,
+    /// Monotonic milliseconds since ``started`` plus 1 when the last tick
+    /// finished (0 before any tick completes).
+    last_tick_mono_ms_plus_one: AtomicU64,
+}
+
+impl Default for SamplerStats {
+    fn default() -> Self {
+        Self {
+            started: std::time::Instant::now(),
+            last_tick_us: AtomicU64::new(0),
+            avg_tick_us: AtomicU64::new(0),
+            self_rss_bytes: AtomicU64::new(0),
+            self_cpu_x100: AtomicU64::new(0),
+            last_tick_mono_ms_plus_one: AtomicU64::new(0),
+        }
+    }
 }
 
 impl SamplerStats {
+    fn now_mono_ms(&self) -> u64 {
+        self.started.elapsed().as_millis().min(u64::MAX as u128) as u64
+    }
+
     fn record_tick(&self, elapsed: Duration, is_seed: bool) {
         let us = elapsed.as_micros().min(u64::MAX as u128) as u64;
         self.last_tick_us.store(us, Ordering::Release);
+        self.last_tick_mono_ms_plus_one
+            .store(self.now_mono_ms().saturating_add(1), Ordering::Release);
         if is_seed {
             return;
         }
@@ -107,6 +232,32 @@ impl SamplerStats {
             prev.saturating_mul(4).saturating_add(us) / 5
         };
         self.avg_tick_us.store(next, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_tick_for_test(&self, elapsed: Duration) {
+        self.record_tick(elapsed, false);
+    }
+
+    /// Whether at least one sampler tick has completed and the newest tick is
+    /// fresher than ``max(15 s, 5 * interval)``. Used by ``GET /healthz`` and
+    /// Linux ``systemd`` watchdog pings.
+    pub fn is_healthy(&self, interval: Duration) -> bool {
+        self.is_healthy_at(self.now_mono_ms(), interval)
+    }
+
+    fn is_healthy_at(&self, now_ms: u64, interval: Duration) -> bool {
+        let last = self.last_tick_mono_ms_plus_one.load(Ordering::Acquire);
+        if last == 0 {
+            return false;
+        }
+        let age_ms = now_ms.saturating_sub(last - 1);
+        let threshold_ms = interval
+            .as_millis()
+            .saturating_mul(5)
+            .max(15_000)
+            .min(u64::MAX as u128) as u64;
+        age_ms <= threshold_ms
     }
 
     fn record_self(&self, rss_bytes: u64, cpu_percent: f64) {
@@ -152,7 +303,12 @@ impl SamplerState {
         let users = Users::new()?;
         let sensors = Sensors::new();
         let cores = sys.cpus().len() as u32;
+        let physical_cores = System::physical_core_count()
+            .ok()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&n| n > 0);
         let cpu_name = metrics::cpu::model(&sys);
+        let cgroup_mem = metrics::cgroup::CgroupMem::detect(sys.total_memory());
         Ok(Self {
             sys,
             disks,
@@ -161,12 +317,17 @@ impl SamplerState {
             gpu: metrics::gpu::Reader::start(),
             users,
             cores,
+            physical_cores,
             cpu_name,
             modules: metrics::smbios::modules(),
+            cgroup_mem,
             disk_io_prev: None,
+            physical_drives: PhysicalDrives::default(),
             volume_io_prev: VolumeIoPrev::default(),
             net_io_prev: None,
             tick: 0,
+            process_scan_deferred: false,
+            last_near_threshold: false,
             cached_processes: Vec::new(),
             cached_processes_metric: String::from("rss"),
             cached_processes_by_cpu: Vec::new(),
@@ -179,7 +340,61 @@ impl SamplerState {
         })
     }
 
-    fn refresh(&mut self, stats: &SamplerStats) -> Snapshot {
+    fn record_self_footprint(&mut self, stats: &SamplerStats) {
+        if let Some(me) = self.sys.process(Pid::from_u32(std::process::id())) {
+            let rss = me.memory();
+            let now = std::time::Instant::now();
+            let cpu_ms = me.accumulated_cpu_time();
+            let cpu_pct = if let Some((prev_at, prev_ms)) = self.prev_self_cpu {
+                let elapsed_ms = now.duration_since(prev_at).as_secs_f64() * 1000.0;
+                let delta_ms = cpu_ms.saturating_sub(prev_ms) as f64;
+                let denom = elapsed_ms * self.cores.max(1) as f64;
+                if denom > 0.0 {
+                    (delta_ms / denom * 100.0).clamp(0.0, 100.0)
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+            self.prev_self_cpu = Some((now, cpu_ms));
+            stats.record_self(rss, cpu_pct);
+        }
+    }
+
+    fn run_full_process_scan(&mut self, stats: &SamplerStats) {
+        self.users.refresh();
+        self.sys.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            metrics::process::refresh_kind(),
+        );
+        // Which process is using the graphics card, where that is
+        // known: as it was at the card's newest reading.
+        #[cfg(windows)]
+        let gpu = self.gpu.by_process();
+        #[cfg(not(windows))]
+        let gpu = None;
+        self.cached_processes = metrics::process::collect_top(&self.sys, &self.users, &gpu);
+        self.cached_processes_metric =
+            metrics::process::process_metric_label(&self.sys).to_string();
+        self.cached_processes_by_cpu =
+            metrics::process::collect_top_cpu(&self.sys, &self.users, &gpu);
+        self.cached_processes_by_gpu =
+            metrics::process::collect_top_gpu(&self.sys, &self.users, &gpu);
+        self.process_scan_deferred = false;
+        // Read Vigil's own footprint from the process table that was
+        // already refreshed above — zero extra syscalls.
+        self.record_self_footprint(stats);
+    }
+
+    fn refresh(
+        &mut self,
+        stats: &SamplerStats,
+        demand: &SamplerDemand,
+        usage_thresholds: UsageThresholds,
+        temp_thresholds: TempThresholds,
+    ) -> Snapshot {
         let started = std::time::Instant::now();
         let is_seed = self.tick == 0;
         // Cheap, every tick. CPU usage is the change in cumulative
@@ -199,74 +414,66 @@ impl SamplerState {
         self.networks.refresh(true);
         self.sensors.refresh();
 
+        let live_cpu_pct = f64::from(self.sys.global_cpu_usage());
+        let cgroup_override = self
+            .cgroup_mem
+            .as_ref()
+            .and_then(metrics::cgroup::CgroupMem::read);
+        let (live_mem_total, live_mem_avail) = cgroup_override
+            .unwrap_or_else(|| (self.sys.total_memory(), self.sys.available_memory()));
+        let live_mem_pct = if live_mem_total > 0 {
+            let used = live_mem_total.saturating_sub(live_mem_avail);
+            used as f64 / live_mem_total as f64 * 100.0
+        } else {
+            0.0
+        };
+        let near_now = self.last_near_threshold
+            || live_cpu_pct >= (usage_thresholds.cpu.warning - 10.0).max(0.0)
+            || live_mem_pct >= (usage_thresholds.memory.warning - 10.0).max(0.0);
+        let active_demand = demand.is_active() || near_now;
+
         // Slow, every-Nth-tick: process scan dominates the per-tick CPU
-        // budget. Top-N by memory is stable across short windows, so
-        // running this every PROCESS_SCAN_EVERY ticks (5 s at the default
-        // 1 s tick) gives a ~5x reduction in average tick cost without
-        // visible UX impact. CPU frequency is rolled into the same cadence
-        // — it's a display value that doesn't need refreshing every tick,
-        // and reading it per-core-per-tick was ~2 ms by itself.
+        // budget. While viewers are active (or metrics approach alert
+        // thresholds), scan every 5 ticks; when completely idle in the
+        // background, stretch full process scans to every 30 ticks while
+        // still updating Vigil's own PID footprint and waking immediately
+        // when a viewer arrives.
         if self.tick.is_multiple_of(PROCESS_SCAN_EVERY) {
             self.sys.refresh_cpu_frequency();
-            self.users.refresh();
-            self.sys.refresh_processes_specifics(
-                sysinfo::ProcessesToUpdate::All,
-                true,
-                metrics::process::refresh_kind(),
-            );
-            // Which process is using the graphics card, where that is
-            // known: as it was at the card's newest reading.
-            #[cfg(windows)]
-            let gpu = self.gpu.by_process();
-            #[cfg(not(windows))]
-            let gpu = None;
-            self.cached_processes = metrics::process::collect_top(&self.sys, &self.users, &gpu);
-            self.cached_processes_metric =
-                metrics::process::process_metric_label(&self.sys).to_string();
-            self.cached_processes_by_cpu =
-                metrics::process::collect_top_cpu(&self.sys, &self.users, &gpu);
-            self.cached_processes_by_gpu =
-                metrics::process::collect_top_gpu(&self.sys, &self.users, &gpu);
             self.cached_pressure = metrics::pressure::collect();
             self.cached_linux_speeds = metrics::net::read_linux_speeds(&self.networks);
 
-            // Read Vigil's own footprint from the process table that was
-            // already refreshed above — zero extra syscalls.
-            if let Some(me) = self.sys.process(Pid::from_u32(std::process::id())) {
-                let rss = me.memory();
-                let now = std::time::Instant::now();
-                let cpu_ms = me.accumulated_cpu_time();
-                let cpu_pct = if let Some((prev_at, prev_ms)) = self.prev_self_cpu {
-                    let elapsed_ms = now.duration_since(prev_at).as_secs_f64() * 1000.0;
-                    let delta_ms = cpu_ms.saturating_sub(prev_ms) as f64;
-                    let denom = elapsed_ms * self.cores.max(1) as f64;
-                    if denom > 0.0 {
-                        (delta_ms / denom * 100.0).clamp(0.0, 100.0)
-                    } else {
-                        0.0
-                    }
-                } else {
-                    0.0
-                };
-                self.prev_self_cpu = Some((now, cpu_ms));
-                stats.record_self(rss, cpu_pct);
+            let run_full =
+                is_seed || active_demand || self.tick.is_multiple_of(DORMANT_PROCESS_SCAN_EVERY);
+            if run_full {
+                self.run_full_process_scan(stats);
+            } else {
+                self.process_scan_deferred = true;
+                let own_pid = Pid::from_u32(std::process::id());
+                self.sys.refresh_processes_specifics(
+                    ProcessesToUpdate::Some(&[own_pid]),
+                    false,
+                    ProcessRefreshKind::nothing().with_memory().with_cpu(),
+                );
+                self.record_self_footprint(stats);
             }
+        } else if self.process_scan_deferred && active_demand {
+            self.run_full_process_scan(stats);
         }
 
         if self.tick.is_multiple_of(BATTERY_REFRESH_EVERY) {
             self.cached_battery = metrics::battery::collect();
         }
 
-        // Slow, every-Mth-tick: re-scan the mount table to catch new
-        // mounts/unmounts. Per-disk usage is read per-tick by
-        // ``metrics::disk`` itself (statvfs / GetDiskFreeSpaceExW), so
-        // sysinfo's stored usage is only a fallback and its storage read
-        // rides along with the re-scan. Kind (SSD/HDD) isn't used, and
-        // per-volume I/O is read by ``metrics::disk`` too; both are
-        // skipped.
+        // Slow, every-Mth-tick: re-scan the mount table and Windows physical
+        // drive slots to catch new mounts/unmounts. Per-disk usage is read
+        // per-tick by ``metrics::disk`` itself (statvfs / GetDiskFreeSpaceExW),
+        // so sysinfo's stored usage is only a fallback and its storage read
+        // rides along with the re-scan.
         if self.tick.is_multiple_of(DISK_LIST_REFRESH_EVERY) {
             self.disks
                 .refresh_specifics(true, DiskRefreshKind::nothing().with_storage());
+            self.physical_drives.refresh();
         }
 
         // Very slow tier: read drive/NVMe temperatures after the mount list
@@ -277,17 +484,30 @@ impl SamplerState {
 
         self.tick = self.tick.wrapping_add(1);
 
-        let cpu = metrics::cpu::collect(&self.sys, &self.sensors, self.cores, &self.cpu_name);
+        let cpu = metrics::cpu::collect(
+            &self.sys,
+            &self.sensors,
+            self.cores,
+            self.physical_cores,
+            &self.cpu_name,
+        );
         let gpus = self.gpu.read_all();
         let gpu = gpus.first().cloned();
-        let mem = metrics::mem::collect(&self.sys, &self.modules);
+        let mem = metrics::mem::collect(&self.sys, &self.modules, cgroup_override);
+        self.last_near_threshold = cpu.usage >= (usage_thresholds.cpu.warning - 10.0).max(0.0)
+            || (cpu.temp > 0.0 && cpu.temp >= (temp_thresholds.cpu.warning - 5.0).max(0.0))
+            || mem.percent >= (usage_thresholds.memory.warning - 10.0).max(0.0)
+            || gpus.iter().any(|g| {
+                g.usage >= (usage_thresholds.gpu.warning - 10.0).max(0.0)
+                    || (g.temp > 0.0 && g.temp >= (temp_thresholds.gpu.warning - 5.0).max(0.0))
+            });
         let disk_root = metrics::disk::collect_root(&self.disks);
         let all_disks = metrics::disk::collect_all(
             &self.disks,
             &mut self.volume_io_prev,
             &self.cached_disk_temps,
         );
-        let disk_io = metrics::disk::collect_io(&mut self.disk_io_prev);
+        let disk_io = metrics::disk::collect_io(&mut self.disk_io_prev, &mut self.physical_drives);
         let net_table = metrics::net::inspect_interfaces();
         let net_rates =
             metrics::net::collect_rates(&self.networks, &net_table, &mut self.net_io_prev);
@@ -392,15 +612,20 @@ impl CachedJson {
         }));
     }
 
+    #[cfg(test)]
+    pub(crate) fn publish_for_test(&self, snapshot: Arc<Snapshot>) {
+        self.publish(snapshot);
+    }
+
     fn cached(
         &self,
         slot: &ArcSwap<CachedSlot>,
         encode: impl FnOnce(&Snapshot) -> serde_json::Result<Vec<u8>>,
-    ) -> Bytes {
+    ) -> (u64, Bytes) {
         let current = self.latest.load();
         let cached = slot.load();
         if cached.generation == current.generation {
-            return cached.bytes.clone();
+            return (cached.generation, cached.bytes.clone());
         }
         match encode(&current.snapshot) {
             Ok(buf) => {
@@ -416,11 +641,11 @@ impl CachedJson {
                         Arc::clone(&fresh)
                     }
                 });
-                bytes
+                (current.generation, bytes)
             }
             Err(e) => {
                 tracing::warn!("failed to serialise snapshot: {e}");
-                cached.bytes.clone()
+                (cached.generation, cached.bytes.clone())
             }
         }
     }
@@ -430,18 +655,37 @@ impl CachedJson {
         Arc::clone(&self.latest.load().snapshot)
     }
 
+    /// Current snapshot generation number (0 before the first publish), used
+    /// for cheap ``ETag`` validation before serialising JSON.
+    pub fn generation(&self) -> u64 {
+        self.latest.load().generation
+    }
+
     /// Cached JSON payload for ``GET /system``, serialised lazily per tick.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn http_system(&self) -> Bytes {
+        self.http_system_versioned().1
+    }
+
+    /// Cached ``(generation, Bytes)`` for ``GET /system`` with ``ETag`` support.
+    pub fn http_system_versioned(&self) -> (u64, Bytes) {
         self.cached(&self.http_system, |s| serde_json::to_vec(&s.http_view()))
     }
 
     /// Cached JSON frame for ``WS /connect``, serialised lazily per tick.
     pub fn ws_system(&self) -> Bytes {
         self.cached(&self.ws_system, |s| serde_json::to_vec(&s.ws_view()))
+            .1
     }
 
     /// Cached JSON payload for ``GET /network``, serialised lazily per tick.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn network(&self) -> Bytes {
+        self.network_versioned().1
+    }
+
+    /// Cached ``(generation, Bytes)`` for ``GET /network`` with ``ETag`` support.
+    pub fn network_versioned(&self) -> (u64, Bytes) {
         self.cached(&self.network, |s| serde_json::to_vec(&s.network_view()))
     }
 }
@@ -520,10 +764,12 @@ pub struct Sampler {
     /// to the loop as it is.
     period: watch::Sender<Duration>,
     usage_thresholds: watch::Sender<UsageThresholds>,
+    temp_thresholds: watch::Sender<TempThresholds>,
     json: Arc<CachedJson>,
     history: Arc<HistoryStore>,
     alerts: Arc<AlertEngine>,
     stats: Arc<SamplerStats>,
+    demand: Arc<SamplerDemand>,
     /// The newest readings as they were taken, for the compact window,
     /// which shows them without a trip through JSON. Also how it hears
     /// that there are new ones.
@@ -542,6 +788,7 @@ impl Sampler {
         Self {
             period: watch::Sender::new(tick_interval(interval_secs)),
             usage_thresholds: watch::Sender::new(usage_thresholds),
+            temp_thresholds: watch::Sender::new(temp_thresholds),
             json: Arc::new(CachedJson::new()),
             history: Arc::new(HistoryStore::default()),
             alerts: Arc::new(AlertEngine::new(
@@ -550,6 +797,7 @@ impl Sampler {
                 alert_settings,
             )),
             stats: Arc::new(SamplerStats::default()),
+            demand: Arc::new(SamplerDemand::new()),
             readings: watch::Sender::new(Arc::new(Snapshot {
                 usage_thresholds,
                 ..Snapshot::default()
@@ -582,6 +830,11 @@ impl Sampler {
         self.stats.clone()
     }
 
+    /// Shared viewer demand tracker for dormant process-scan throttling.
+    pub fn demand(&self) -> Arc<SamplerDemand> {
+        self.demand.clone()
+    }
+
     /// The newest readings, and word of each new set.
     #[cfg(windows)]
     pub fn readings(&self) -> watch::Receiver<Arc<Snapshot>> {
@@ -597,14 +850,17 @@ impl Sampler {
 
         let period = self.period.subscribe();
         let usage_thresholds = self.usage_thresholds.clone();
+        let temp_thresholds = self.temp_thresholds.clone();
         let json = self.json.clone();
         let history = self.history.clone();
         let alerts = self.alerts.clone();
         let stats = self.stats.clone();
+        let demand = self.demand.clone();
         let readings = self.readings.clone();
         let stop = self.stop.clone();
+        let publish_usage = usage_thresholds.clone();
         let publish = move |mut snapshot: Snapshot, record_history: bool| {
-            snapshot.usage_thresholds = *usage_thresholds.borrow();
+            snapshot.usage_thresholds = *publish_usage.borrow();
             let shared = Arc::new(snapshot);
             json.publish(shared.clone());
             if record_history {
@@ -620,7 +876,9 @@ impl Sampler {
         // needs an earlier reading, which the first tick has, so the seed
         // is excluded from the history ring buffer.
         let mut state = Box::new(SamplerState::new()?);
-        publish(state.refresh(&stats), false);
+        let init_usage = *usage_thresholds.borrow();
+        let init_temp = *temp_thresholds.borrow();
+        publish(state.refresh(&stats, &demand, init_usage, init_temp), false);
 
         let handle = tokio::spawn(async move {
             let mut clock = Clock::new(period);
@@ -636,6 +894,9 @@ impl Sampler {
                 }
                 let kept = state.take();
                 let tick_stats = stats.clone();
+                let tick_demand = demand.clone();
+                let tick_usage = *usage_thresholds.borrow();
+                let tick_temp = *temp_thresholds.borrow();
                 // Heavy refresh runs on the blocking pool — sysinfo touches
                 // /proc (or the Win32 process/perf APIs) and we don't want
                 // the runtime thread stalled for 5-10ms each tick. So does
@@ -648,7 +909,7 @@ impl Sampler {
                             Some(s) => s,
                             None => Box::new(SamplerState::new()?),
                         };
-                        let snap = s.refresh(&tick_stats);
+                        let snap = s.refresh(&tick_stats, &tick_demand, tick_usage, tick_temp);
                         Ok((snap, s))
                     },
                 )
@@ -697,6 +958,7 @@ impl Sampler {
         alerts: AlertSettings,
     ) {
         self.usage_thresholds.send_replace(usage);
+        self.temp_thresholds.send_replace(temp);
         self.alerts.configure(usage, temp, alerts);
     }
 
@@ -936,6 +1198,23 @@ mod tests {
         assert_eq!(fp.cpu_percent, 0.23);
     }
 
+    #[test]
+    fn sampler_stats_health_tracks_freshness_and_staleness() {
+        let stats = SamplerStats::default();
+        // Unhealthy until at least one tick has completed.
+        assert!(!stats.is_healthy(Duration::from_secs(1)));
+
+        stats.record_tick(Duration::from_millis(2), false);
+        let now = stats.now_mono_ms();
+        // Fresh within 15 s floor (for 1 s tick interval).
+        assert!(stats.is_healthy_at(now + 10_000, Duration::from_secs(1)));
+        assert!(!stats.is_healthy_at(now + 20_000, Duration::from_secs(1)));
+
+        // Scales to 5 * interval when interval > 3 s (e.g. 10 s -> 50 s window).
+        assert!(stats.is_healthy_at(now + 45_000, Duration::from_secs(10)));
+        assert!(!stats.is_healthy_at(now + 55_000, Duration::from_secs(10)));
+    }
+
     /// The real sampler, reading this machine.
     #[tokio::test]
     async fn a_new_rate_retimes_the_running_loop_without_starting_it_again() {
@@ -962,5 +1241,36 @@ mod tests {
             Ok(Ok(()))
         ));
         sampler.stop();
+    }
+
+    #[test]
+    fn sampler_demand_transitions_between_active_and_dormant() {
+        use super::{ACTIVE_HTTP_WINDOW_MS, SamplerDemand};
+
+        let demand = SamplerDemand::new();
+        // Startup grace keeps demand active initially.
+        assert!(demand.is_active_at(0));
+        assert!(demand.is_active_at(ACTIVE_HTTP_WINDOW_MS - 1));
+        // Past grace with no viewers -> dormant.
+        assert!(!demand.is_active_at(ACTIVE_HTTP_WINDOW_MS + 1));
+
+        // WebSocket viewer activates demand and safely clamps underflow on leave.
+        demand.ws_enter();
+        assert!(demand.is_active_at(ACTIVE_HTTP_WINDOW_MS + 10_000));
+        demand.ws_leave();
+        demand.ws_leave(); // extra leave never underflows
+        assert!(!demand.is_active_at(ACTIVE_HTTP_WINDOW_MS + 10_000));
+
+        // Compact process panel activates demand while open.
+        demand.set_compact_processes(true);
+        assert!(demand.is_active_at(ACTIVE_HTTP_WINDOW_MS + 10_000));
+        demand.set_compact_processes(false);
+        assert!(!demand.is_active_at(ACTIVE_HTTP_WINDOW_MS + 10_000));
+
+        // HTTP read activates demand for the configured window.
+        demand.note_http_read();
+        let now = demand.now_mono_ms();
+        assert!(demand.is_active_at(now + ACTIVE_HTTP_WINDOW_MS - 1));
+        assert!(!demand.is_active_at(now + ACTIVE_HTTP_WINDOW_MS + 1));
     }
 }

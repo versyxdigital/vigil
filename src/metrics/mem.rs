@@ -6,15 +6,17 @@ use super::smbios::Modules;
 use super::{bytes_to_gib, round1};
 
 /// ``modules`` is what the firmware says is fitted, read when the
-/// sampler's state was built.
-pub fn collect(sys: &System, modules: &Modules) -> Mem {
+/// sampler's state was built. When ``cgroup_override`` is ``Some((total,
+/// available))``, Vigil reports the container's cgroup v2 memory cap and
+/// working-set availability instead of the host's full physical RAM.
+pub fn collect(sys: &System, modules: &Modules, cgroup_override: Option<(u64, u64)>) -> Mem {
     // sysinfo's `available_memory` is the analogue of psutil's `available`:
     // memory that can be handed to a process without swapping. Using it as
     // the basis for `free` and `used` keeps `used + free == total` — the
     // raw `free_memory` (``MemFree`` on Linux) leaves out reclaimable
     // cache, so it and `used` wouldn't add up to `total`.
-    let total = sys.total_memory();
-    let available = sys.available_memory();
+    let (total, available) =
+        cgroup_override.unwrap_or_else(|| (sys.total_memory(), sys.available_memory()));
     let used = total.saturating_sub(available);
     let percent = if total > 0 {
         round1(used as f64 / total as f64 * 100.0)
@@ -33,6 +35,9 @@ pub fn collect(sys: &System, modules: &Modules) -> Mem {
         percent,
         kind: modules.kind.clone(),
         manufacturer: modules.manufacturer.clone(),
+        speed_mts: modules.speed_mts,
+        slots_used: modules.slots_used,
+        slots_total: modules.slots_total,
         swap_total,
         swap_used,
         swap_percent,

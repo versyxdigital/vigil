@@ -240,6 +240,7 @@ pub fn collect_top(sys: &System, users: &Users, gpu: &GpuByProcess) -> Vec<Proce
             mem: round2(agg.mem_mb),
             cpu: round2(agg.cpu_pct),
             gpu: group_gpu(gpu, agg.gpu_pct),
+            count: (agg.pids.len() > 1).then_some(agg.pids.len() as u32),
         })
         .collect()
 }
@@ -340,6 +341,7 @@ pub fn collect_top_cpu(sys: &System, users: &Users, gpu: &GpuByProcess) -> Vec<P
             } else {
                 agg.members.mem_mb
             }),
+            count: (agg.members.pids.len() > 1).then_some(agg.members.pids.len() as u32),
         })
         .collect()
 }
@@ -395,6 +397,7 @@ pub fn collect_top_gpu(sys: &System, users: &Users, gpu: &GpuByProcess) -> Vec<P
             }),
             cpu: round2(agg.cpu_pct),
             gpu: group_gpu(gpu, agg.gpu_pct),
+            count: (agg.pids.len() > 1).then_some(agg.pids.len() as u32),
             username: agg.usernames.into_iter().collect::<Vec<_>>().join(", "),
             name,
         })

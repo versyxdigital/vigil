@@ -30,7 +30,7 @@ use tokio::task::JoinHandle;
 use crate::alerts::AlertEngine;
 use crate::config::{self, Settings};
 use crate::history::HistoryStore;
-use crate::sampler::{CachedJson, Sampler, SamplerStats};
+use crate::sampler::{CachedJson, Sampler, SamplerDemand, SamplerStats};
 use crate::server::probes::ProbeRunner;
 use crate::server::{self, Serve};
 
@@ -187,6 +187,11 @@ impl Supervisor {
         self.sampler.stats()
     }
 
+    /// Shared viewer demand tracker for idle process-scan throttling.
+    pub fn sampler_demand(&self) -> Arc<SamplerDemand> {
+        self.sampler.demand()
+    }
+
     /// Shared single-flight probe runner with 15 s cache and hourly TLS expiry.
     pub fn probes(&self) -> Arc<ProbeRunner> {
         self.probes.clone()
@@ -257,6 +262,7 @@ impl Supervisor {
         let serve = Serve {
             sampler_json: self.sampler.json(),
             stats: self.sampler.stats(),
+            demand: self.sampler.demand(),
             history: self.sampler.history(),
             alerts: self.sampler.alerts(),
             probes: self.probes.clone(),

@@ -35,6 +35,7 @@ use crate::history::HistoryStore;
 use crate::native::shell::{self, FIRST_OWN_TIMER, Make, Shell};
 use crate::native::surface;
 use crate::native::ui::{Charts, CompactWindow, Host, Theme};
+use crate::sampler::SamplerDemand;
 use crate::server::probes::{ProbeResult, ProbeRunner};
 use crate::snapshot::Snapshot;
 use crate::tray::open_external;
@@ -137,6 +138,7 @@ pub struct Feed {
     alerts: Arc<AlertEngine>,
     probes: Arc<ProbeRunner>,
     updater: Arc<UpdateManager>,
+    demand: Arc<SamplerDemand>,
     runtime: tokio::runtime::Handle,
 }
 
@@ -148,6 +150,7 @@ impl Feed {
         alerts: Arc<AlertEngine>,
         probes: Arc<ProbeRunner>,
         updater: Arc<UpdateManager>,
+        demand: Arc<SamplerDemand>,
     ) -> Feed {
         Feed {
             readings,
@@ -155,6 +158,7 @@ impl Feed {
             alerts,
             probes,
             updater,
+            demand,
             runtime: tokio::runtime::Handle::current(),
         }
     }
@@ -269,6 +273,10 @@ fn raise(feed: &Feed, look: WindowLook, place: Option<WindowPlace>) -> Result<Rc
     ui.set_live(look.live);
     ui.set_pinned(look.always_on_top);
     ui.set_hud(look.hud);
+    ui.set_hud_click_through(look.hud_click_through);
+    ui.set_hud_show_temps(look.hud_show_temps);
+    ui.set_hud_show_net(look.hud_show_net);
+    ui.set_hud_show_disk(look.hud_show_disk);
     ui.set_cpu_cores_open(look.cpu_cores_open);
     ui.set_net_interfaces_open(look.net_interfaces_open);
     ui.set_services_open(look.services_open);
@@ -279,7 +287,7 @@ fn raise(feed: &Feed, look: WindowLook, place: Option<WindowPlace>) -> Result<Rc
     let default_size = {
         let readings = feed.readings.borrow();
         if look.hud {
-            hud_default_size(&readings)
+            hud_default_size(&readings, look)
         } else {
             first_size(&readings)
         }
@@ -305,6 +313,9 @@ fn raise(feed: &Feed, look: WindowLook, place: Option<WindowPlace>) -> Result<Rc
     frame::apply_chrome(hwnd, look.dark);
     if look.always_on_top {
         frame::set_topmost(hwnd, true);
+    }
+    if look.hud && look.hud_click_through {
+        frame::set_click_through(hwnd, true);
     }
     let link = Rc::new(RefCell::new(None));
     listen(&ui, hwnd, &link);
@@ -352,6 +363,7 @@ fn raise(feed: &Feed, look: WindowLook, place: Option<WindowPlace>) -> Result<Rc
     });
     OPEN.set(Some(open.clone()));
     drop(_creating_hud);
+    open.feed.demand.set_compact_processes(!look.hud);
 
     open.fit();
     view::show_update(&open.ui, &open.feed.updater.snapshot());
@@ -391,13 +403,19 @@ fn first_size(readings: &Snapshot) -> (i32, i32) {
     )
 }
 
-fn hud_default_size(readings: &Snapshot) -> (i32, i32) {
-    let width = if readings.gpu.is_some() {
+fn hud_default_size(readings: &Snapshot, look: WindowLook) -> (i32, i32) {
+    let mut width = if readings.gpu.is_some() {
         HUD_DEFAULT_WIDTH_GPU
     } else {
         HUD_DEFAULT_WIDTH
     };
-    (width, HUD_HEIGHT)
+    if !look.hud_show_net {
+        width -= 90;
+    }
+    if look.hud_show_disk {
+        width += 85;
+    }
+    (width.max(HUD_MIN_SIZE.0), HUD_HEIGHT)
 }
 
 /// Connects the layout's buttons to the window.
@@ -457,11 +475,50 @@ fn remember_look(ui: &CompactWindow) {
         live: ui.get_live(),
         always_on_top: ui.get_pinned(),
         hud: ui.get_hud(),
+        hud_click_through: ui.get_hud_click_through(),
+        hud_show_temps: ui.get_hud_show_temps(),
+        hud_show_net: ui.get_hud_show_net(),
+        hud_show_disk: ui.get_hud_show_disk(),
         cpu_cores_open: ui.get_cpu_cores_open(),
         net_interfaces_open: ui.get_net_interfaces_open(),
         services_open: ui.get_services_open(),
         processes_all: ui.get_processes_all(),
     });
+}
+
+/// Enables or disables click-through on the horizontal HUD strip (persisted in
+/// ``window.json``). Never makes the vertical compact card stack unclickable.
+pub fn set_hud_click_through(on: bool) {
+    match open() {
+        Some(open) => {
+            open.ui.set_hud_click_through(on);
+            frame::set_click_through(open.shell.hwnd, open.ui.get_hud() && on);
+            remember_look(&open.ui);
+        }
+        None => config::remember_window_look(WindowLook {
+            hud_click_through: on,
+            ..config::window_look()
+        }),
+    }
+}
+
+/// Updates which optional metric segments (temperatures, network, disk I/O)
+/// appear on the slim horizontal HUD strip.
+pub fn set_hud_items(show_temps: bool, show_net: bool, show_disk: bool) {
+    match open() {
+        Some(open) => {
+            open.ui.set_hud_show_temps(show_temps);
+            open.ui.set_hud_show_net(show_net);
+            open.ui.set_hud_show_disk(show_disk);
+            remember_look(&open.ui);
+        }
+        None => config::remember_window_look(WindowLook {
+            hud_show_temps: show_temps,
+            hud_show_net: show_net,
+            hud_show_disk: show_disk,
+            ..config::window_look()
+        }),
+    }
 }
 
 /// The full dashboard changed the theme: follow it, here and next time.
@@ -521,6 +578,7 @@ pub fn close() {
 /// Takes the window off the screen and apart, and says where it was.
 fn shut() -> Option<WindowPlace> {
     let open = OPEN.take()?;
+    open.feed.demand.set_compact_processes(false);
     open.forward.abort();
     open.updater_forward.abort();
     open.shell.destroy()
@@ -642,6 +700,7 @@ impl Open {
                     );
                 }
                 self.ui.set_hud(now_hud);
+                self.feed.demand.set_compact_processes(!now_hud);
                 remember_look(&self.ui);
                 let target_kind = if now_hud {
                     WindowKind::Hud
@@ -649,8 +708,22 @@ impl Open {
                     WindowKind::Compact
                 };
                 let readings = self.feed.readings.borrow().clone();
+                let look = WindowLook {
+                    dark: self.ui.global::<Theme>().get_dark(),
+                    live: self.ui.get_live(),
+                    always_on_top: self.ui.get_pinned(),
+                    hud: now_hud,
+                    hud_click_through: self.ui.get_hud_click_through(),
+                    hud_show_temps: self.ui.get_hud_show_temps(),
+                    hud_show_net: self.ui.get_hud_show_net(),
+                    hud_show_disk: self.ui.get_hud_show_disk(),
+                    cpu_cores_open: self.ui.get_cpu_cores_open(),
+                    net_interfaces_open: self.ui.get_net_interfaces_open(),
+                    services_open: self.ui.get_services_open(),
+                    processes_all: self.ui.get_processes_all(),
+                };
                 let default_size = if now_hud {
-                    hud_default_size(&readings)
+                    hud_default_size(&readings, look)
                 } else {
                     first_size(&readings)
                 };
@@ -666,6 +739,10 @@ impl Open {
                 if self.ui.get_pinned() {
                     frame::set_topmost(self.shell.hwnd, true);
                 }
+                frame::set_click_through(
+                    self.shell.hwnd,
+                    now_hud && self.ui.get_hud_click_through(),
+                );
                 self.ui.invoke_forget_pointer();
                 self.fit();
                 if !now_hud {
@@ -726,6 +803,9 @@ unsafe extern "system" fn window_proc(
             WM_SIZE => {
                 let was = open.shell.minimized();
                 if open.shell.sized(wparam) {
+                    open.feed
+                        .demand
+                        .set_compact_processes(!open.shell.minimized() && !open.ui.get_hud());
                     open.fit();
                     if was {
                         if open.ui.get_live() || open.stale.get() {
@@ -734,6 +814,8 @@ unsafe extern "system" fn window_proc(
                         }
                         open.check_services();
                     }
+                } else if open.shell.minimized() {
+                    open.feed.demand.set_compact_processes(false);
                 }
                 0
             }
@@ -892,6 +974,7 @@ mod tests {
                 crate::server::probes_client().expect("a client"),
             )),
             updater: crate::updater::UpdateManager::for_tests(),
+            demand: Arc::new(crate::sampler::SamplerDemand::new()),
             runtime: handle_rx.recv().expect("the runtime's handle"),
         };
 

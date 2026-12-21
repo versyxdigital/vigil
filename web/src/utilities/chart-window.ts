@@ -121,3 +121,76 @@ export function decimatePoints(
   out.push(points[points.length - 1]);
   return out;
 }
+
+/** Zips parallel timestamp and nullable value arrays, omitting missing entries
+ *  so thermal or optional GPU charts never plot bogus zeros. */
+export function zipNullableSeries(
+  tsMs: number[],
+  values: Array<number | null>,
+): RealtimeDataPoint[] {
+  const len = Math.min(tsMs.length, values.length);
+  const out: RealtimeDataPoint[] = [];
+  for (let i = 0; i < len; i++) {
+    const v = values[i];
+    if (typeof v === "number" && Number.isFinite(v)) {
+      out.push({ time: tsMs[i], value: v });
+    }
+  }
+  return out;
+}
+
+/** Finds the point in a time-ordered series closest to ``targetTime`` using
+ *  binary search. Returns ``null`` when the series is empty. */
+export function nearestPoint(
+  points: RealtimeDataPoint[],
+  targetTime: number,
+): RealtimeDataPoint | null {
+  const len = points.length;
+  if (len === 0 || !Number.isFinite(targetTime)) return null;
+  if (targetTime <= points[0].time) return points[0];
+  if (targetTime >= points[len - 1].time) return points[len - 1];
+  let lo = 0;
+  let hi = len - 1;
+  while (lo + 1 < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (points[mid].time <= targetTime) lo = mid;
+    else hi = mid;
+  }
+  return Math.abs(targetTime - points[lo].time) <= Math.abs(points[hi].time - targetTime)
+    ? points[lo]
+    : points[hi];
+}
+
+export interface WindowSummary {
+  avg: number;
+  peak: number;
+  count: number;
+}
+
+/** Computes mean and peak over points inside ``[visibleStart, visibleEnd]``
+ *  in a single pass with zero allocations. */
+export function windowSummary(
+  points: RealtimeDataPoint[],
+  visibleStart: number,
+  visibleEnd: number,
+): WindowSummary | null {
+  let sum = 0;
+  let peak = -Infinity;
+  let count = 0;
+  for (let i = 0; i < points.length; i++) {
+    const p = points[i];
+    if (p.time < visibleStart || p.time > visibleEnd || !Number.isFinite(p.value)) continue;
+    sum += p.value;
+    if (p.value > peak) peak = p.value;
+    count++;
+  }
+  if (count === 0) return null;
+  return { avg: sum / count, peak, count };
+}
+
+/** Formats a Unix millisecond timestamp as local ``HH:MM:SS`` for hover tooltips. */
+export function formatHoverTime(ms: number): string {
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}

@@ -22,6 +22,7 @@ mod server;
 mod settings;
 mod snapshot;
 mod supervisor;
+mod systemd;
 #[cfg(windows)]
 mod tray;
 mod updater;
@@ -169,6 +170,7 @@ async fn main() -> anyhow::Result<()> {
             let serve = server::Serve {
                 sampler_json: supervisor.sampler_json(),
                 stats: supervisor.sampler_stats(),
+                demand: supervisor.sampler_demand(),
                 history: supervisor.sampler_history(),
                 alerts: supervisor.sampler_alerts(),
                 probes: supervisor.probes(),
@@ -212,6 +214,7 @@ async fn main() -> anyhow::Result<()> {
             supervisor.sampler_alerts(),
             supervisor.probes(),
             updater.clone(),
+            supervisor.sampler_demand(),
         ));
         let own = tray::Windows {
             feed,
@@ -241,6 +244,27 @@ async fn main() -> anyhow::Result<()> {
     drop(commands);
 
     supervisor.serve_on(listener)?;
+    systemd::notify_ready();
+
+    // Linux systemd watchdog ping task: spawned only when both NOTIFY_SOCKET
+    // and WATCHDOG_USEC are set, and pings only while the sampler is healthy.
+    let watchdog_task = systemd::watchdog_interval().map(|every| {
+        let stats = supervisor.sampler_stats();
+        let interval_ms = supervisor.push_interval_ms();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                let push_ms = interval_ms
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    .max(100);
+                if stats.is_healthy(Duration::from_millis(push_ms)) {
+                    systemd::notify_watchdog();
+                }
+            }
+        })
+    });
 
     // Keep the tray's tooltip, menu, badge and notifications in sync with the
     // server address and sustained alert engine.
@@ -357,6 +381,10 @@ async fn main() -> anyhow::Result<()> {
     };
 
     let result = supervisor.run(&mut requests, wait_for_signal()).await;
+    systemd::notify_stopping();
+    if let Some(task) = watchdog_task {
+        task.abort();
+    }
     // Nothing more is taken: a request still queued, or sent from now on
     // (by Settings, say), is told at once that Vigil is shutting down.
     drop(requests);
