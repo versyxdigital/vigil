@@ -112,13 +112,14 @@ impl Shell {
     }
 
     /// Variant of ``create`` for fixed-height horizontal strips (HUD mode)
-    /// where native side/bottom borders are accounted for in the initial size.
+    /// where native side/bottom borders and minimum segment widths are
+    /// accounted for in the initial size.
     ///
     /// # Safety
     /// Call on the tray thread.
     pub unsafe fn create_with_mode(
         make: &Make,
-        fixed_client_height: Option<i32>,
+        strip: Option<frame::StripBounds>,
     ) -> Result<HWND, String> {
         // SAFETY (caller): plain Win32 calls on this thread, with
         // NUL-terminated strings that outlive them.
@@ -156,7 +157,7 @@ impl Shell {
                     std::io::Error::last_os_error()
                 ));
             }
-            frame::place_with_mode(hwnd, make.place, make.size, fixed_client_height);
+            frame::place_with_mode(hwnd, make.place, make.size, strip);
             Ok(hwnd)
         }
     }

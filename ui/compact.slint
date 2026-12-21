@@ -1105,12 +1105,20 @@ component HudBar inherits Rectangle {
     in property <string> net-up;
     in property <string> disk-io;
 
-    property <bool> show-net: root.allow-net
-        && root.width >= (root.gpu-shown ? 490px : 390px)
-        && (root.net-down != "" || root.net-up != "");
+    property <bool> cpu-temp-shown: root.show-temps && root.cpu-temp != "";
+    property <bool> gpu-temp-shown: root.gpu-shown && root.show-temps && root.gpu-temp != "";
+    property <bool> net-wanted: root.allow-net && (root.net-down != "" || root.net-up != "");
+    // Minimum strip width where CPU (+ optional GPU & temps) + RAM leave room
+    // for optional I/O segments without clipping them mid-label.
+    property <length> core-width: 266px
+        + (root.gpu-shown ? 74px : 0px)
+        + (root.cpu-temp-shown ? 28px : 0px)
+        + (root.gpu-temp-shown ? 28px : 0px);
+    property <bool> show-net: root.net-wanted
+        && root.width >= root.core-width + 92px;
     property <bool> show-disk: root.allow-disk
         && root.disk-io != ""
-        && root.width >= (root.gpu-shown ? (root.show-net ? 560px : 440px) : (root.show-net ? 460px : 350px));
+        && root.width >= root.core-width + (root.net-wanted ? 174px : 78px);
 
     background: Theme.surface;
     border-width: 1px;
@@ -1136,6 +1144,7 @@ component HudBar inherits Rectangle {
         HorizontalLayout {
             x: 0;
             y: 0;
+            width: self.preferred-width;
             height: parent.height;
             alignment: start;
             spacing: 6px;

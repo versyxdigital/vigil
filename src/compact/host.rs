@@ -47,10 +47,15 @@ const CLASS_NAME: &str = "VigilCompactWindow";
 const DEFAULT_SIZE: (i32, i32) = (420, 580);
 const MIN_SIZE: (i32, i32) = (360, 300);
 /// Default and minimum dimensions for the slim horizontal HUD strip (at 100% DPI).
+/// All segment widths are multiples of 4 px for crisp scaling at 100/125/150/175/200% DPI.
 const HUD_HEIGHT: i32 = 36;
 const HUD_MIN_SIZE: (i32, i32) = (320, HUD_HEIGHT);
-const HUD_DEFAULT_WIDTH: i32 = 430;
-const HUD_DEFAULT_WIDTH_GPU: i32 = 540;
+/// Comfortable client width for logo + CPU + RAM + right controls + breathing room.
+const HUD_BASE_WIDTH: i32 = 288;
+const HUD_GPU_WIDTH: i32 = 80;
+const HUD_TEMP_WIDTH: i32 = 32;
+const HUD_NET_WIDTH: i32 = 108;
+const HUD_DISK_WIDTH: i32 = 88;
 /// How much taller the first size is on a machine with a graphics card,
 /// which has a card more to fit: the card and the gap under it.
 const GPU_CARD_HEIGHT: i32 = 46 + 6;
@@ -284,12 +289,15 @@ fn raise(feed: &Feed, look: WindowLook, place: Option<WindowPlace>) -> Result<Rc
     let history = Rc::new(RefCell::new(History::default()));
     view::draw_from(&ui, &history);
 
-    let default_size = {
+    let (default_size, strip) = {
         let readings = feed.readings.borrow();
         if look.hud {
-            hud_default_size(&readings, look)
+            (
+                hud_default_size(&readings, look),
+                Some(hud_strip_bounds(&readings, look)),
+            )
         } else {
-            first_size(&readings)
+            (first_size(&readings), None)
         }
     };
 
@@ -307,7 +315,7 @@ fn raise(feed: &Feed, look: WindowLook, place: Option<WindowPlace>) -> Result<Rc
                 place,
                 size: default_size,
             },
-            look.hud.then_some(HUD_HEIGHT),
+            strip,
         )?
     };
     frame::apply_chrome(hwnd, look.dark);
@@ -404,18 +412,62 @@ fn first_size(readings: &Snapshot) -> (i32, i32) {
 }
 
 fn hud_default_size(readings: &Snapshot, look: WindowLook) -> (i32, i32) {
-    let mut width = if readings.gpu.is_some() {
-        HUD_DEFAULT_WIDTH_GPU
-    } else {
-        HUD_DEFAULT_WIDTH
-    };
-    if !look.hud_show_net {
-        width -= 90;
+    let gpu = readings.gpu.is_some();
+    let mut width = HUD_BASE_WIDTH;
+    if gpu {
+        width += HUD_GPU_WIDTH;
+    }
+    if look.hud_show_temps {
+        width += HUD_TEMP_WIDTH * if gpu { 2 } else { 1 };
+    }
+    if look.hud_show_net {
+        width += HUD_NET_WIDTH;
     }
     if look.hud_show_disk {
-        width += 85;
+        width += HUD_DISK_WIDTH;
     }
     (width.max(HUD_MIN_SIZE.0), HUD_HEIGHT)
+}
+
+/// Minimum logical client width at which ``HudBar`` shows every enabled
+/// segment (mirrors ``ui/compact.slint`` ``HudBar`` thresholds).
+fn hud_min_fit_width(readings: &Snapshot, look: WindowLook) -> i32 {
+    let gpu = readings.gpu.is_some();
+    let temps = if look.hud_show_temps {
+        if gpu { 2 } else { 1 }
+    } else {
+        0
+    };
+    let core = 266 + if gpu { 74 } else { 0 } + temps * 28;
+    let needed = if look.hud_show_disk {
+        core + if look.hud_show_net { 174 } else { 78 }
+    } else if look.hud_show_net {
+        core + 92
+    } else {
+        HUD_MIN_SIZE.0
+    };
+    needed.max(HUD_MIN_SIZE.0)
+}
+
+fn hud_strip_bounds(readings: &Snapshot, look: WindowLook) -> frame::StripBounds {
+    frame::StripBounds {
+        client_height: HUD_HEIGHT,
+        min_fit_width: hud_min_fit_width(readings, look),
+    }
+}
+
+/// Computes the target logical width when HUD display toggles change while the
+/// strip is open, or ``None`` to keep the current width.
+fn hud_resized_width(current_w: i32, old_default: i32, new_default: i32) -> Option<i32> {
+    const CUSTOM_WIDE_SLACK: i32 = 24;
+    if new_default > old_default {
+        (current_w < new_default).then_some(new_default)
+    } else if new_default < old_default {
+        (current_w > new_default && current_w <= old_default + CUSTOM_WIDE_SLACK)
+            .then_some(new_default)
+    } else {
+        None
+    }
 }
 
 /// Connects the layout's buttons to the window.
@@ -469,8 +521,8 @@ fn listen(ui: &CompactWindow, hwnd: HWND, link: &Rc<RefCell<Option<String>>>) {
     host.on_set_processes_all(move |_| ask(Ask::SaveLook));
 }
 
-fn remember_look(ui: &CompactWindow) {
-    config::remember_window_look(WindowLook {
+fn current_look(ui: &CompactWindow) -> WindowLook {
+    WindowLook {
         dark: ui.global::<Theme>().get_dark(),
         live: ui.get_live(),
         always_on_top: ui.get_pinned(),
@@ -483,7 +535,11 @@ fn remember_look(ui: &CompactWindow) {
         net_interfaces_open: ui.get_net_interfaces_open(),
         services_open: ui.get_services_open(),
         processes_all: ui.get_processes_all(),
-    });
+    }
+}
+
+fn remember_look(ui: &CompactWindow) {
+    config::remember_window_look(current_look(ui));
 }
 
 /// Enables or disables click-through on the horizontal HUD strip (persisted in
@@ -502,14 +558,37 @@ pub fn set_hud_click_through(on: bool) {
     }
 }
 
+/// Updates optional HUD segments on an open compact window and resizes the
+/// live HUD strip if needed (without writing to ``window.json``).
+fn apply_hud_items(open: &Open, show_temps: bool, show_net: bool, show_disk: bool) {
+    let old_look = current_look(&open.ui);
+    open.ui.set_hud_show_temps(show_temps);
+    open.ui.set_hud_show_net(show_net);
+    open.ui.set_hud_show_disk(show_disk);
+    let new_look = current_look(&open.ui);
+    if open.ui.get_hud() {
+        let readings = open.feed.readings.borrow().clone();
+        let old_default = hud_default_size(&readings, old_look).0;
+        let new_default = hud_default_size(&readings, new_look).0;
+        if let Some((current_w, _)) = frame::client_logical_size(open.shell.hwnd)
+            && let Some(target_w) = hud_resized_width(current_w, old_default, new_default)
+        {
+            // SAFETY: ``open.shell.hwnd`` is this thread's live window.
+            unsafe {
+                frame::resize_hud_width(open.shell.hwnd, target_w, HUD_HEIGHT);
+            }
+            open.fit();
+        }
+    }
+}
+
 /// Updates which optional metric segments (temperatures, network, disk I/O)
-/// appear on the slim horizontal HUD strip.
+/// appear on the slim horizontal HUD strip, resizing an open HUD strip when
+/// needed so newly enabled items fit cleanly alongside existing ones.
 pub fn set_hud_items(show_temps: bool, show_net: bool, show_disk: bool) {
     match open() {
         Some(open) => {
-            open.ui.set_hud_show_temps(show_temps);
-            open.ui.set_hud_show_net(show_net);
-            open.ui.set_hud_show_disk(show_disk);
+            apply_hud_items(&open, show_temps, show_net, show_disk);
             remember_look(&open.ui);
         }
         None => config::remember_window_look(WindowLook {
@@ -708,24 +787,14 @@ impl Open {
                     WindowKind::Compact
                 };
                 let readings = self.feed.readings.borrow().clone();
-                let look = WindowLook {
-                    dark: self.ui.global::<Theme>().get_dark(),
-                    live: self.ui.get_live(),
-                    always_on_top: self.ui.get_pinned(),
-                    hud: now_hud,
-                    hud_click_through: self.ui.get_hud_click_through(),
-                    hud_show_temps: self.ui.get_hud_show_temps(),
-                    hud_show_net: self.ui.get_hud_show_net(),
-                    hud_show_disk: self.ui.get_hud_show_disk(),
-                    cpu_cores_open: self.ui.get_cpu_cores_open(),
-                    net_interfaces_open: self.ui.get_net_interfaces_open(),
-                    services_open: self.ui.get_services_open(),
-                    processes_all: self.ui.get_processes_all(),
-                };
-                let default_size = if now_hud {
-                    hud_default_size(&readings, look)
+                let look = current_look(&self.ui);
+                let (default_size, strip) = if now_hud {
+                    (
+                        hud_default_size(&readings, look),
+                        Some(hud_strip_bounds(&readings, look)),
+                    )
                 } else {
-                    first_size(&readings)
+                    (first_size(&readings), None)
                 };
                 // SAFETY: ``self.shell.hwnd`` is this thread's live window.
                 unsafe {
@@ -733,7 +802,7 @@ impl Open {
                         self.shell.hwnd,
                         config::window_place(target_kind),
                         default_size,
-                        now_hud.then_some(HUD_HEIGHT),
+                        strip,
                     );
                 }
                 if self.ui.get_pinned() {
@@ -880,10 +949,70 @@ mod tests {
         WM_MOUSEMOVE, WM_NCHITTEST,
     };
 
-    use super::super::tests::snapshot;
-    use super::{Ask, Feed, WindowLook, link_to_open, open, raise, shut};
+    use super::super::tests::{snapshot, without_a_graphics_card};
+    use super::{
+        Ask, Feed, HUD_HEIGHT, WindowLook, WindowPlace, apply_hud_items, hud_default_size,
+        hud_min_fit_width, hud_resized_width, link_to_open, open, raise, shut,
+    };
+    use crate::frame;
     use crate::native::shell::{lparam, pump};
     use crate::server::probes::ProbeRunner;
+
+    #[test]
+    fn hud_default_width_always_fits_all_enabled_segments() {
+        for has_gpu in [false, true] {
+            let readings = if has_gpu {
+                snapshot(0)
+            } else {
+                without_a_graphics_card(0)
+            };
+            for temps in [false, true] {
+                for net in [false, true] {
+                    for disk in [false, true] {
+                        let look = WindowLook {
+                            hud: true,
+                            hud_show_temps: temps,
+                            hud_show_net: net,
+                            hud_show_disk: disk,
+                            ..WindowLook::default()
+                        };
+                        let (default_w, default_h) = hud_default_size(&readings, look);
+                        let min_fit = hud_min_fit_width(&readings, look);
+                        assert_eq!(default_h, HUD_HEIGHT);
+                        assert!(
+                            default_w >= min_fit,
+                            "gpu={has_gpu} temps={temps} net={net} disk={disk}: default {default_w} < min_fit {min_fit}"
+                        );
+                    }
+                }
+            }
+        }
+        // Enabling disk alongside network with GPU + temps gives comfortable headroom.
+        let both = WindowLook {
+            hud: true,
+            hud_show_temps: true,
+            hud_show_net: true,
+            hud_show_disk: true,
+            ..WindowLook::default()
+        };
+        assert_eq!(hud_default_size(&snapshot(0), both), (628, HUD_HEIGHT));
+        assert_eq!(hud_min_fit_width(&snapshot(0), both), 570);
+    }
+
+    #[test]
+    fn hud_resized_width_widens_on_enable_and_respects_custom_widths() {
+        // Turning Disk on while open at the old 540 px default widens to 628 px.
+        assert_eq!(hud_resized_width(540, 540, 628), Some(628));
+        // Turning Disk back off trims cleanly back to 540 px.
+        assert_eq!(hud_resized_width(628, 628, 540), Some(540));
+        // Turning Network on when only Disk was active (520 -> 628) widens to 628 px.
+        assert_eq!(hud_resized_width(540, 520, 628), Some(628));
+        // A user-widened strip (800 px) is left alone on both enable and disable.
+        assert_eq!(hud_resized_width(800, 540, 628), None);
+        assert_eq!(hud_resized_width(800, 628, 540), None);
+        // Turning off an item never unexpectedly widens a user-narrowed strip.
+        assert_eq!(hud_resized_width(400, 540, 476), None);
+    }
 
     #[test]
     fn only_web_addresses_go_to_the_browser_in_any_case() {
@@ -1072,6 +1201,58 @@ mod tests {
         assert_eq!(hud_part(120.0, 18.0), HTCAPTION);
         assert_eq!(hud_part(120.0, 1.0), HTCAPTION);
         assert_eq!(hud_part(hud_layout_w - 16.0, 18.0), HTCLIENT);
+
+        // Enabling Disk I/O alongside Network I/O live-widens the HUD strip so
+        // both segments fit cleanly, and disabling it trims back to default.
+        let hud_open = super::open().expect("HUD still open");
+        let before_w = frame::client_logical_size(hud_hwnd)
+            .expect("logical size")
+            .0;
+        assert!((before_w - 540).abs() <= 2, "initial HUD width {before_w}");
+        apply_hud_items(&hud_open, true, true, true);
+        let widened_w = frame::client_logical_size(hud_hwnd)
+            .expect("logical size")
+            .0;
+        assert!(
+            widened_w >= 626,
+            "enabling disk should widen HUD to ~628 px, got {widened_w}"
+        );
+        apply_hud_items(&hud_open, true, true, false);
+        let trimmed_w = frame::client_logical_size(hud_hwnd)
+            .expect("logical size")
+            .0;
+        assert!(
+            (trimmed_w - 540).abs() <= 2,
+            "disabling disk should trim HUD back to ~540 px, got {trimmed_w}"
+        );
+        drop(hud_open);
+        assert!(shut().is_some());
+
+        // Restoring a saved narrow 540 px HUD placement when BOTH Network and
+        // Disk I/O are enabled automatically widens it so Disk is never hidden.
+        let both_look = WindowLook {
+            hud: true,
+            hud_show_temps: true,
+            hud_show_net: true,
+            hud_show_disk: true,
+            ..WindowLook::default()
+        };
+        let saved_narrow = WindowPlace {
+            x: 120,
+            y: 80,
+            width: 556,
+            height: 44,
+            maximized: false,
+        };
+        let rescued = raise(&feed, both_look, Some(saved_narrow)).expect("HUD opens");
+        let rescued_w = frame::client_logical_size(rescued.shell.hwnd)
+            .expect("logical size")
+            .0;
+        assert!(
+            rescued_w >= 626,
+            "saved narrow HUD with net+disk should widen to ~628 px, got {rescued_w}"
+        );
+        drop(rescued);
         assert!(shut().is_some());
 
         let _ = stop.send(());
