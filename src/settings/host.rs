@@ -315,6 +315,20 @@ impl Open {
                 self.sync_desktop();
                 self.view.desktop_result(result, Instant::now());
             }
+            Request::SnoozeAlerts(minutes) => {
+                let result = self
+                    .panel
+                    .snooze_alerts(minutes)
+                    .map(|status| Outcome::Status(Box::new(status)))
+                    .map_err(|refusal| refusal.message);
+                let done = if minutes == 0 {
+                    "Alert notifications resumed."
+                } else {
+                    "Alert notifications muted."
+                };
+                self.view
+                    .finished(Section::Alerts, done, result, Instant::now());
+            }
             Request::CopyDiagnostics => {
                 let markdown = self.panel.diagnostics_markdown();
                 let result = crate::native::clipboard::set(&markdown)

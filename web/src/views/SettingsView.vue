@@ -577,11 +577,46 @@ const alertsProblem = computed(() => {
 });
 
 const alertsDirty = computed(() => Object.keys(alertsChanges.value).length > 0);
+const alertsClockMs = ref(Date.now());
+watch(
+  () => control.status,
+  () => {
+    alertsClockMs.value = Date.now();
+  },
+);
+const alertsSnoozed = computed(() => {
+  const until = status.value?.alerts_snoozed_until_ms;
+  return typeof until === "number" && until > alertsClockMs.value;
+});
+const alertsSnoozeRemaining = computed(() => {
+  const until = status.value?.alerts_snoozed_until_ms;
+  if (typeof until !== "number" || until <= alertsClockMs.value) return "";
+  const mins = Math.max(1, Math.ceil((until - alertsClockMs.value) / 60_000));
+  if (mins >= 60) {
+    const h = Math.floor(mins / 60);
+    const m = mins % 60;
+    return m > 0 ? `${h}h ${m}m` : `${h}h`;
+  }
+  return `${mins} min`;
+});
 
 function saveAlerts() {
   return run("alerts", "Saved.", async () => {
     await control.save(alertsChanges.value);
     fillAlertsForm();
+  });
+}
+
+function snoozeAlerts(minutes: number) {
+  const done =
+    minutes === 0
+      ? "Alerts resumed."
+      : minutes >= 60
+        ? `Alerts muted for ${minutes / 60} hrs.`
+        : `Alerts muted for ${minutes} min.`;
+  return run("alerts", done, async () => {
+    await control.snoozeAlerts(minutes);
+    alertsClockMs.value = Date.now();
   });
 }
 
@@ -1596,10 +1631,16 @@ watch(
                 <template #right>
                   <span
                     class="state-pill"
-                    :class="alertsForm.enabled ? 'state-on' : 'state-off'"
+                    :class="
+                      !alertsForm.enabled
+                        ? 'state-off'
+                        : alertsSnoozed
+                          ? 'state-warn'
+                          : 'state-on'
+                    "
                   >
                     <span class="state-dot"></span>
-                    {{ alertsForm.enabled ? "On" : "Off" }}
+                    {{ !alertsForm.enabled ? "Off" : alertsSnoozed ? "Muted" : "On" }}
                   </span>
                 </template>
               </SectionHeader>
@@ -1732,6 +1773,51 @@ watch(
                     <span v-else-if="alertsProblem" class="s-note s-note-error">
                       {{ alertsProblem }}
                     </span>
+                  </div>
+
+                  <hr class="s-rule my-2" />
+
+                  <div class="snooze-row">
+                    <div class="snooze-info">
+                      <span class="s-label mb-0">Maintenance mute</span>
+                      <span class="field-help mt-0">
+                        <template v-if="alertsSnoozed">
+                          Notifications muted for {{ alertsSnoozeRemaining }} — incidents still record.
+                        </template>
+                        <template v-else>
+                          Pause desktop and webhook alerts while incidents still record.
+                        </template>
+                      </span>
+                    </div>
+                    <div class="snooze-actions">
+                      <button
+                        v-if="alertsSnoozed"
+                        type="button"
+                        class="s-btn"
+                        :disabled="busy.alerts"
+                        @click="snoozeAlerts(0)"
+                      >
+                        <font-awesome-icon icon="fa-solid fa-bell" /> Resume alerts
+                      </button>
+                      <template v-else>
+                        <button
+                          type="button"
+                          class="s-btn"
+                          :disabled="busy.alerts"
+                          @click="snoozeAlerts(30)"
+                        >
+                          <font-awesome-icon icon="fa-solid fa-bell-slash" /> Mute 30 min
+                        </button>
+                        <button
+                          type="button"
+                          class="s-btn"
+                          :disabled="busy.alerts"
+                          @click="snoozeAlerts(120)"
+                        >
+                          <font-awesome-icon icon="fa-solid fa-bell-slash" /> Mute 2 hrs
+                        </button>
+                      </template>
+                    </div>
                   </div>
                 </form>
               </div>
@@ -2235,8 +2321,27 @@ watch(
   background: currentColor;
 }
 .state-on { color: var(--status-ok); }
+.state-warn { color: var(--status-warn); }
 .state-off { color: var(--text-muted); }
 .state-failed { color: var(--status-crit); }
+.snooze-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+}
+.snooze-info {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+}
+.snooze-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  flex-wrap: wrap;
+}
 .state-pill-compact {
   padding: 0.18rem 0.6rem;
   font-size: 0.65rem;

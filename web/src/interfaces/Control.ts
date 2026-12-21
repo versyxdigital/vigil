@@ -77,6 +77,8 @@ export interface ControlStatus {
   log_level_locked: boolean;
   /** Vigil's own sampler tick duration and process memory/CPU footprint. */
   footprint?: Footprint;
+  /** Wall-clock Unix ms when an active alert snooze expires, if muted. */
+  alerts_snoozed_until_ms?: number | null;
 }
 
 export interface LogLine {

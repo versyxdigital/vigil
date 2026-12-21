@@ -171,10 +171,13 @@ export global Form {
     in-out property <int> alerts-edits;
     in property <bool> alerts-busy;
     in property <Note> alerts-note;
+    in property <bool> alerts-snoozed;
+    in property <string> alerts-snooze-label;
     pure callback alerts-verdict(/* edits */ int, /* revision */ int) -> Verdict;
     callback save-alerts();
     callback reset-alerts();
     callback test-alert();
+    callback snooze-alerts(int);
 
     // About.
     in property <string> version;
@@ -1667,8 +1670,8 @@ component AlertsPanel inherits Panel {
 
     title: "ALERTS & NOTIFICATIONS";
     glyph: Icons.bell;
-    pill: Form.alerts-enabled ? "ON" : "OFF";
-    pill-color: Form.alerts-enabled ? Theme.ok : Theme.muted;
+    pill: !Form.alerts-enabled ? "OFF" : Form.alerts-snoozed ? "MUTED" : "ON";
+    pill-color: !Form.alerts-enabled ? Theme.muted : Form.alerts-snoozed ? Theme.warn : Theme.ok;
 
     HorizontalLayout {
         alignment: start;
@@ -1778,6 +1781,48 @@ component AlertsPanel inherits Panel {
                     Form.alerts-webhook-format = fmt;
                     Form.alerts-edits += 1;
                 }
+            }
+        }
+    }
+    HorizontalLayout {
+        spacing: 6px;
+        alignment: start;
+        if Form.alerts-snoozed: Text {
+            text: Form.alerts-snooze-label;
+            font-size: 10px;
+            font-weight: 600;
+            color: Theme.warn;
+            vertical-alignment: center;
+        }
+        if Form.alerts-snoozed: Button {
+            text: "Resume alerts";
+            kind: 3;
+            enabled: !Form.alerts-busy;
+            clicked => {
+                Form.snooze-alerts(0);
+            }
+        }
+        if !Form.alerts-snoozed: Text {
+            text: "Maintenance mute";
+            font-size: 10px;
+            font-weight: 500;
+            color: Theme.soft;
+            vertical-alignment: center;
+        }
+        if !Form.alerts-snoozed: Button {
+            text: "Mute 30 min";
+            kind: 3;
+            enabled: !Form.alerts-busy;
+            clicked => {
+                Form.snooze-alerts(30);
+            }
+        }
+        if !Form.alerts-snoozed: Button {
+            text: "Mute 2 hrs";
+            kind: 3;
+            enabled: !Form.alerts-busy;
+            clicked => {
+                Form.snooze-alerts(120);
             }
         }
     }

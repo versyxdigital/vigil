@@ -210,4 +210,22 @@ describe("Control Store", () => {
     expect(fetchMock.mock.calls[6][0]).toMatch(/\/control\/update\/open-folder$/);
     expect(fetchMock.mock.calls[6][1].method).toBe("POST");
   });
+
+  it("snoozes and resumes alerts via POST /control/alerts/snooze", async () => {
+    const muted = { ...status, alerts_snoozed_until_ms: 1_900_000_000_000 };
+    fetchMock
+      .mockReturnValueOnce(answer(200, muted))
+      .mockReturnValueOnce(answer(200, status));
+    const control = useControlStore();
+
+    await control.snoozeAlerts(30);
+    expect(fetchMock.mock.calls[0][0]).toMatch(/\/control\/alerts\/snooze$/);
+    expect(fetchMock.mock.calls[0][1].method).toBe("POST");
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ minutes: 30 });
+    expect(control.status?.alerts_snoozed_until_ms).toBe(1_900_000_000_000);
+
+    await control.snoozeAlerts(0);
+    expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toEqual({ minutes: 0 });
+    expect(control.status?.alerts_snoozed_until_ms).toBeUndefined();
+  });
 });

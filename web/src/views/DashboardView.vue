@@ -62,8 +62,12 @@ const {
   events,
   activeCount: activeAlerts,
   severity: alertSeverity,
+  snoozedUntilMs: alertsSnoozedUntilMs,
   now: eventsNow,
 } = useEvents(eventsEnabled);
+const alertsSnoozed = computed(
+  () => alertsSnoozedUntilMs.value !== null && alertsSnoozedUntilMs.value > eventsNow.value,
+);
 const showIncidents = ref(false);
 const formatAdapterRate = (bytes: number) => {
   const r = formatRate(bytes);
@@ -220,7 +224,7 @@ function onKeyDown(event: KeyboardEvent) {
     return;
   }
   if (compact.value) return;
-  if ((key === "i" || key === "I") && events.value.length > 0) {
+  if ((key === "i" || key === "I") && (events.value.length > 0 || alertsSnoozed.value)) {
     showIncidents.value = !showIncidents.value;
     return;
   }
@@ -335,28 +339,40 @@ onBeforeMount(async () => {
                 icon="fa-solid fa-gauge-high"
               >
                 <template
-                  v-if="events.length > 0 || (!system.live && networkInterfaces.length > 0)"
+                  v-if="
+                    events.length > 0 ||
+                    alertsSnoozed ||
+                    (!system.live && networkInterfaces.length > 0)
+                  "
                   #right
                 >
                   <div class="header-actions">
                     <button
-                      v-if="events.length > 0"
+                      v-if="events.length > 0 || alertsSnoozed"
                       type="button"
                       class="adapters-toggle"
                       :class="{
                         active: showIncidents,
-                        'alert-pill-warn': activeAlerts > 0 && alertSeverity === 'warning',
+                        'alert-pill-warn':
+                          (activeAlerts > 0 && alertSeverity === 'warning') ||
+                          (activeAlerts === 0 && alertsSnoozed),
                         'alert-pill-crit': activeAlerts > 0 && alertSeverity === 'critical',
                       }"
                       :aria-expanded="showIncidents"
                       @click="showIncidents = !showIncidents"
                     >
-                      <span v-if="activeAlerts > 0" class="alert-dot"></span>
+                      <font-awesome-icon
+                        v-if="alertsSnoozed"
+                        icon="fa-solid fa-bell-slash"
+                      />
+                      <span v-else-if="activeAlerts > 0" class="alert-dot"></span>
                       <span>
                         {{
                           activeAlerts > 0
                             ? `${activeAlerts} ${activeAlerts === 1 ? "Alert" : "Alerts"}`
-                            : `Incidents (${events.length})`
+                            : alertsSnoozed && events.length === 0
+                              ? "Alerts Muted"
+                              : `Incidents (${events.length})`
                         }}
                       </span>
                       <font-awesome-icon
@@ -430,13 +446,18 @@ onBeforeMount(async () => {
         </div>
       </section>
 
-      <!-- Expandable incident timeline (shown on toggle when incidents exist) -->
-      <section v-if="showIncidents && events.length > 0" id="incidents" class="page-section">
+      <!-- Expandable incident timeline (shown on toggle when incidents or mute exist) -->
+      <section
+        v-if="showIncidents && (events.length > 0 || alertsSnoozed)"
+        id="incidents"
+        class="page-section"
+      >
         <IncidentTimeline
           :events="events"
           :active-count="activeAlerts"
           :severity="alertSeverity"
           :now="eventsNow"
+          :snoozed-until-ms="alertsSnoozedUntilMs"
         />
       </section>
 

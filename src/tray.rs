@@ -126,6 +126,9 @@ const ID_SETTINGS: usize = 8;
 const ID_SERVING: usize = 9;
 const ID_FULL: usize = 10;
 const ID_UPDATE: usize = 11;
+const ID_SNOOZE_30M: usize = 12;
+const ID_SNOOZE_2H: usize = 13;
+const ID_SNOOZE_RESUME: usize = 14;
 const WM_TRAY: u32 = WM_APP + 1;
 /// Posted by a second copy to the running one: open the Vigil window.
 const WM_OPEN_DASHBOARD: u32 = WM_APP + 2;
@@ -1464,17 +1467,20 @@ pub(crate) fn load_icon(size: i32) -> HICON {
 /// While the server is stopped the dot is grey, the status line says so,
 /// and there is no address or browser to open.
 unsafe fn show_menu(hwnd: HWND) {
-    let Some((connections, url, alert_level, alert_count, update_snap)) = STATE.with_borrow(|s| {
-        s.as_ref().map(|s| {
-            (
-                s.connections.load(Ordering::Acquire),
-                s.url.clone(),
-                s.alert_level,
-                s.alert_count,
-                s.panel.update_status(),
-            )
+    let Some((connections, url, alert_level, alert_count, update_snap, alerts_snoozed)) = STATE
+        .with_borrow(|s| {
+            s.as_ref().map(|s| {
+                (
+                    s.connections.load(Ordering::Acquire),
+                    s.url.clone(),
+                    s.alert_level,
+                    s.alert_count,
+                    s.panel.update_status(),
+                    s.panel.alerts.snoozed_until_ms().is_some(),
+                )
+            })
         })
-    }) else {
+    else {
         return;
     };
     let serving = url.is_some();
@@ -1483,7 +1489,14 @@ unsafe fn show_menu(hwnd: HWND) {
     let browser = wide("Open in browser");
     let settings = wide("Settings");
     let update_label = wide(update_menu_label(&update_snap));
-    let status = wide(status_text(serving.then_some(connections), alert_count));
+    let status = wide(status_text_with_snooze(
+        serving.then_some(connections),
+        alert_count,
+        alerts_snoozed,
+    ));
+    let snooze_30m = wide("Mute alerts (30 min)");
+    let snooze_2h = wide("Mute alerts (2 hrs)");
+    let snooze_resume = wide("Resume alerts");
     let address = wide(url.unwrap_or_default());
     let toggle = wide(if serving {
         "Stop serving"
@@ -1517,6 +1530,12 @@ unsafe fn show_menu(hwnd: HWND) {
         AppendMenuW(menu, MF_STRING, ID_CONNECTIONS, status.as_ptr());
         if serving {
             AppendMenuW(menu, MF_STRING | MF_GRAYED, ID_ADDRESS, address.as_ptr());
+        }
+        if alerts_snoozed {
+            AppendMenuW(menu, MF_STRING, ID_SNOOZE_RESUME, snooze_resume.as_ptr());
+        } else {
+            AppendMenuW(menu, MF_STRING, ID_SNOOZE_30M, snooze_30m.as_ptr());
+            AppendMenuW(menu, MF_STRING, ID_SNOOZE_2H, snooze_2h.as_ptr());
         }
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         AppendMenuW(menu, MF_STRING, ID_SERVING, toggle.as_ptr());
@@ -1579,6 +1598,19 @@ fn update_menu_label(snap: &crate::updater::UpdateSnapshot) -> String {
         (UpdatePhase::Downloading, Some(v)) => format!("Downloading update (v{v})…"),
         (UpdatePhase::Installing, Some(v)) => format!("Installing update (v{v})…"),
         _ => "Check for updates…".into(),
+    }
+}
+
+fn status_text_with_snooze(
+    connections: Option<usize>,
+    active_alerts: usize,
+    snoozed: bool,
+) -> String {
+    let base = status_text(connections, active_alerts);
+    if snoozed {
+        format!("{base} \u{b7} alerts muted")
+    } else {
+        base
     }
 }
 
@@ -1662,6 +1694,14 @@ fn toggle_vigil() {
             tracing::warn!("No compact window, so opening the full dashboard instead: {reason}");
         }
         open_full();
+    }
+}
+
+/// Mutes or resumes outbound alert notifications from the tray menu.
+fn snooze_alerts(minutes: u32) {
+    let panel = STATE.with_borrow(|s| s.as_ref().map(|s| s.panel.clone()));
+    if let Some(panel) = panel {
+        let _ = panel.snooze_alerts(minutes);
     }
 }
 
@@ -2023,6 +2063,9 @@ unsafe extern "system" fn window_proc(
                             Request::Start(None)
                         });
                     }
+                    ID_SNOOZE_30M => snooze_alerts(30),
+                    ID_SNOOZE_2H => snooze_alerts(120),
+                    ID_SNOOZE_RESUME => snooze_alerts(0),
                     _ => {}
                 }
                 0
@@ -2067,7 +2110,7 @@ unsafe extern "system" fn window_proc(
 mod tests {
     use super::{
         DOT_RGB, PendingAlertState, PendingTelemetry, PendingUrl, ShutDown, TrayMetrics,
-        dot_pixels, premultiply, status_text, strip_ansi, write_wide_buf,
+        dot_pixels, premultiply, status_text, status_text_with_snooze, strip_ansi, write_wide_buf,
     };
     use crate::alerts::AlertLevel;
     use std::sync::Arc;
@@ -2154,6 +2197,10 @@ mod tests {
         assert_eq!(
             status_text(None, 1),
             "Stopped \u{b7} not serving \u{b7} 1 alert"
+        );
+        assert_eq!(
+            status_text_with_snooze(Some(0), 0, true),
+            "Monitoring \u{b7} no dashboards connected \u{b7} alerts muted"
         );
     }
 

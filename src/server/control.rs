@@ -150,6 +150,7 @@ impl Panel {
             },
             log_level_locked: crate::log::env_override(),
             footprint: self.stats.snapshot(),
+            alerts_snoozed_until_ms: self.alerts.snoozed_until_ms(),
         }
     }
 
@@ -236,6 +237,28 @@ impl Panel {
                 format!("Couldn't open {what}: {e}."),
             )
         })
+    }
+
+    /// Mutes outbound desktop and webhook alert notifications for ``minutes``
+    /// (``0`` resumes immediately; maximum 24 hours).
+    pub fn snooze_alerts(&self, minutes: u32) -> Result<StatusBody, Refusal> {
+        if minutes > crate::alerts::MAX_SNOOZE_MINUTES {
+            return Err(Refusal::new(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "Snooze duration must be between 0 and {} minutes.",
+                    crate::alerts::MAX_SNOOZE_MINUTES
+                ),
+            ));
+        }
+        let duration = std::time::Duration::from_secs(u64::from(minutes).saturating_mul(60));
+        self.alerts.snooze(duration);
+        if minutes == 0 {
+            tracing::info!("Alert notifications resumed");
+        } else {
+            tracing::info!("Alert notifications muted for {minutes} minutes");
+        }
+        Ok(self.status())
     }
 
     /// Sends a test alert through the desktop tray and/or webhook channels.
@@ -434,6 +457,7 @@ pub fn routes(control: Control) -> Router {
         .route("/control/logs", get(logs))
         .route("/control/open/{target}", post(open))
         .route("/control/alerts/test", post(test_alert))
+        .route("/control/alerts/snooze", post(snooze_alerts))
         .route("/control/update", get(update_status))
         .route("/control/update/check", post(update_check))
         .route("/control/update/download", post(update_download))
@@ -512,6 +536,10 @@ pub struct StatusBody {
     pub log_level_locked: bool,
     /// Vigil's own sampler tick duration and process memory/CPU footprint.
     pub footprint: Footprint,
+    /// Wall-clock Unix ms until outbound alert notifications are muted, when
+    /// snooze is active.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alerts_snoozed_until_ms: Option<u64>,
 }
 
 fn refused(refusal: &Refusal) -> Response {
@@ -610,6 +638,21 @@ fn open_with_system(what: &str) -> std::io::Result<()> {
         .stderr(std::process::Stdio::null())
         .spawn()
         .map(|_| ())
+}
+
+#[derive(Deserialize)]
+struct SnoozeAlertsBody {
+    minutes: u32,
+}
+
+async fn snooze_alerts(
+    State(control): State<Control>,
+    Json(body): Json<SnoozeAlertsBody>,
+) -> Response {
+    match control.panel.snooze_alerts(body.minutes) {
+        Ok(status) => json_response(&status),
+        Err(refusal) => refused(&refusal),
+    }
 }
 
 #[derive(Serialize)]
@@ -818,5 +861,20 @@ mod tests {
         let set_json: UpdatePrefsBody =
             serde_json::from_str(r#"{"skip_version":"1.3.0"}"#).unwrap();
         assert_eq!(set_json.skip_version, Some(Some("1.3.0".to_string())));
+    }
+
+    #[test]
+    fn snooze_alerts_sets_clears_and_rejects_excessive_duration() {
+        let c = control();
+        assert_eq!(c.panel.status().alerts_snoozed_until_ms, None);
+
+        let muted = c.panel.snooze_alerts(30).expect("30 min snooze");
+        assert!(muted.alerts_snoozed_until_ms.is_some());
+
+        let resumed = c.panel.snooze_alerts(0).expect("resume snooze");
+        assert_eq!(resumed.alerts_snoozed_until_ms, None);
+
+        let err = c.panel.snooze_alerts(2000).unwrap_err();
+        assert_eq!(err.code, StatusCode::BAD_REQUEST);
     }
 }

@@ -34,6 +34,7 @@ export interface EventsResponse {
   now_ms?: number;
   active_count: number;
   severity: "ok" | "warning" | "critical";
+  snoozed_until_ms?: number | null;
   events: Incident[];
 }
 
@@ -48,6 +49,7 @@ export function useEvents(enabled: Ref<boolean> = ref(true)) {
   const events = ref<Incident[]>([]);
   const activeCount = ref(0);
   const severity = ref<"ok" | "warning" | "critical">("ok");
+  const snoozedUntilMs = ref<number | null>(null);
   const now = ref(Date.now());
 
   let pollTimer: ReturnType<typeof setInterval> | null = null;
@@ -84,6 +86,12 @@ export function useEvents(enabled: Ref<boolean> = ref(true)) {
           : 0;
       severity.value =
         body.severity === "critical" || body.severity === "warning" ? body.severity : "ok";
+      snoozedUntilMs.value =
+        typeof body.snoozed_until_ms === "number" &&
+        Number.isFinite(body.snoozed_until_ms) &&
+        body.snoozed_until_ms > 0
+          ? body.snoozed_until_ms
+          : null;
       const doneAt = Date.now();
       if (typeof body.now_ms === "number" && Number.isFinite(body.now_ms) && body.now_ms > 0) {
         clockOffsetMs = body.now_ms - doneAt;
@@ -147,5 +155,5 @@ export function useEvents(enabled: Ref<boolean> = ref(true)) {
     inFlight = null;
   });
 
-  return { events, activeCount, severity, now, refresh };
+  return { events, activeCount, severity, snoozedUntilMs, now, refresh };
 }
