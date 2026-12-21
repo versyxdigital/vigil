@@ -914,8 +914,9 @@ renderer, with no WebView2, no GPU and no windowing library.
   window border colour (`#1f1f26` dark, `#dcdce2` light),
   `set_topmost` toggles `HWND_TOPMOST`, `track_bounds` enforces minimum size
   and fixed HUD client height (including native side/bottom border insets),
-  and `resize_for_mode` transitions cleanly between Compact and HUD placements
-  on the window's current monitor. `WM_NCHITTEST` is answered in
+  and `resize_for_mode` / `resize_hud_width` transition cleanly between
+  Compact and HUD placements on the window's current monitor while widening
+  any saved or live HUD strip that is narrower than its enabled segments need. `WM_NCHITTEST` is answered in
   `Shell::handle_with_mode`: Windows answers first, so the side and bottom
   borders stay its own, and where it says client area,
   [bar.rs](../src/native/bar.rs) decides — the top 4 layout pixels resize in

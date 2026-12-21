@@ -679,7 +679,7 @@ fn draws_hud_strip_in_dark_light_and_without_gpu() {
 
 #[test]
 fn hud_strip_toggles_temps_net_disk_and_click_through() {
-    let mut hud = Shown::new(620, 36, 1.0, true);
+    let mut hud = Shown::new(628, 36, 1.0, true);
     hud.ui.set_hud(true);
     hud.ui.set_hud_show_disk(true);
     hud.ui.set_hud_click_through(true);
@@ -692,6 +692,132 @@ fn hud_strip_toggles_temps_net_disk_and_click_through() {
     hud.ui.set_hud_show_net(false);
     hud.paint();
     assert_ne!(with_all, hud.frame.pixels);
+}
+
+#[test]
+fn hud_strip_shows_network_and_disk_together_without_overwriting() {
+    /// Counts non-background pixels inside a horizontal band of the HUD strip.
+    fn ink_pixels(shown: &Shown, x_start: u32, x_end: u32) -> usize {
+        let scale = shown.surface.scale();
+        let bg = shown.at(2.0, 2.0);
+        let xs = (x_start as f32 * scale) as u32;
+        let xe = ((x_end as f32 * scale) as u32).min(shown.frame.width);
+        let ys = (8.0 * scale) as u32;
+        let ye = ((28.0 * scale) as u32).min(shown.frame.height);
+        let mut count = 0;
+        for y in ys..ye {
+            for x in xs..xe {
+                let px = shown.frame.pixels[(y * shown.frame.width + x) as usize].rgb();
+                if apart(px, bg) > 20 {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    // Default GPU + temps + net + disk width (628 px) shows BOTH net and disk
+    // clearly separated, even under heavy multi-digit readings.
+    let mut full = Shown::new(628, 36, 1.0, true);
+    full.ui.set_hud(true);
+    full.ui.set_hud_show_temps(true);
+    full.ui.set_hud_show_net(true);
+    full.ui.set_hud_show_disk(false);
+    full.ui.set_cpu_value("98.4".into());
+    full.ui.set_hud_cpu_temp("72°C".into());
+    full.ui.set_gpu_value("99.1".into());
+    full.ui.set_hud_gpu_temp("78°C".into());
+    full.ui.set_memory_value("82.4".into());
+    full.ui.set_hud_net_down("↓125.4M".into());
+    full.ui.set_hud_net_up("↑48.2M".into());
+    full.ui.set_hud_disk_io("512.8M".into());
+    full.paint();
+    let net_only = full.frame.pixels.clone();
+    // Right of network (x 410..535) is blank while Disk is off.
+    let disk_zone_before = ink_pixels(&full, 415, 535);
+    assert_eq!(
+        disk_zone_before, 0,
+        "expected blank space before Disk is enabled"
+    );
+
+    // Enabling Disk paints DISK right alongside Network without altering Network.
+    full.ui.set_hud_show_disk(true);
+    full.paint();
+    full.save("compact-hud-net-and-disk-heavy");
+    assert_ne!(net_only, full.frame.pixels);
+    let disk_zone_after = ink_pixels(&full, 415, 535);
+    assert!(
+        disk_zone_after > 100,
+        "DISK readout did not render alongside Network ({disk_zone_after} ink px)"
+    );
+    // And the pixels left of x=395 (CPU, GPU, RAM, Network) stay identical.
+    for y in 4..32 {
+        let row_start = y * 628;
+        assert_eq!(
+            net_only[row_start + 33..row_start + 395],
+            full.frame.pixels[row_start + 33..row_start + 395],
+            "enabling Disk shifted or overwrote existing metrics on row {y}"
+        );
+    }
+
+    // Light theme at 628 px with both Network and Disk enabled.
+    let mut light = Shown::new(628, 36, 1.0, false);
+    light.ui.set_hud(true);
+    light.ui.set_hud_show_net(true);
+    light.ui.set_hud_show_disk(true);
+    light.paint();
+    light.save("compact-hud-net-and-disk-light");
+
+    // Without GPU (516 px default for temps + net + disk), both fit cleanly.
+    let mut no_gpu = Shown::of(without_a_graphics_card, 516, 36, 1.0, true);
+    no_gpu.ui.set_hud(true);
+    no_gpu.ui.set_hud_show_net(true);
+    no_gpu.ui.set_hud_show_disk(true);
+    no_gpu.paint();
+    no_gpu.save("compact-hud-no-gpu-net-and-disk");
+    assert!(ink_pixels(&no_gpu, 315, 425) > 80);
+
+    // Without temperatures on a 540 px strip with GPU, both Net and Disk fit
+    // cleanly (previously blocked by hardcoded 560 px threshold).
+    let mut no_temps = Shown::new(540, 36, 1.0, true);
+    no_temps.ui.set_hud(true);
+    no_temps.ui.set_hud_show_temps(false);
+    no_temps.ui.set_hud_show_net(true);
+    no_temps.ui.set_hud_show_disk(false);
+    no_temps.paint();
+    let without_disk = no_temps.frame.pixels.clone();
+    no_temps.ui.set_hud_show_disk(true);
+    no_temps.paint();
+    no_temps.save("compact-hud-no-temps-net-and-disk");
+    assert_ne!(
+        without_disk, no_temps.frame.pixels,
+        "540 px strip without temps should show Disk alongside Network"
+    );
+
+    // 150% DPI scaling renders cleanly with both enabled.
+    let mut hidpi = Shown::new(628, 36, 1.5, true);
+    hidpi.ui.set_hud(true);
+    hidpi.ui.set_hud_show_net(true);
+    hidpi.ui.set_hud_show_disk(true);
+    hidpi.paint();
+    hidpi.save("compact-hud-net-and-disk-150");
+    assert_eq!((hidpi.frame.width, hidpi.frame.height), (942, 54));
+
+    // Manually shrinking to 480 px with BOTH net + disk enabled keeps Disk
+    // monotonically hidden rather than popping Disk back in briefly when Net hides.
+    let mut narrow = Shown::new(480, 36, 1.0, true);
+    narrow.ui.set_hud(true);
+    narrow.ui.set_hud_show_temps(true);
+    narrow.ui.set_hud_show_net(true);
+    narrow.ui.set_hud_show_disk(false);
+    narrow.paint();
+    let narrow_no_disk = narrow.frame.pixels.clone();
+    narrow.ui.set_hud_show_disk(true);
+    narrow.paint();
+    assert_eq!(
+        narrow_no_disk, narrow.frame.pixels,
+        "Disk must not pop back in when Net is already hidden for lack of width"
+    );
 }
 
 #[test]

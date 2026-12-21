@@ -19,7 +19,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, DestroyIcon, GWL_EXSTYLE, GetSystemMetrics, GetWindowLongPtrW,
+    DefWindowProcW, DestroyIcon, GWL_EXSTYLE, GetClientRect, GetSystemMetrics, GetWindowLongPtrW,
     GetWindowPlacement, GetWindowRect, HICON, HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL,
     IsIconic, IsZoomed, LWA_ALPHA, MINMAXINFO, SM_CXICON, SM_CXPADDEDBORDER, SM_CXSIZEFRAME,
     SM_CXSMICON, SM_CYSIZEFRAME, SPI_GETWORKAREA, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED,
@@ -31,6 +31,18 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::config::WindowPlace;
 use crate::tray::load_icon;
+
+/// Fixed-height horizontal strip constraints (HUD mode), in logical pixels at
+/// 100% scaling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StripBounds {
+    /// Fixed Slint client height (native side/bottom borders are added outside).
+    pub client_height: i32,
+    /// Minimum logical client width at which every currently enabled HUD
+    /// segment fits without hiding optional readouts. Saved strips narrower
+    /// than this are widened to the mode's default width.
+    pub min_fit_width: i32,
+}
 
 /// Subtle DWM window border colours (Win32 ``COLORREF``, ``0x00BBGGRR``) so
 /// Windows 11 frames blend smoothly with Vigil's graphite and light themes
@@ -162,14 +174,120 @@ unsafe fn monitor_work_area(hwnd: HWND) -> Option<RECT> {
     }
 }
 
+/// Returns the window's current logical client size ``(width, height)`` at
+/// 100% scaling, accounting for minimised windows via their restored placement.
+pub fn client_logical_size(hwnd: HWND) -> Option<(i32, i32)> {
+    // SAFETY: plain Win32 queries on this thread's own live window.
+    unsafe {
+        let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+        let (phys_w, phys_h) = if IsIconic(hwnd) != 0 {
+            let place = placement(hwnd)?;
+            let borders = client_to_outer(hwnd, (0, 0));
+            (
+                (place.width - borders.0).max(0),
+                (place.height - borders.1).max(0),
+            )
+        } else {
+            let mut client = RECT::default();
+            if GetClientRect(hwnd, &mut client) == 0 {
+                return None;
+            }
+            (
+                (client.right - client.left).max(0),
+                (client.bottom - client.top).max(0),
+            )
+        };
+        Some(((phys_w * 96 + dpi / 2) / dpi, (phys_h * 96 + dpi / 2) / dpi))
+    }
+}
+
+/// Ensures a restored horizontal HUD strip is wide enough for
+/// ``strip.min_fit_width`` (widening to ``default_width`` if not) and matches
+/// ``strip.client_height`` at its target monitor's DPI.
+///
+/// # Safety
+/// ``hwnd`` must be a live window of this thread.
+unsafe fn ensure_strip_fit(hwnd: HWND, default_width: i32, strip: StripBounds) {
+    let Some((logical_w, logical_h)) = client_logical_size(hwnd) else {
+        return;
+    };
+    // SAFETY (caller): ``hwnd`` is live on this thread.
+    unsafe {
+        if logical_w < strip.min_fit_width {
+            resize_hud_width(hwnd, default_width, strip.client_height);
+        } else if logical_h != strip.client_height {
+            resize_hud_width(hwnd, logical_w, strip.client_height);
+        }
+    }
+}
+
+/// Resizes a horizontal HUD strip to ``client_width`` by ``client_height``
+/// (in logical pixels at 100% scaling), keeping it anchored on its current
+/// monitor and clamped inside that monitor's work area.
+///
+/// # Safety
+/// ``hwnd`` must be a live window of this thread.
+pub unsafe fn resize_hud_width(hwnd: HWND, client_width: i32, client_height: i32) {
+    // SAFETY (caller): ``hwnd`` is live on this thread.
+    unsafe {
+        let (target_w, target_h) = client_to_outer(hwnd, (client_width, client_height));
+        if IsIconic(hwnd) != 0 {
+            let mut wp = WINDOWPLACEMENT {
+                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            if GetWindowPlacement(hwnd, &mut wp) == 0 {
+                return;
+            }
+            let (left, width) = if let Some(area) = monitor_work_area(hwnd) {
+                let width = target_w.min(area.right - area.left);
+                let max_x = (area.right - width).max(area.left);
+                (wp.rcNormalPosition.left.clamp(area.left, max_x), width)
+            } else {
+                (wp.rcNormalPosition.left, target_w)
+            };
+            wp.rcNormalPosition.left = left;
+            wp.rcNormalPosition.right = left.saturating_add(width);
+            wp.rcNormalPosition.bottom = wp.rcNormalPosition.top.saturating_add(target_h);
+            SetWindowPlacement(hwnd, &wp);
+            return;
+        }
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect) == 0 {
+            return;
+        }
+        let (x, y, width) = if let Some(area) = monitor_work_area(hwnd) {
+            let width = target_w.min(area.right - area.left);
+            let max_x = (area.right - width).max(area.left);
+            let max_y = (area.bottom - target_h).max(area.top);
+            (
+                rect.left.clamp(area.left, max_x),
+                rect.top.clamp(area.top, max_y),
+                width,
+            )
+        } else {
+            (rect.left, rect.top, target_w)
+        };
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            x,
+            y,
+            width,
+            target_h,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
+}
+
 /// Resizes and repositions a live, visible window when switching between its
 /// standard compact card stack and the slim horizontal HUD strip. Uses
 /// ``saved`` when valid (letting Windows clamp it onto a connected monitor);
 /// otherwise keeps the current top-left corner on its current monitor and
-/// applies ``default`` scaled to the window's DPI. When ``fixed_client_height``
-/// is set (HUD strip), dimensions are computed with native side/bottom border
-/// insets so the Slint client area gets the full requested height, and any
-/// saved height is normalised to the current monitor's DPI.
+/// applies ``default`` scaled to the window's DPI. When ``strip`` is set (HUD
+/// strip), dimensions include native side/bottom border insets so the Slint
+/// client area gets the full fixed height, and any saved strip too narrow for
+/// ``strip.min_fit_width`` is widened to ``default.0`` on its target monitor.
 ///
 /// # Safety
 /// ``hwnd`` must be a live window of this thread.
@@ -177,15 +295,15 @@ pub unsafe fn resize_for_mode(
     hwnd: HWND,
     saved: Option<WindowPlace>,
     default: (i32, i32),
-    fixed_client_height: Option<i32>,
+    strip: Option<StripBounds>,
 ) {
     // SAFETY (caller): ``hwnd`` is live on this thread.
     unsafe {
         if let Some(mut saved) = saved
             && plausible(saved)
         {
-            if let Some(client_h) = fixed_client_height {
-                saved.height = client_to_outer(hwnd, (0, client_h)).1;
+            if let Some(strip) = strip {
+                saved.height = client_to_outer(hwnd, (0, strip.client_height)).1;
             }
             let placement = WINDOWPLACEMENT {
                 length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
@@ -208,11 +326,14 @@ pub unsafe fn resize_for_mode(
                     0,
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
                 );
+                if let Some(strip) = strip {
+                    ensure_strip_fit(hwnd, default.0, strip);
+                }
                 return;
             }
         }
-        let (width, height) = if let Some(client_h) = fixed_client_height {
-            client_to_outer(hwnd, (default.0, client_h))
+        let (width, height) = if let Some(strip) = strip {
+            client_to_outer(hwnd, (default.0, strip.client_height))
         } else {
             let dpi = GetDpiForWindow(hwnd).max(96) as i32;
             (default.0 * dpi / 96, default.1 * dpi / 96)
@@ -273,8 +394,9 @@ pub unsafe fn place(hwnd: HWND, saved: Option<WindowPlace>, default: (i32, i32))
 }
 
 /// Variant of ``place`` for fixed-height horizontal strips (HUD mode) where
-/// ``fixed_client_height`` ensures native side/bottom borders do not shrink
-/// the Slint client height and normalises saved heights after DPI changes.
+/// ``strip`` ensures native side/bottom borders do not shrink the Slint client
+/// height, normalises saved heights after DPI changes, and widens any saved
+/// strip that is narrower than ``strip.min_fit_width`` to ``default.0``.
 ///
 /// # Safety
 /// ``hwnd`` must be a live window of this thread.
@@ -282,20 +404,23 @@ pub unsafe fn place_with_mode(
     hwnd: HWND,
     saved: Option<WindowPlace>,
     default: (i32, i32),
-    fixed_client_height: Option<i32>,
+    strip: Option<StripBounds>,
 ) -> bool {
     // SAFETY (caller): ``hwnd`` is live; ``area`` is a valid out-pointer.
     unsafe {
         if let Some(mut saved) = saved {
-            if let Some(client_h) = fixed_client_height {
-                saved.height = client_to_outer(hwnd, (0, client_h)).1;
+            if let Some(strip) = strip {
+                saved.height = client_to_outer(hwnd, (0, strip.client_height)).1;
             }
             if restore(hwnd, saved) {
+                if let Some(strip) = strip {
+                    ensure_strip_fit(hwnd, default.0, strip);
+                }
                 return saved.maximized;
             }
         }
-        let (mut width, mut height) = if let Some(client_h) = fixed_client_height {
-            client_to_outer(hwnd, (default.0, client_h))
+        let (mut width, mut height) = if let Some(strip) = strip {
+            client_to_outer(hwnd, (default.0, strip.client_height))
         } else {
             let dpi = GetDpiForWindow(hwnd).max(96) as i32;
             (default.0 * dpi / 96, default.1 * dpi / 96)
