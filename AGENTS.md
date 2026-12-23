@@ -28,6 +28,7 @@ to whichever doc covers the part you're changing:
 | [docs/the-sampler.md](docs/the-sampler.md) | The sampler and each metric's collector, per platform |
 | [docs/the-dashboard.md](docs/the-dashboard.md) | The Vue dashboard in `web/`: stores, transport, charts, layouts, the window bridge |
 | [web/BRANDING.md](web/BRANDING.md) | Colours, type, spacing and motion for every Vigil surface |
+| [ROADMAP.md](ROADMAP.md) | Shipped milestones and prioritised upcoming compact desktop, HUD and telemetry features |
 | [README.md](README.md) | Building, running, configuration, and the HTTP/WebSocket API |
 
 ## Checks

@@ -1,0 +1,147 @@
+# Vigil Product & Engineering Roadmap
+
+This document tracks prioritised features, compact desktop ergonomics, HUD strip
+upgrades, telemetry parity, and platform improvements for **Vigil** (current
+release: **v1.5.2**).
+
+> **For contributors & AI coding agents:** Consult this roadmap before planning
+> or scoping new feature work, work through prioritised milestones in order
+> unless redirected, and keep item statuses, checkboxes, and release versions
+> up to date as items move from planning to shipped releases.
+
+## Status Legend
+
+- `[ ]` **Planned** — Accepted into the roadmap; not yet started.
+- `[~]` **In Progress** — Actively being designed, implemented, or verified on `develop`.
+- `[x]` **Shipped** — Merged to `main` and released (annotated with `vX.Y.Z`).
+
+## Architecture Layers
+
+Vigil ships as one self-contained Rust binary organised across three surfaces:
+
+- **`collector-core`** — Sampler, metric collectors, snapshot model, history ring, sustained alert engine, probe runner, HTTP/WebSocket/Prometheus API, config, diagnostics, and updater (`src/metrics/`, `src/sampler.rs`, `src/snapshot.rs`, `src/alerts.rs`, `src/server/`, `src/config.rs`, `src/updater.rs`).
+- **`native-desktop`** — Software-rendered Slint compact monitor, 36 px HUD strip, native Settings window, Win32 frameless window chrome, tray icon, and global hotkey (`ui/`, `src/compact/`, `src/native/`, `src/frame.rs`, `src/tray.rs`, `src/desktop.rs`, `src/settings/`).
+- **`web-dashboard`** — Embedded Vue 3 + TypeScript + D3 dashboard and WebView2 window bridge (`web/`, `src/window.rs`).
+
+---
+
+## 1. Deep Telemetry, Alerts, HUD Strip & Auth *(Shipped in v1.2.0)*
+
+- `[x]` **Sustained Alert Engine, Incident Timeline & Webhooks** *(v1.2.0)*
+  - **Target layers:** `collector-core`, `native-desktop`, `web-dashboard`
+  - **Scope:** Zero-syscall sustained threshold breach evaluation with recovery hysteresis, cooldowns, top-3 process capture at onset (`GET /events`), Windows tray balloon notifications and status badge overlays, bounded async webhooks (ntfy, Discord, Slack, generic JSON POST), and the web dashboard `IncidentTimeline` drawer.
+- `[x]` **Always-on-Top Compact Pin, 36 px HUD Strip & Tray Utilities** *(v1.2.0)*
+  - **Target layers:** `collector-core`, `native-desktop`
+  - **Scope:** Always-on-top z-order pin, collapsible 36 px horizontal HUD strip with remembered placement, opt-in 8-step CPU/RAM tray meter icon, live tray hover tooltip, Start with Windows registry toggle, and configurable global show/hide hotkey.
+- `[x]` **Extended Hardware Metrics, Prometheus Exporter & Public Auth** *(v1.2.0)*
+  - **Target layers:** `collector-core`, `web-dashboard`
+  - **Scope:** Multi-GPU collection (including lazy Linux NVML via `dlopen`), per-core CPU, drive temperatures, battery/AC status, Linux PSI, `tcp://host:port` probes with hourly-cached HTTPS leaf TLS expiry, 900-sample in-memory history ring (`GET /history`), lazy Prometheus `GET /metrics`, privacy-safe Markdown/JSON diagnostics export, and optional hot-reloadable `api_token` authentication.
+
+---
+
+## 2. Verified Self-Updater *(Shipped in v1.3.0 · Refined in v1.4.1)*
+
+- `[x]` **In-App GitHub Releases Self-Updater** *(v1.3.0 · v1.4.1)*
+  - **Target layers:** `collector-core`, `native-desktop`, `web-dashboard`
+  - **Scope:** ETag-cached GitHub Releases checks on launch and on demand, pinned HTTPS host allowlist, streaming download with live progress, Windows PE header and constant-time SHA-256 verification against `SHA256SUMS.txt`, atomic `.new`/`.old` swap with rollback and relaunch handoff, skip-version preferences, and non-intrusive update banners in Compact, Settings, Tray, and the web navbar.
+
+---
+
+## 3. Expandable Compact Drawers *(Shipped in v1.4.0)*
+
+- `[x]` **Per-Core CPU & Per-Adapter Network Drawers** *(v1.4.0)*
+  - **Target layers:** `collector-core`, `native-desktop`, `web-dashboard`
+  - **Scope:** Expandable per-logical-core CPU utilisation grid and per-adapter network list (live receive/send rates, negotiated link speeds, and non-zero packet drop/error badges) in both the native Slint compact monitor and the web compact layout, skipped while collapsed for zero idle overhead and persisted in `window.json` / `localStorage`.
+
+---
+
+## 4. Interactive Charts, Smarter Alerts & Click-Through HUD *(Shipped in v1.5.0 · Refined in v1.5.1–v1.5.2)*
+
+- `[x]` **Interactive D3 Charts, Crosshair, Load/Temps & CSV Export** *(v1.5.0 · v1.5.1)*
+  - **Target layers:** `collector-core`, `web-dashboard`
+  - **Scope:** Direct D3 hover crosshair, flipping tooltip, and `avg · peak` readout without Vue reactivity overhead, `Space` pause/resume, `Load` / `Temps` mode toggle, 5th live GPU chart, keyboard shortcuts (`L`, `T`, `I`, `Space`, `1`–`4`), and RFC 4180 CSV export of buffered history.
+- `[x]` **Maintenance Alert Snooze & Expanded Zero-Syscall Alert Rules** *(v1.5.0)*
+  - **Target layers:** `collector-core`, `native-desktop`, `web-dashboard`
+  - **Scope:** 15-minute to 24-hour alert mute/snooze from the tray menu, Settings, and `/control/alerts/snooze`, Windows `WM_POWERBROADCAST` 15-second wake-from-sleep spike suppression, and sustained swap, low-battery, Linux PSI, network error-burst, slow-probe, and fast-filling-disk rules.
+- `[x]` **Click-Through HUD Strip, Custom Readouts & Linux Parity** *(v1.5.0 · v1.5.2)*
+  - **Target layers:** `collector-core`, `native-desktop`
+  - **Scope:** Mouse pass-through (`WS_EX_LAYERED | WS_EX_TRANSPARENT`) on the 36 px HUD strip with subtle 88% translucency cue, customisable Temps / Network / Disk I/O segment toggles with automatic strip sizing (`v1.5.2`), disk saturation/await/queue metrics, GPU power/fan RPM, SMBIOS memory speed/slots, grouped process instance counts, Linux cgroup v2 memory caps, unauthenticated `GET /healthz`, and `systemd` `sd_notify` readiness/watchdog support.
+
+---
+
+## 5. Compact Alerts, Threshold Parity & Live Freeze *(Next Up)*
+
+- `[ ]` **Active Alerts Banner, Incident Drawer & Quick Snooze**
+  - **Target layers:** `collector-core`, `native-desktop`
+  - **Scope:** Close the tray-balloon click dead end (`NIN_BALLOONUSERCLICK`) by wiring `Feed.alerts` directly into the native compact window: display a slim warning/critical/muted banner (matching the existing update banner style) with one-click **Mute 30m / 2h / Resume** actions, and expand on click into a compact incident drawer listing active and recent breaches with peak vs threshold, elapsed duration, and top-3 onset culprit processes.
+- `[ ]` **Live / Pause Freeze Toggle in Compact Title Bar**
+  - **Target layers:** `native-desktop`
+  - **Scope:** Expose the already-wired `CompactWindow.live` state directly in the compact title bar as a clickable Live / Paused pill (with a clear paused indicator and `Space` shortcut) so users can freeze fast-moving process rankings or sparkline spikes in place without opening Settings.
+- `[ ]` **Configured `temp_thresholds` Across Snapshot, Compact & HUD**
+  - **Target layers:** `collector-core`, `native-desktop`, `web-dashboard`
+  - **Scope:** Include `temp_thresholds` on `Snapshot` (matching `usage_thresholds`) and replace hardcoded 50/70 °C and 45/60 °C colour bands in compact, HUD, and web views so CPU, GPU, and drive temperature badges always honour user-configured thresholds from `settings.json`.
+
+---
+
+## 6. Everyday Compact Ergonomics & Context Controls *(Planned)*
+
+- `[ ]` **Hover Tooltips & Native Right-Click Context Menus**
+  - **Target layers:** `native-desktop`
+  - **Scope:** Add lightweight hover tooltips (or a title-bar hint) for every icon-only button in `TitleBar` and `HudBar`, plus a native Win32 `TrackPopupMenu` right-click context menu on both the compact title bar and the HUD strip for immediate access to Pin, HUD mode, Click-through, HUD segment toggles, Pause/Live, Copy Diagnostics, Full Dashboard, and Settings.
+- `[ ]` **Keyboard Shortcuts, Keyboard Scrolling & Draggable Scrollbar**
+  - **Target layers:** `native-desktop`
+  - **Scope:** Add native keyboard navigation and shortcuts to the compact Slint window (`Esc` hide to tray, `Space` pause/resume, `P` pin, `H` HUD toggle, `T` theme, `F` full dashboard, `Ctrl+,` Settings, `R` recheck services, `Up`/`Down`/`PageUp`/`PageDown`/`Home`/`End` scroll) alongside an interactive, draggable scrollbar thumb.
+- `[ ]` **Persisted Process Sort & Safe Row Drill-Down Actions**
+  - **Target layers:** `collector-core`, `native-desktop`
+  - **Scope:** Persist the Top Processes sort column (`CPU` / `GPU` / `MEMORY`) in `window.json`, allow expanding/inspecting a process row for PID, username, and grouped instance details, and add a safe right-click action menu (*Copy Name / PID*, *Open File Location* in Explorer, *Open Task Manager*).
+- `[ ]` **Compact Server Status Indicator & One-Click Diagnostics Copy**
+  - **Target layers:** `collector-core`, `native-desktop`
+  - **Scope:** Add a quiet serving / stopped / error status dot (showing connected WebSocket count on hover and linking to browser or Settings) in the compact chrome, plus one-click privacy-safe Markdown diagnostics copy directly from the compact window via context menu or shortcut (reusing `src/diagnostics.rs`).
+
+---
+
+## 7. Floating HUD Strip & Overlay Polish *(Planned)*
+
+- `[ ]` **Hide HUD from Taskbar & `Alt+Tab` (`WS_EX_TOOLWINDOW`)**
+  - **Target layers:** `collector-core`, `native-desktop`
+  - **Scope:** Add an opt-in *"Hide HUD from taskbar & Alt+Tab"* preference persisted in `window.json` applying `WS_EX_TOOLWINDOW` (and optional virtual-desktop stickiness on Windows 10/11) so a pinned HUD strip behaves as a clean floating overlay without cluttering the taskbar or window switcher.
+- `[ ]` **Configurable HUD Opacity & Quick Click-Through Override**
+  - **Target layers:** `collector-core`, `native-desktop`
+  - **Scope:** Replace fixed 88% translucency with a configurable HUD opacity control (60%–100%, with optional hover-to-brighten when interactive) and a dedicated global hotkey or modifier override to toggle or momentarily bypass click-through without visiting the tray menu.
+- `[ ]` **Magnetic Monitor-Edge & Corner Snapping**
+  - **Target layers:** `native-desktop`
+  - **Scope:** Handle `WM_MOVING` in `frame.rs` so the HUD strip and compact window gently snap to any monitor’s work-area edges and corners during drag, paired with quick *"Snap Top-Right / Top-Center / Bottom-Right"* actions in the HUD context menu.
+- `[ ]` **Expanded HUD Segments & Peripheral Micro-Bars**
+  - **Target layers:** `collector-core`, `native-desktop`
+  - **Scope:** Add optional **Battery %**, **GPU VRAM**, and an auto-hiding **Alert / Degraded Service dot** to the 36 px HUD strip, plus subtle 2 px coloured utilisation underline bars beneath CPU, GPU, and RAM for peripheral-vision spike detection at zero extra width.
+
+---
+
+## 8. Deep Telemetry Parity & Interactive Sparklines *(Planned)*
+
+- `[ ]` **Multi-GPU Switcher & Expandable Adapter Drawer**
+  - **Target layers:** `collector-core`, `native-desktop`
+  - **Scope:** Surface all readable cards in `Snapshot.gpus` inside the compact GPU card via an inline `#0/#1` switcher or expandable adapter drawer (matching CPU cores and Network interfaces) showing per-adapter usage, VRAM, temperature, power draw, and fan RPM.
+- `[ ]` **Service Checks: TLS Expiry Badges, Uptime % & Manual Recheck**
+  - **Target layers:** `collector-core`, `native-desktop`
+  - **Scope:** Render `tls_expiry_days` warning pills (`TLS Nd`) and rolling `uptime_percent` badges already produced by `ProbeRunner` inside the compact Services card, and add a manual **Recheck now** button in the header to invalidate the probe cache and run a fresh sweep immediately.
+- `[ ]` **Expandable Disk I/O, Memory Slots & CPU Sensor Source Details**
+  - **Target layers:** `collector-core`, `native-desktop`
+  - **Scope:** Make Disk cards expandable on click to display split Read/Write throughput, IOPS, `avg_await_ms`, `queue_depth`, and filesystem type; show SMBIOS DIMM slot counts (`slots_used`/`slots_total`) and swap utilisation cleanly on Memory; and surface active `cpu.temp_source` inside the expanded CPU drawer.
+- `[ ]` **Interactive Sparklines (`1m` / `5m` / `15m`, Temps Mode & Hover Readouts)**
+  - **Target layers:** `collector-core`, `native-desktop`
+  - **Scope:** Feed compact sparklines from the shared 900-sample `HistoryStore` with selectable `1m` / `5m` / `15m` spans, allow switching CPU and GPU sparklines between utilisation and temperature history (`cpu_temp` / `gpu_temp`), and display a `avg · peak` or cursor-value readout on sparkline hover.
+
+---
+
+## 9. Personalisation, Tray Flyout & System Theme *(Planned)*
+
+- `[ ]` **Customisable Card Visibility & Auto-Fit Window Height**
+  - **Target layers:** `collector-core`, `native-desktop`
+  - **Scope:** Let users show or hide individual compact cards in `window.json` (for example, hiding the static Platform card, collapsing secondary drives into a summary row, or hiding Services/Processes) and optionally auto-fit the compact window height whenever drawers expand or collapse.
+- `[ ]` **Single-Click Tray Toggle & Anchored Flyout Mode**
+  - **Target layers:** `collector-core`, `native-desktop`
+  - **Scope:** Add an opt-in single-left-click tray toggle alongside double-click, plus an anchored tray-flyout mode that docks the compact window neatly above the Windows notification area and optionally dismisses on focus loss when unpinned.
+- `[ ]` **Follow Windows System Theme (Auto Light / Dark)**
+  - **Target layers:** `collector-core`, `native-desktop`, `web-dashboard`
+  - **Scope:** Add an `Auto` theme mode alongside `Dark` and `Light` that reads `AppsUseLightTheme` and responds live to `WM_SETTINGCHANGE` (`ImmersiveColorSet`), keeping Compact, Settings, and the WebView2 dashboard synchronised with Windows theme schedules.

@@ -18,6 +18,7 @@ very little from the machine while doing it.
 - [Platform notes](#platform-notes)
 - [Development](#development)
 - [Architecture](#architecture)
+- [Roadmap](ROADMAP.md)
 - [Credits](#credits)
 
 ## Quick start
