@@ -25,10 +25,18 @@ pub enum Part {
 
 /// The part at ``(x, y)`` in a window ``width`` wide, all in layout
 /// pixels. ``bar`` is the bar's height and ``controls`` where the first
-/// of its buttons begins. The mark and the Settings label sit in the
-/// draggable area before the buttons.
+/// of its buttons begins. An optional ``(start, end)`` horizontal span
+/// inside the bar stays interactive (``Part::Inside``) rather than dragging
+/// the window, while still honouring the top resize edge.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub fn part_at(x: f32, y: f32, width: f32, bar: f32, controls: f32) -> Part {
+pub fn part_at_excluding(
+    x: f32,
+    y: f32,
+    width: f32,
+    bar: f32,
+    controls: f32,
+    interactive: Option<(f32, f32)>,
+) -> Part {
     if y < EDGE {
         return if x < CORNER {
             Part::TopLeft
@@ -37,6 +45,13 @@ pub fn part_at(x: f32, y: f32, width: f32, bar: f32, controls: f32) -> Part {
         } else {
             Part::Top
         };
+    }
+    if let Some((start, end)) = interactive
+        && y < bar
+        && x >= start
+        && x < end
+    {
+        return Part::Inside;
     }
     if y < bar && x < controls {
         Part::Bar
@@ -59,7 +74,11 @@ pub fn hud_part_at(x: f32, controls: f32) -> Part {
 
 #[cfg(test)]
 mod tests {
-    use super::{Part, part_at};
+    use super::{Part, part_at_excluding};
+
+    fn part_at(x: f32, y: f32, width: f32, bar: f32, controls: f32) -> Part {
+        part_at_excluding(x, y, width, bar, controls, None)
+    }
 
     #[test]
     fn the_bar_drags_and_its_controls_do_not() {
@@ -88,5 +107,20 @@ mod tests {
         assert_eq!(super::hud_part_at(455.9, 456.0), Part::Bar);
         assert_eq!(super::hud_part_at(456.0, 456.0), Part::Inside);
         assert_eq!(super::hud_part_at(530.0, 456.0), Part::Inside);
+    }
+
+    #[test]
+    fn an_excluded_bar_span_stays_interactive_without_breaking_drag_or_top_resize() {
+        let at = |x, y| super::part_at_excluding(x, y, 420.0, 33.0, 140.0, Some((34.0, 54.0)));
+        assert_eq!(at(20.0, 16.0), Part::Bar);
+        assert_eq!(at(33.9, 16.0), Part::Bar);
+        assert_eq!(at(34.0, 16.0), Part::Inside);
+        assert_eq!(at(44.0, 16.0), Part::Inside);
+        assert_eq!(at(53.9, 16.0), Part::Inside);
+        assert_eq!(at(54.0, 16.0), Part::Bar);
+        assert_eq!(at(100.0, 16.0), Part::Bar);
+        assert_eq!(at(140.0, 16.0), Part::Inside);
+        // The top resize strip still wins even above the interactive span.
+        assert_eq!(at(44.0, 2.0), Part::Top);
     }
 }

@@ -83,18 +83,18 @@ Vigil ships as one self-contained Rust binary organised across three surfaces:
 
 ---
 
-## 6. Everyday Compact Ergonomics & Context Controls *(Next Up)*
+## 6. Everyday Compact Ergonomics & Context Controls *(In Progress on `develop`)*
 
-- `[ ]` **Hover Tooltips & Native Right-Click Context Menus**
+- `[~]` **Hover Tooltips & Native Right-Click Context Menus**
   - **Target layers:** `native-desktop`
   - **Scope:** Add lightweight hover tooltips (or a title-bar hint) for every icon-only button in `TitleBar` and `HudBar`, plus a native Win32 `TrackPopupMenu` right-click context menu on both the compact title bar and the HUD strip for immediate access to Pin, HUD mode, Click-through, HUD segment toggles, Pause/Live, Copy Diagnostics, Full Dashboard, and Settings.
-- `[ ]` **Keyboard Shortcuts, Keyboard Scrolling & Draggable Scrollbar**
+- `[~]` **Keyboard Shortcuts, Keyboard Scrolling & Draggable Scrollbar**
   - **Target layers:** `native-desktop`
   - **Scope:** Add native keyboard navigation and shortcuts to the compact Slint window (`Esc` hide to tray, `Space` pause/resume, `P` pin, `H` HUD toggle, `T` theme, `F` full dashboard, `Ctrl+,` Settings, `R` recheck services, `Up`/`Down`/`PageUp`/`PageDown`/`Home`/`End` scroll) alongside an interactive, draggable scrollbar thumb.
-- `[ ]` **Persisted Process Sort & Safe Row Drill-Down Actions**
+- `[~]` **Persisted Process Sort & Safe Row Drill-Down Actions**
   - **Target layers:** `collector-core`, `native-desktop`
   - **Scope:** Persist the Top Processes sort column (`CPU` / `GPU` / `MEMORY`) in `window.json`, allow expanding/inspecting a process row for PID, username, and grouped instance details, and add a safe right-click action menu (*Copy Name / PID*, *Open File Location* in Explorer, *Open Task Manager*).
-- `[ ]` **Compact Server Status Indicator & One-Click Diagnostics Copy**
+- `[~]` **Compact Server Status Indicator & One-Click Diagnostics Copy**
   - **Target layers:** `collector-core`, `native-desktop`
   - **Scope:** Add a quiet serving / stopped / error status dot (showing connected WebSocket count on hover and linking to browser or Settings) in the compact chrome, plus one-click privacy-safe Markdown diagnostics copy directly from the compact window via context menu or shortcut (reusing `src/diagnostics.rs`).
 

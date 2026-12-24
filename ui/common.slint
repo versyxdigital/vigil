@@ -105,6 +105,7 @@ export component WindowButton inherits Rectangle {
     background: area.pressed ? (root.closes ? #b3271a : #ffffff29)
         : area.has-hover ? (root.closes ? #c42b1c : #ffffff1a) : transparent;
     out property <color> ink: area.has-hover ? #ffffff : Theme.bar-ink;
+    out property <bool> hovered: area.has-hover;
     area := TouchArea {
         clicked => {
             root.pressed-it();

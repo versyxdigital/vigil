@@ -224,6 +224,12 @@ pub struct Process {
     /// Number of grouped processes sharing this name when more than one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub count: Option<u32>,
+    /// Up to five member PIDs in this name group (representative ``pid`` first,
+    /// followed by ascending remaining PIDs), kept in memory for native desktop
+    /// inspection and omitted from HTTP/WebSocket JSON payloads.
+    #[serde(skip)]
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    pub member_pids: Vec<u32>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -241,6 +247,10 @@ pub struct ProcessCpu {
     /// Number of grouped processes sharing this name when more than one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub count: Option<u32>,
+    /// As ``Process::member_pids``.
+    #[serde(skip)]
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    pub member_pids: Vec<u32>,
 }
 
 #[derive(Serialize, Clone, Debug, Default, PartialEq)]
@@ -559,6 +569,7 @@ mod tests {
             cpu: 2.0,
             gpu: Some(63.5),
             count: None,
+            member_pids: vec![1, 2, 3],
         }];
         for json in [
             serde_json::to_value(snapshot.http_view()).unwrap(),
@@ -566,6 +577,12 @@ mod tests {
         ] {
             assert_eq!(json["processes_by_gpu"][0]["name"], "game");
             assert_eq!(json["processes_by_gpu"][0]["gpu"], 63.5);
+            assert!(
+                !json["processes_by_gpu"][0]
+                    .as_object()
+                    .unwrap()
+                    .contains_key("member_pids")
+            );
         }
     }
 
@@ -579,15 +596,31 @@ mod tests {
             cpu: 2.0,
             gpu: None,
             count: None,
+            member_pids: vec![1, 4, 9],
         };
         let json = serde_json::to_value(&process).unwrap();
         assert!(!json.as_object().unwrap().contains_key("gpu"));
         assert!(!json.as_object().unwrap().contains_key("count"));
+        assert!(!json.as_object().unwrap().contains_key("member_pids"));
         process.gpu = Some(63.5);
         process.count = Some(6);
         let json = serde_json::to_value(&process).unwrap();
         assert_eq!(json["gpu"], 63.5);
         assert_eq!(json["count"], 6);
+        assert!(!json.as_object().unwrap().contains_key("member_pids"));
+
+        let cpu_proc = super::ProcessCpu {
+            pid: 42,
+            name: "chrome".into(),
+            username: "chris".into(),
+            cpu: 18.5,
+            mem: 512.0,
+            gpu: None,
+            count: Some(4),
+            member_pids: vec![42, 10, 20, 30],
+        };
+        let cpu_json = serde_json::to_value(&cpu_proc).unwrap();
+        assert!(!cpu_json.as_object().unwrap().contains_key("member_pids"));
     }
 
     #[test]

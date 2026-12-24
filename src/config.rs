@@ -935,10 +935,44 @@ pub enum WindowKind {
     Settings,
 }
 
+/// Which column Top Processes in the compact window is sorted by.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum ProcessSort {
+    #[default]
+    Cpu,
+    Gpu,
+    Memory,
+}
+
+#[allow(dead_code)]
+impl ProcessSort {
+    /// Serialised token stored in ``window.json`` (empty string for default
+    /// ``Cpu`` so untouched configs omit the field).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ProcessSort::Cpu => "",
+            ProcessSort::Gpu => "gpu",
+            ProcessSort::Memory => "memory",
+        }
+    }
+
+    /// Parses a ``window.json`` token case-insensitively, falling back to
+    /// ``ProcessSort::Cpu`` for empty, legacy, or unknown values.
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "gpu" => ProcessSort::Gpu,
+            "memory" | "mem" => ProcessSort::Memory,
+            _ => ProcessSort::Cpu,
+        }
+    }
+}
+
 /// How the compact window was left: its theme, whether it was following the
 /// readings live, whether it stays above other windows, whether it is
-/// collapsed to the horizontal HUD strip, and whether its expandable panels
-/// (CPU cores, network interfaces, Services, and Top Processes) were open.
+/// collapsed to the horizontal HUD strip, whether its expandable panels
+/// (CPU cores, network interfaces, Services, and Top Processes) were open,
+/// and which column Top Processes is sorted by.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(dead_code)]
 pub struct WindowLook {
@@ -954,6 +988,7 @@ pub struct WindowLook {
     pub net_interfaces_open: bool,
     pub services_open: bool,
     pub processes_all: bool,
+    pub process_sort: ProcessSort,
 }
 
 impl Default for WindowLook {
@@ -971,6 +1006,7 @@ impl Default for WindowLook {
             net_interfaces_open: false,
             services_open: false,
             processes_all: false,
+            process_sort: ProcessSort::Cpu,
         }
     }
 }
@@ -1063,6 +1099,8 @@ struct WindowState {
     services_open: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     processes_all: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    process_sort: String,
     #[serde(default, skip_serializing_if = "is_false")]
     tray_meter: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -1164,14 +1202,16 @@ pub fn window_look() -> WindowLook {
         net_interfaces_open: state.net_interfaces_open,
         services_open: state.services_open,
         processes_all: state.processes_all,
+        process_sort: ProcessSort::from_str_lossy(&state.process_sort),
     }
 }
 
-/// Remembers the theme, live state, always-on-top pin, HUD mode, and compact
-/// panel expansion state.
+/// Remembers the theme, live state, always-on-top pin, HUD mode, compact
+/// panel expansion state, and Top Processes sort order.
 #[allow(dead_code)]
 pub fn remember_window_look(look: WindowLook) {
     let mut state = window_state();
+    let sort_token = look.process_sort.as_str();
     if state.light == look.dark
         || state.paused == look.live
         || state.always_on_top != look.always_on_top
@@ -1184,6 +1224,7 @@ pub fn remember_window_look(look: WindowLook) {
         || state.net_interfaces_open != look.net_interfaces_open
         || state.services_open != look.services_open
         || state.processes_all != look.processes_all
+        || state.process_sort != sort_token
     {
         state.light = !look.dark;
         state.paused = !look.live;
@@ -1197,6 +1238,7 @@ pub fn remember_window_look(look: WindowLook) {
         state.net_interfaces_open = look.net_interfaces_open;
         state.services_open = look.services_open;
         state.processes_all = look.processes_all;
+        state.process_sort = sort_token.to_string();
         remember_window_state(&state);
     }
 }
@@ -1830,5 +1872,50 @@ mod tests {
         let decoded_exp: WindowState = serde_json::from_str(&encoded_exp).unwrap();
         assert!(decoded_exp.cpu_cores_open);
         assert!(decoded_exp.net_interfaces_open);
+    }
+
+    #[test]
+    fn process_sort_round_trips_and_falls_back_on_unknown_values() {
+        use super::ProcessSort;
+
+        assert_eq!(ProcessSort::Cpu.as_str(), "");
+        assert_eq!(ProcessSort::Gpu.as_str(), "gpu");
+        assert_eq!(ProcessSort::Memory.as_str(), "memory");
+
+        assert_eq!(ProcessSort::from_str_lossy(""), ProcessSort::Cpu);
+        assert_eq!(ProcessSort::from_str_lossy("cpu"), ProcessSort::Cpu);
+        assert_eq!(ProcessSort::from_str_lossy("CPU"), ProcessSort::Cpu);
+        assert_eq!(ProcessSort::from_str_lossy("  GPU "), ProcessSort::Gpu);
+        assert_eq!(ProcessSort::from_str_lossy("memory"), ProcessSort::Memory);
+        assert_eq!(ProcessSort::from_str_lossy("MEM"), ProcessSort::Memory);
+        assert_eq!(ProcessSort::from_str_lossy("future-sort"), ProcessSort::Cpu);
+
+        // Default Cpu omits process_sort from window.json.
+        let default_json = serde_json::to_string(&WindowState::default()).unwrap();
+        assert!(!default_json.contains("process_sort"));
+
+        // Non-default values serialise and round-trip cleanly.
+        for sort in [ProcessSort::Gpu, ProcessSort::Memory] {
+            let state = WindowState {
+                process_sort: sort.as_str().to_string(),
+                ..Default::default()
+            };
+            let encoded = serde_json::to_string(&state).unwrap();
+            assert!(encoded.contains("process_sort"));
+            let decoded = super::parse_window_state(&encoded).unwrap();
+            assert_eq!(ProcessSort::from_str_lossy(&decoded.process_sort), sort);
+        }
+
+        // Legacy window.json without process_sort and unknown future tokens both fall back to Cpu.
+        let legacy = super::parse_window_state("{}").unwrap();
+        assert_eq!(
+            ProcessSort::from_str_lossy(&legacy.process_sort),
+            ProcessSort::Cpu
+        );
+        let unknown = super::parse_window_state(r#"{"process_sort":"disk"}"#).unwrap();
+        assert_eq!(
+            ProcessSort::from_str_lossy(&unknown.process_sort),
+            ProcessSort::Cpu
+        );
     }
 }

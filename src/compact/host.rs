@@ -12,35 +12,57 @@
 //! thread too and come back the same way.
 
 use std::cell::{Cell, RefCell};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::time::Duration;
 
 use slint::ComponentHandle;
+use slint::platform::WindowEvent;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_INSUFFICIENT_BUFFER, GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT,
+    RECT, WPARAM,
+};
+use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+use windows_sys::Win32::System::Threading::{
+    OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetCapture, GetKeyState};
+use windows_sys::Win32::UI::Shell::{
+    ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems, ShellExecuteW,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, HTCLIENT, IDC_HAND, IsIconic, IsWindowVisible, LoadCursorW, PostMessageW,
-    SW_MINIMIZE, SetCursor, SetTimer, ShowWindow, WM_APP, WM_CLOSE, WM_DPICHANGED, WM_KEYDOWN,
-    WM_SETCURSOR, WM_SIZE, WM_TIMER, WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW,
+    AppendMenuW, CreatePopupMenu, DefWindowProcW, DestroyMenu, GetClientRect, GetCursorPos,
+    HTCAPTION, HTCLIENT, IDC_HAND, IsIconic, IsWindowVisible, KillTimer, LoadCursorW, MF_CHECKED,
+    MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, PostMessageW, SW_MINIMIZE, SW_SHOWNORMAL,
+    SetCursor, SetForegroundWindow, SetTimer, ShowWindow, TPM_NONOTIFY, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DPICHANGED, WM_KEYDOWN,
+    WM_NCRBUTTONUP, WM_NULL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_TIMER,
+    WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW,
 };
 
+use super::shortcuts::{self, Modifiers, Shortcut};
 use super::spark::HISTORY;
 use super::view::{self, History};
 use crate::alerts::AlertEngine;
-use crate::config::{self, WindowKind, WindowLook, WindowPlace, is_web_address};
+use crate::config::{
+    self, ProcessSort as ConfigProcessSort, WindowKind, WindowLook, WindowPlace, is_web_address,
+};
 use crate::frame;
 use crate::history::HistoryStore;
-use crate::native::shell::{self, FIRST_OWN_TIMER, Make, Shell};
+use crate::native::shell::{self, BarHit, FIRST_OWN_TIMER, Make, Shell};
 use crate::native::surface;
-use crate::native::ui::{Charts, CompactWindow, Host, Theme};
-use crate::sampler::SamplerDemand;
+use crate::native::ui::{Charts, CompactWindow, Host, ProcessSort as UiProcessSort, Theme};
+use crate::sampler::{SamplerDemand, SamplerStats};
 use crate::server::probes::{ProbeResult, ProbeRunner};
 use crate::snapshot::Snapshot;
-use crate::tray::open_external;
+use crate::supervisor::Status;
+use crate::tray::{open_external, wide};
 use crate::updater::UpdateManager;
 
 const CLASS_NAME: &str = "VigilCompactWindow";
@@ -83,16 +105,26 @@ const WM_UPDATE: u32 = WM_APP + 4;
 /// Posted when the shared ``AlertEngine`` opens, escalates, resolves, or
 /// snoozes alerts.
 const WM_ALERTS: u32 = WM_APP + 5;
+/// Posted when the supervisor's public server ``Status`` changes.
+const WM_SERVER_STATUS: u32 = WM_APP + 6;
 const SERVICES_TIMER: usize = FIRST_OWN_TIMER;
 /// Brings the readings up to date now and then while they aren't being
 /// followed live.
 const PAUSED_TIMER: usize = FIRST_OWN_TIMER + 1;
+/// Auto-clears transient feedback toasts (e.g. "Diagnostics copied") and
+/// kills itself immediately on expiry so idle timer count stays zero.
+const TOAST_TIMER: usize = FIRST_OWN_TIMER + 2;
+const TOAST_FOR_MS: u32 = 2_500;
 
-/// Virtual key codes used for the Spacebar live/freeze shortcut.
+/// Virtual-key codes for modifier state queries during keyboard shortcuts.
 const VK_SHIFT: i32 = 0x10;
 const VK_CONTROL: i32 = 0x11;
 const VK_MENU: i32 = 0x12;
-const VK_SPACE: WPARAM = 0x20;
+const VK_LWIN: i32 = 0x5B;
+const VK_RWIN: i32 = 0x5C;
+/// How far ``Up`` / ``Down`` arrow keys scroll in layout pixels (matches one
+/// mouse-wheel notch in ``native/shell.rs``).
+const SCROLL_LINE_PX: f32 = 48.0;
 
 /// How often the services are checked, and how often paused readings are
 /// brought up to date: the web dashboard's own intervals.
@@ -133,6 +165,22 @@ enum Ask {
     Snooze2h,
     /// Resume outbound alert notifications immediately.
     SnoozeResume,
+    /// Open the public dashboard in the browser (when serving) or Settings.
+    ServerStatus,
+    /// Copy a privacy-safe Markdown diagnostics summary to the clipboard.
+    CopyDiagnostics,
+    /// Invalidate the probe cache and run a fresh service-check sweep now.
+    RecheckServices,
+    /// Show the native Win32 context menu for the compact title bar or HUD strip.
+    ChromeMenu,
+    /// Show the native read-only action menu for a right-clicked process row.
+    ProcessMenu,
+    /// Copy the clicked process's name and PID to the clipboard.
+    CopyProcessInfo,
+    /// Reveal the clicked process's executable in Windows Explorer.
+    LocateProcess,
+    /// Launch Windows Task Manager from the system directory.
+    OpenTaskManager,
 }
 
 impl Ask {
@@ -153,9 +201,96 @@ impl Ask {
             Ask::Snooze30m,
             Ask::Snooze2h,
             Ask::SnoozeResume,
+            Ask::ServerStatus,
+            Ask::CopyDiagnostics,
+            Ask::RecheckServices,
+            Ask::ChromeMenu,
+            Ask::ProcessMenu,
+            Ask::CopyProcessInfo,
+            Ask::LocateProcess,
+            Ask::OpenTaskManager,
         ]
         .into_iter()
         .find(|ask| *ask as usize == wparam)
+    }
+}
+
+/// Command IDs returned by ``TrackPopupMenu(..., TPM_RETURNCMD)`` for the
+/// Top Processes row right-click menu (strictly read-only inspection actions).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+enum ProcessMenuCmd {
+    CopyName = 1,
+    CopyPid = 2,
+    CopyNameAndPid = 3,
+    OpenFileLocation = 4,
+    OpenTaskManager = 5,
+}
+
+impl ProcessMenuCmd {
+    fn from_id(id: u32) -> Option<ProcessMenuCmd> {
+        [
+            ProcessMenuCmd::CopyName,
+            ProcessMenuCmd::CopyPid,
+            ProcessMenuCmd::CopyNameAndPid,
+            ProcessMenuCmd::OpenFileLocation,
+            ProcessMenuCmd::OpenTaskManager,
+        ]
+        .into_iter()
+        .find(|cmd| *cmd as u32 == id)
+    }
+}
+
+/// Process row details queued by a Slint callback for deferred execution on
+/// ``WM_ASKED`` (outside Slint's pointer dispatch).
+#[derive(Clone)]
+struct ProcessTarget {
+    raw_name: String,
+    pid: u32,
+    menu_at: Option<POINT>,
+}
+
+/// Command IDs returned by ``TrackPopupMenu(..., TPM_RETURNCMD)`` for the
+/// compact title bar and HUD strip right-click context menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+enum ChromeMenuCmd {
+    TogglePin = 1,
+    ToggleHud = 2,
+    ToggleClickThrough = 3,
+    ToggleHudTemps = 4,
+    ToggleHudNet = 5,
+    ToggleHudDisk = 6,
+    ToggleLive = 7,
+    RecheckServices = 8,
+    ToggleTheme = 9,
+    CopyDiagnostics = 10,
+    OpenFull = 11,
+    OpenBrowser = 12,
+    OpenSettings = 13,
+    HideToTray = 14,
+}
+
+impl ChromeMenuCmd {
+    fn from_id(id: u32) -> Option<ChromeMenuCmd> {
+        [
+            ChromeMenuCmd::TogglePin,
+            ChromeMenuCmd::ToggleHud,
+            ChromeMenuCmd::ToggleClickThrough,
+            ChromeMenuCmd::ToggleHudTemps,
+            ChromeMenuCmd::ToggleHudNet,
+            ChromeMenuCmd::ToggleHudDisk,
+            ChromeMenuCmd::ToggleLive,
+            ChromeMenuCmd::RecheckServices,
+            ChromeMenuCmd::ToggleTheme,
+            ChromeMenuCmd::CopyDiagnostics,
+            ChromeMenuCmd::OpenFull,
+            ChromeMenuCmd::OpenBrowser,
+            ChromeMenuCmd::OpenSettings,
+            ChromeMenuCmd::HideToTray,
+        ]
+        .into_iter()
+        .find(|cmd| *cmd as u32 == id)
     }
 }
 
@@ -170,11 +305,15 @@ pub struct Feed {
     probes: Arc<ProbeRunner>,
     updater: Arc<UpdateManager>,
     demand: Arc<SamplerDemand>,
+    status: watch::Receiver<Status>,
+    active_ws: Arc<AtomicUsize>,
+    stats: Arc<SamplerStats>,
     runtime: tokio::runtime::Handle,
 }
 
 impl Feed {
     /// Call on the collector's thread, inside its runtime.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         readings: watch::Receiver<Arc<Snapshot>>,
         history: Arc<HistoryStore>,
@@ -182,6 +321,9 @@ impl Feed {
         probes: Arc<ProbeRunner>,
         updater: Arc<UpdateManager>,
         demand: Arc<SamplerDemand>,
+        status: watch::Receiver<Status>,
+        active_ws: Arc<AtomicUsize>,
+        stats: Arc<SamplerStats>,
     ) -> Feed {
         Feed {
             readings,
@@ -190,6 +332,9 @@ impl Feed {
             probes,
             updater,
             demand,
+            status,
+            active_ws,
+            stats,
             runtime: tokio::runtime::Handle::current(),
         }
     }
@@ -197,6 +342,22 @@ impl Feed {
     /// The collector's thread, for work that has to wait on it.
     pub fn runtime(&self) -> &tokio::runtime::Handle {
         &self.runtime
+    }
+
+    /// Builds a privacy-safe Markdown diagnostics summary from the latest
+    /// snapshot, Vigil footprint, cached probes, and recent alert incidents.
+    pub fn diagnostics_markdown(&self) -> String {
+        let snapshot = self.readings.borrow().clone();
+        let footprint = self.stats.snapshot();
+        let probes = self.probes.cached();
+        let incidents = self.alerts.response(10).events;
+        crate::diagnostics::build_markdown(
+            &snapshot,
+            &footprint,
+            &probes,
+            &incidents,
+            env!("CARGO_PKG_VERSION"),
+        )
     }
 }
 
@@ -212,17 +373,32 @@ struct Open {
     updater_forward: JoinHandle<()>,
     /// The task that posts ``WM_ALERTS`` when alert incidents or snooze change.
     alerts_forward: JoinHandle<()>,
+    /// The task that posts ``WM_SERVER_STATUS`` when server status changes.
+    status_forward: JoinHandle<()>,
     /// Where finished service checks arrive, and the end handed to each
     /// run of them.
     checked: std_mpsc::Receiver<Vec<ProbeResult>>,
     report: std_mpsc::Sender<Vec<ProbeResult>>,
     /// Whether a run of checks is out, so a slow one isn't doubled up.
     checking: Cell<bool>,
+    /// Whether the active probe sweep was triggered manually by the user so
+    /// ``WM_SERVICES`` can confirm completion with a toast.
+    manual_recheck: Cell<bool>,
     /// Whether readings arrived while the window was minimised and still need
     /// to be painted on restore.
     stale: Cell<bool>,
+    /// Last connected WebSocket count reflected in the title-bar status hint,
+    /// avoiding string allocations on paused ticks when nothing changed.
+    last_ws: Cell<usize>,
+    /// Screen position where a pending right-click context menu should open.
+    menu_at: Cell<Option<POINT>>,
+    /// Guards against re-entrant ``TrackPopupMenu`` calls inside its nested
+    /// modal message loop.
+    menu_open: Cell<bool>,
     /// The address a pressed link wants opened (see ``Ask::Link``).
     link: Rc<RefCell<Option<String>>>,
+    /// Process row queued for a context menu, clipboard copy, or Explorer reveal.
+    process_target: Rc<RefCell<Option<ProcessTarget>>>,
 }
 
 thread_local! {
@@ -314,6 +490,32 @@ impl Drop for CreatingHudGuard {
     }
 }
 
+/// Ensures ``Open::menu_open`` is always cleared when a modal
+/// ``TrackPopupMenu`` call returns or exits early.
+struct MenuOpenGuard<'a>(&'a Cell<bool>);
+
+impl Drop for MenuOpenGuard<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+
+fn config_to_ui_sort(sort: ConfigProcessSort) -> UiProcessSort {
+    match sort {
+        ConfigProcessSort::Cpu => UiProcessSort::Cpu,
+        ConfigProcessSort::Gpu => UiProcessSort::Gpu,
+        ConfigProcessSort::Memory => UiProcessSort::Memory,
+    }
+}
+
+fn ui_to_config_sort(sort: UiProcessSort) -> ConfigProcessSort {
+    match sort {
+        UiProcessSort::Cpu => ConfigProcessSort::Cpu,
+        UiProcessSort::Gpu => ConfigProcessSort::Gpu,
+        UiProcessSort::Memory => ConfigProcessSort::Memory,
+    }
+}
+
 /// Makes the window and puts it on the screen, showing the newest
 /// readings: at ``place`` if it has been open before, looking as it was
 /// left.
@@ -331,6 +533,7 @@ fn raise(feed: &Feed, look: WindowLook, place: Option<WindowPlace>) -> Result<Rc
     ui.set_net_interfaces_open(look.net_interfaces_open);
     ui.set_services_open(look.services_open);
     ui.set_processes_all(look.processes_all);
+    ui.set_process_sort(config_to_ui_sort(look.process_sort));
     let history = Rc::new(RefCell::new(History::default()));
     view::draw_from(&ui, &history);
 
@@ -371,7 +574,8 @@ fn raise(feed: &Feed, look: WindowLook, place: Option<WindowPlace>) -> Result<Rc
         frame::set_click_through(hwnd, true);
     }
     let link = Rc::new(RefCell::new(None));
-    listen(&ui, hwnd, &link);
+    let process_target = Rc::new(RefCell::new(None));
+    listen(&ui, hwnd, &link, &process_target);
 
     let forward = feed.runtime.spawn({
         let mut readings = feed.readings.clone();
@@ -413,6 +617,19 @@ fn raise(feed: &Feed, look: WindowLook, place: Option<WindowPlace>) -> Result<Rc
             }
         }
     });
+    let status_forward = feed.runtime.spawn({
+        let mut status = feed.status.clone();
+        let hwnd = hwnd as usize;
+        async move {
+            while status.changed().await.is_ok() {
+                // SAFETY: posting to a window from another thread is allowed;
+                // once the window has gone it fails and this task ends.
+                if unsafe { PostMessageW(hwnd as HWND, WM_SERVER_STATUS, 0, 0) } == 0 {
+                    break;
+                }
+            }
+        }
+    });
     let (report, checked) = std_mpsc::channel();
     let open = Rc::new(Open {
         shell: Shell::new(hwnd, surface),
@@ -422,11 +639,17 @@ fn raise(feed: &Feed, look: WindowLook, place: Option<WindowPlace>) -> Result<Rc
         forward,
         updater_forward,
         alerts_forward,
+        status_forward,
         checked,
         report,
         checking: Cell::new(false),
+        manual_recheck: Cell::new(false),
         stale: Cell::new(false),
+        last_ws: Cell::new(usize::MAX),
+        menu_at: Cell::new(None),
+        menu_open: Cell::new(false),
         link,
+        process_target,
     });
     OPEN.set(Some(open.clone()));
     drop(_creating_hud);
@@ -435,6 +658,7 @@ fn raise(feed: &Feed, look: WindowLook, place: Option<WindowPlace>) -> Result<Rc
     open.fit();
     view::show_update(&open.ui, &open.feed.updater.snapshot());
     open.show_alerts();
+    open.show_server_status();
     let initial = open.feed.readings.borrow().clone();
     let seeded = open
         .history
@@ -531,7 +755,12 @@ fn hud_resized_width(current_w: i32, old_default: i32, new_default: i32) -> Opti
 }
 
 /// Connects the layout's buttons to the window.
-fn listen(ui: &CompactWindow, hwnd: HWND, link: &Rc<RefCell<Option<String>>>) {
+fn listen(
+    ui: &CompactWindow,
+    hwnd: HWND,
+    link: &Rc<RefCell<Option<String>>>,
+    process_target: &Rc<RefCell<Option<ProcessTarget>>>,
+) {
     let ask = move |ask: Ask| {
         // SAFETY: posting to this thread's own window; one that has gone
         // just fails.
@@ -546,6 +775,8 @@ fn listen(ui: &CompactWindow, hwnd: HWND, link: &Rc<RefCell<Option<String>>>) {
     host.on_open_full(move || ask(Ask::Full));
     host.on_open_settings(move || ask(Ask::Settings));
     host.on_open_updates(move || ask(Ask::Updates));
+    host.on_open_server_status(move || ask(Ask::ServerStatus));
+    host.on_copy_diagnostics(move || ask(Ask::CopyDiagnostics));
     host.on_open_url({
         let link = link.clone();
         move |url| {
@@ -554,25 +785,8 @@ fn listen(ui: &CompactWindow, hwnd: HWND, link: &Rc<RefCell<Option<String>>>) {
         }
     });
     host.on_set_live(move |_| ask(Ask::Live));
-    host.on_set_dark({
-        let ui = ui.as_weak();
-        move |dark| {
-            if let Some(ui) = ui.upgrade() {
-                ui.global::<Theme>().set_dark(dark);
-                remember_look(&ui);
-                ask(Ask::Theme);
-            }
-        }
-    });
-    host.on_set_pinned({
-        let ui = ui.as_weak();
-        move |pinned| {
-            if let Some(ui) = ui.upgrade() {
-                ui.set_pinned(pinned);
-                ask(Ask::Pin);
-            }
-        }
-    });
+    host.on_set_dark(move |_| ask(Ask::Theme));
+    host.on_set_pinned(move |_| ask(Ask::Pin));
     host.on_set_hud(move |hud| {
         ask(if hud { Ask::EnterHud } else { Ask::LeaveHud });
     });
@@ -589,6 +803,44 @@ fn listen(ui: &CompactWindow, hwnd: HWND, link: &Rc<RefCell<Option<String>>>) {
     host.on_set_net_interfaces_open(move |_| ask(Ask::SaveLook));
     host.on_set_services_open(move |_| ask(Ask::SaveLook));
     host.on_set_processes_all(move |_| ask(Ask::SaveLook));
+    host.on_set_process_sort(move |_| ask(Ask::SaveLook));
+    host.on_process_context_menu({
+        let target = process_target.clone();
+        move |raw_name, pid| {
+            let mut cursor = POINT { x: 0, y: 0 };
+            // SAFETY: plain query into a valid out-pointer on the tray thread.
+            let menu_at = (unsafe { GetCursorPos(&mut cursor) } != 0).then_some(cursor);
+            *target.borrow_mut() = Some(ProcessTarget {
+                raw_name: raw_name.to_string(),
+                pid: u32::try_from(pid).unwrap_or(0),
+                menu_at,
+            });
+            ask(Ask::ProcessMenu);
+        }
+    });
+    host.on_copy_process_info({
+        let target = process_target.clone();
+        move |raw_name, pid| {
+            *target.borrow_mut() = Some(ProcessTarget {
+                raw_name: raw_name.to_string(),
+                pid: u32::try_from(pid).unwrap_or(0),
+                menu_at: None,
+            });
+            ask(Ask::CopyProcessInfo);
+        }
+    });
+    host.on_locate_process({
+        let target = process_target.clone();
+        move |raw_name, pid| {
+            *target.borrow_mut() = Some(ProcessTarget {
+                raw_name: raw_name.to_string(),
+                pid: u32::try_from(pid).unwrap_or(0),
+                menu_at: None,
+            });
+            ask(Ask::LocateProcess);
+        }
+    });
+    host.on_open_task_manager(move || ask(Ask::OpenTaskManager));
 }
 
 fn current_look(ui: &CompactWindow) -> WindowLook {
@@ -605,6 +857,7 @@ fn current_look(ui: &CompactWindow) -> WindowLook {
         net_interfaces_open: ui.get_net_interfaces_open(),
         services_open: ui.get_services_open(),
         processes_all: ui.get_processes_all(),
+        process_sort: ui_to_config_sort(ui.get_process_sort()),
     }
 }
 
@@ -615,17 +868,29 @@ fn remember_look(ui: &CompactWindow) {
 /// Enables or disables click-through on the horizontal HUD strip (persisted in
 /// ``window.json``). Never makes the vertical compact card stack unclickable.
 pub fn set_hud_click_through(on: bool) {
-    match open() {
+    let look = match open() {
         Some(open) => {
             open.ui.set_hud_click_through(on);
             frame::set_click_through(open.shell.hwnd, open.ui.get_hud() && on);
-            remember_look(&open.ui);
+            let look = current_look(&open.ui);
+            config::remember_window_look(look);
+            look
         }
-        None => config::remember_window_look(WindowLook {
-            hud_click_through: on,
-            ..config::window_look()
-        }),
-    }
+        None => {
+            let look = WindowLook {
+                hud_click_through: on,
+                ..config::window_look()
+            };
+            config::remember_window_look(look);
+            look
+        }
+    };
+    crate::settings::hud_prefs_changed(
+        look.hud_click_through,
+        look.hud_show_temps,
+        look.hud_show_net,
+        look.hud_show_disk,
+    );
 }
 
 /// Updates optional HUD segments on an open compact window and resizes the
@@ -656,18 +921,30 @@ fn apply_hud_items(open: &Open, show_temps: bool, show_net: bool, show_disk: boo
 /// appear on the slim horizontal HUD strip, resizing an open HUD strip when
 /// needed so newly enabled items fit cleanly alongside existing ones.
 pub fn set_hud_items(show_temps: bool, show_net: bool, show_disk: bool) {
-    match open() {
+    let look = match open() {
         Some(open) => {
             apply_hud_items(&open, show_temps, show_net, show_disk);
-            remember_look(&open.ui);
+            let look = current_look(&open.ui);
+            config::remember_window_look(look);
+            look
         }
-        None => config::remember_window_look(WindowLook {
-            hud_show_temps: show_temps,
-            hud_show_net: show_net,
-            hud_show_disk: show_disk,
-            ..config::window_look()
-        }),
-    }
+        None => {
+            let look = WindowLook {
+                hud_show_temps: show_temps,
+                hud_show_net: show_net,
+                hud_show_disk: show_disk,
+                ..config::window_look()
+            };
+            config::remember_window_look(look);
+            look
+        }
+    };
+    crate::settings::hud_prefs_changed(
+        look.hud_click_through,
+        look.hud_show_temps,
+        look.hud_show_net,
+        look.hud_show_disk,
+    );
 }
 
 /// The full dashboard changed the theme: follow it, here and next time.
@@ -724,6 +1001,7 @@ fn shut() -> Option<WindowPlace> {
     open.forward.abort();
     open.updater_forward.abort();
     open.alerts_forward.abort();
+    open.status_forward.abort();
     open.shell.destroy()
 }
 
@@ -743,7 +1021,14 @@ impl Open {
     }
 
     fn apply_live(&self, live: bool, notify_settings: bool) {
+        let was_live = self.ui.get_live();
         self.ui.set_live(live);
+        // When resuming from the widened PAUSED pill (>= 390 px), the pill
+        // shrinks from 66 px back to 26 px under a stationary cursor; drop
+        // hover so its tooltip does not linger over the bare caption bar.
+        if !was_live && live {
+            self.shell.send(WindowEvent::PointerExited);
+        }
         remember_look(&self.ui);
         if notify_settings {
             crate::settings::live_changed(live);
@@ -764,6 +1049,27 @@ impl Open {
         view::show_alerts(&self.ui, &response);
     }
 
+    fn show_server_status(&self) {
+        let ws = self.feed.active_ws.load(Ordering::Acquire);
+        self.last_ws.set(ws);
+        let status = self.feed.status.borrow().clone();
+        view::show_server_status(&self.ui, &status, ws);
+    }
+
+    fn show_toast(&self, text: &str, error: bool) {
+        self.ui.set_toast_error(error);
+        self.ui.set_toast_text(text.into());
+        // SAFETY: a plain call on this thread's own live window.
+        unsafe { SetTimer(self.shell.hwnd, TOAST_TIMER, TOAST_FOR_MS, None) };
+    }
+
+    fn clear_toast(&self) {
+        if !self.ui.get_toast_text().is_empty() {
+            self.ui.set_toast_text(slint::SharedString::default());
+            self.ui.set_toast_error(false);
+        }
+    }
+
     /// Takes the newest readings: into the sparklines' history, and onto
     /// the window unless it is minimised (it catches up when it is put
     /// back).
@@ -781,6 +1087,9 @@ impl Open {
         self.stale.set(false);
         view::show(&self.ui, readings);
         view::redraw_sparklines(&self.ui);
+        if !self.ui.get_hud() && self.feed.active_ws.load(Ordering::Acquire) != self.last_ws.get() {
+            self.show_server_status();
+        }
         if !self.ui.get_hud()
             && (self.ui.get_alerts_active_count() > 0
                 || self.ui.get_alerts_muted()
@@ -815,6 +1124,9 @@ impl Open {
     fn asked(&self, ask: Ask) {
         match ask {
             Ask::Minimize => {
+                // Drop hover before minimising so a tooltip on the Minimise
+                // button never lingers when the window is restored later.
+                self.shell.send(WindowEvent::PointerExited);
                 // SAFETY: a plain call on this thread's own window.
                 unsafe { ShowWindow(self.shell.hwnd, SW_MINIMIZE) };
             }
@@ -835,23 +1147,77 @@ impl Open {
                 self.feed.alerts.snooze(Duration::ZERO);
                 self.show_alerts();
             }
+            Ask::ServerStatus => {
+                let url = {
+                    let status = self.feed.status.borrow();
+                    status.serving.then(|| status.url.clone()).flatten()
+                };
+                if let Some(url) = link_to_open(url) {
+                    open_external(&url);
+                } else {
+                    crate::tray::open_settings();
+                }
+            }
+            Ask::CopyDiagnostics => {
+                let markdown = self.feed.diagnostics_markdown();
+                match crate::native::clipboard::set(&markdown) {
+                    Ok(()) => self.show_toast("Diagnostics copied", false),
+                    Err(why) => self.show_toast(&why, true),
+                }
+            }
+            Ask::RecheckServices => {
+                if self.checking.get() {
+                    self.show_toast("Service check in progress…", false);
+                } else {
+                    self.manual_recheck.set(true);
+                    self.feed.probes.invalidate();
+                    self.check_services();
+                    self.show_toast("Rechecking services…", false);
+                }
+            }
+            Ask::ChromeMenu => self.show_chrome_menu(),
+            Ask::ProcessMenu => self.show_process_menu(),
+            Ask::CopyProcessInfo => {
+                let target = self.process_target.borrow_mut().take();
+                if let Some(target) = target
+                    && let Some((text, toast)) = format_process_copy(&target.raw_name, target.pid)
+                {
+                    match crate::native::clipboard::set(&text) {
+                        Ok(()) => self.show_toast(&toast, false),
+                        Err(why) => self.show_toast(&why, true),
+                    }
+                }
+            }
+            Ask::LocateProcess => {
+                let target = self.process_target.borrow_mut().take();
+                if let Some(target) = target {
+                    let candidates = {
+                        let readings = self.feed.readings.borrow();
+                        candidate_pids_for(&readings, Some(&target.raw_name), target.pid)
+                    };
+                    match process_image_path(&candidates) {
+                        Some(path) => {
+                            if let Err(why) = open_file_location(&path) {
+                                self.show_toast(&why, true);
+                            }
+                        }
+                        None => self.show_toast("Couldn't locate executable.", true),
+                    }
+                }
+            }
+            Ask::OpenTaskManager => {
+                if let Err(why) = open_task_manager() {
+                    self.show_toast(&why, true);
+                }
+            }
             Ask::Link => {
                 let link = self.link.borrow_mut().take();
                 if let Some(link) = link_to_open(link) {
                     open_external(&link);
                 }
             }
-            Ask::Theme => {
-                let dark = self.ui.global::<Theme>().get_dark();
-                frame::apply_chrome(self.shell.hwnd, dark);
-                crate::window::set_theme(dark);
-                crate::settings::theme_changed(dark);
-            }
-            Ask::Pin => {
-                let pinned = self.ui.get_pinned();
-                frame::set_topmost(self.shell.hwnd, pinned);
-                remember_look(&self.ui);
-            }
+            Ask::Theme => self.apply_theme(!self.ui.global::<Theme>().get_dark(), true),
+            Ask::Pin => self.apply_pin(!self.ui.get_pinned(), true),
             Ask::SaveLook => {
                 // Populate expandable drawers immediately on click even when
                 // readings are paused (static) or between 1 s ticks.
@@ -925,9 +1291,718 @@ impl Open {
         self.fit();
         if !now_hud {
             self.show_readings(&readings);
+            self.show_server_status();
             self.show_alerts();
             self.check_services();
+            // Flush Slint change trackers immediately so ``scroll-max`` and
+            // clamped ``scroll-y`` reflect the restored compact size before
+            // any queued ``WM_KEYDOWN`` arrives ahead of ``WM_PAINT``.
+            surface::tick();
         }
+    }
+
+    fn apply_theme(&self, dark: bool, persist: bool) {
+        self.ui.global::<Theme>().set_dark(dark);
+        if persist {
+            remember_look(&self.ui);
+        }
+        frame::apply_chrome(self.shell.hwnd, dark);
+        crate::window::set_theme(dark);
+        crate::settings::theme_changed(dark);
+    }
+
+    fn apply_pin(&self, pinned: bool, persist: bool) {
+        self.ui.set_pinned(pinned);
+        frame::set_topmost(self.shell.hwnd, pinned);
+        if persist {
+            remember_look(&self.ui);
+        }
+    }
+
+    /// Coalesces right-click / keyboard context-menu requests so rapid clicks
+    /// cannot queue duplicate ``Ask::ChromeMenu`` posts or re-enter an already
+    /// open ``TrackPopupMenu`` loop.
+    fn queue_chrome_menu(&self, pt: POINT) {
+        if self.menu_open.get() || self.shell.minimized() {
+            return;
+        }
+        // SAFETY: plain query on this thread's own live window.
+        if unsafe { IsIconic(self.shell.hwnd) != 0 } {
+            return;
+        }
+        let first = self.menu_at.replace(Some(pt)).is_none();
+        if first {
+            // SAFETY: posting to this thread's own live window.
+            unsafe { PostMessageW(self.shell.hwnd, WM_ASKED, Ask::ChromeMenu as WPARAM, 0) };
+        }
+    }
+
+    /// Opens the native Win32 context menu for the compact title bar or HUD
+    /// strip, ensuring no ``RefCell`` borrows are held across the nested modal
+    /// loop and re-checking window liveness before acting on the selection.
+    fn show_chrome_menu(&self) {
+        let hwnd = self.shell.hwnd;
+        // SAFETY: plain query on this thread's own live window.
+        if self.shell.minimized() || unsafe { IsIconic(hwnd) != 0 } || self.menu_open.replace(true)
+        {
+            self.menu_at.set(None);
+            return;
+        }
+        let _guard = MenuOpenGuard(&self.menu_open);
+
+        let look = current_look(&self.ui);
+        let browser_ready = can_open_browser(&self.feed.status.borrow());
+        let pt = self.menu_at.take().unwrap_or_else(|| {
+            let mut cursor = POINT { x: 0, y: 0 };
+            // SAFETY: plain query into a valid out-pointer.
+            unsafe { GetCursorPos(&mut cursor) };
+            cursor
+        });
+        // Clear Slint hover state so no title-bar tooltip lingers behind the menu.
+        self.shell.send(WindowEvent::PointerExited);
+
+        // SAFETY: ``hwnd`` is this thread's live window and no ``RefCell``
+        // borrow is held across ``TrackPopupMenu``.
+        let chosen = unsafe { popup_chrome_menu(hwnd, pt, look, browser_ready) };
+        drop(_guard);
+        let Some(cmd) = chosen else {
+            return;
+        };
+        // Re-check liveness: ``close`` or ``WM_ENDSESSION`` may have run inside
+        // ``TrackPopupMenu``'s nested message loop.
+        let Some(current) = open().filter(|o| o.shell.hwnd == hwnd) else {
+            return;
+        };
+        current.run_chrome_menu_cmd(cmd);
+    }
+
+    fn run_chrome_menu_cmd(&self, cmd: ChromeMenuCmd) {
+        match cmd {
+            ChromeMenuCmd::TogglePin => self.asked(Ask::Pin),
+            ChromeMenuCmd::ToggleHud => self.set_hud_mode(!self.ui.get_hud()),
+            ChromeMenuCmd::ToggleClickThrough => {
+                let next = !self.ui.get_hud_click_through();
+                set_hud_click_through(next);
+                if next && self.ui.get_hud() {
+                    self.show_toast("Click-through on · toggle via tray", false);
+                }
+            }
+            ChromeMenuCmd::ToggleHudTemps => {
+                let look = current_look(&self.ui);
+                set_hud_items(!look.hud_show_temps, look.hud_show_net, look.hud_show_disk);
+            }
+            ChromeMenuCmd::ToggleHudNet => {
+                let look = current_look(&self.ui);
+                set_hud_items(look.hud_show_temps, !look.hud_show_net, look.hud_show_disk);
+            }
+            ChromeMenuCmd::ToggleHudDisk => {
+                let look = current_look(&self.ui);
+                set_hud_items(look.hud_show_temps, look.hud_show_net, !look.hud_show_disk);
+            }
+            ChromeMenuCmd::ToggleLive => {
+                let next = !self.ui.get_live();
+                self.apply_live(next, true);
+                if self.ui.get_hud() {
+                    self.show_toast(
+                        if next {
+                            "Live readings resumed"
+                        } else {
+                            "Readings paused"
+                        },
+                        false,
+                    );
+                }
+            }
+            ChromeMenuCmd::RecheckServices => self.asked(Ask::RecheckServices),
+            ChromeMenuCmd::ToggleTheme => self.asked(Ask::Theme),
+            ChromeMenuCmd::CopyDiagnostics => self.asked(Ask::CopyDiagnostics),
+            ChromeMenuCmd::OpenFull => crate::tray::open_full(),
+            ChromeMenuCmd::OpenBrowser => {
+                let url = {
+                    let status = self.feed.status.borrow();
+                    status.serving.then(|| status.url.clone()).flatten()
+                };
+                if let Some(url) = link_to_open(url) {
+                    open_external(&url);
+                }
+            }
+            ChromeMenuCmd::OpenSettings => crate::tray::open_settings(),
+            ChromeMenuCmd::HideToTray => close(),
+        }
+    }
+
+    /// Opens the native Win32 right-click action menu for a Top Processes row
+    /// (strictly read-only inspection actions: copy, locate in Explorer, or
+    /// open Task Manager).
+    fn show_process_menu(&self) {
+        let hwnd = self.shell.hwnd;
+        let Some(target) = self.process_target.borrow_mut().take() else {
+            return;
+        };
+        // SAFETY: plain query on this thread's own live window.
+        if self.shell.minimized()
+            || self.ui.get_hud()
+            || unsafe { IsIconic(hwnd) != 0 }
+            || self.menu_open.replace(true)
+        {
+            return;
+        }
+        let _guard = MenuOpenGuard(&self.menu_open);
+
+        let candidates = {
+            let readings = self.feed.readings.borrow();
+            candidate_pids_for(&readings, Some(&target.raw_name), target.pid)
+        };
+        let exe_path = process_image_path(&candidates);
+        let pt = target.menu_at.unwrap_or_else(|| {
+            let mut cursor = POINT { x: 0, y: 0 };
+            // SAFETY: plain query into a valid out-pointer.
+            unsafe { GetCursorPos(&mut cursor) };
+            cursor
+        });
+        self.shell.send(WindowEvent::PointerExited);
+
+        // SAFETY: ``hwnd`` is this thread's live window and no ``RefCell``
+        // borrow is held across ``TrackPopupMenu``.
+        let chosen = unsafe {
+            popup_process_menu(hwnd, pt, &target.raw_name, target.pid, exe_path.is_some())
+        };
+        drop(_guard);
+        let Some(cmd) = chosen else {
+            return;
+        };
+        // Re-check liveness after the nested modal menu loop.
+        let Some(current) = open().filter(|o| o.shell.hwnd == hwnd) else {
+            return;
+        };
+        match cmd {
+            ProcessMenuCmd::CopyName => {
+                let name = target.raw_name.trim();
+                if !name.is_empty() {
+                    let toast = format!("Copied {}", truncate_label(name, 28));
+                    match crate::native::clipboard::set(name) {
+                        Ok(()) => current.show_toast(&toast, false),
+                        Err(why) => current.show_toast(&why, true),
+                    }
+                }
+            }
+            ProcessMenuCmd::CopyPid => {
+                if target.pid > 0 {
+                    let text = target.pid.to_string();
+                    let toast = format!("Copied PID {}", target.pid);
+                    match crate::native::clipboard::set(&text) {
+                        Ok(()) => current.show_toast(&toast, false),
+                        Err(why) => current.show_toast(&why, true),
+                    }
+                }
+            }
+            ProcessMenuCmd::CopyNameAndPid => {
+                if let Some((text, toast)) = format_process_copy(&target.raw_name, target.pid) {
+                    match crate::native::clipboard::set(&text) {
+                        Ok(()) => current.show_toast(&toast, false),
+                        Err(why) => current.show_toast(&why, true),
+                    }
+                }
+            }
+            ProcessMenuCmd::OpenFileLocation => match exe_path {
+                Some(path) => {
+                    if let Err(why) = open_file_location(&path) {
+                        current.show_toast(&why, true);
+                    }
+                }
+                None => current.show_toast("Couldn't locate executable.", true),
+            },
+            ProcessMenuCmd::OpenTaskManager => {
+                if let Err(why) = open_task_manager() {
+                    current.show_toast(&why, true);
+                }
+            }
+        }
+    }
+}
+
+/// Truncates ``text`` cleanly on Unicode scalar boundaries to at most
+/// ``max_chars`` characters (appending ``…`` when shortened).
+fn truncate_label(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let mut out: String = trimmed.chars().take(keep).collect();
+    out.push('…');
+    out
+}
+
+/// Sanitises dynamic text for Win32 ``AppendMenuW`` labels: doubles ``&`` so
+/// ampersands render literally rather than creating underlined mnemonics, and
+/// strips control/tab characters so process names cannot forge accelerator
+/// columns.
+fn escape_menu_label(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&&"),
+            '\t' | '\r' | '\n' => out.push(' '),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Formats ``(clipboard_text, toast_message)`` for copying a process's name
+/// and PID, returning ``None`` if neither is available.
+fn format_process_copy(raw_name: &str, pid: u32) -> Option<(String, String)> {
+    let name = raw_name.trim();
+    match (!name.is_empty(), pid > 0) {
+        (true, true) => Some((
+            format!("{name} (PID {pid})"),
+            format!("Copied {} (PID {pid})", truncate_label(name, 22)),
+        )),
+        (true, false) => Some((
+            name.to_string(),
+            format!("Copied {}", truncate_label(name, 28)),
+        )),
+        (false, true) => Some((format!("PID {pid}"), format!("Copied PID {pid}"))),
+        (false, false) => None,
+    }
+}
+
+/// Builds a deduplicated, ordered list of candidate PIDs to inspect for a
+/// process row: the clicked ``pid`` first, followed by cached ``member_pids``
+/// from the latest snapshot. When ``raw_name`` is non-empty, entries are
+/// matched strictly by name so a recycled PID never pulls in another process's
+/// sibling PIDs; PID matching is used only when no name was supplied.
+fn candidate_pids_for(snapshot: &Snapshot, raw_name: Option<&str>, pid: u32) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut push = |id: u32| {
+        if id != 0 && !out.contains(&id) {
+            out.push(id);
+        }
+    };
+    push(pid);
+    let target_name = raw_name.map(str::trim).filter(|s| !s.is_empty());
+    let matches_entry = |name: &str, entry_pid: u32, members: &[u32]| match target_name {
+        Some(target) => name == target,
+        None => pid != 0 && (entry_pid == pid || members.contains(&pid)),
+    };
+    for p in &snapshot.processes_by_cpu {
+        if matches_entry(&p.name, p.pid, &p.member_pids) {
+            push(p.pid);
+            for &m in &p.member_pids {
+                push(m);
+            }
+        }
+    }
+    for p in snapshot
+        .processes_by_gpu
+        .iter()
+        .chain(snapshot.processes.iter())
+    {
+        if matches_entry(&p.name, p.pid, &p.member_pids) {
+            push(p.pid);
+            for &m in &p.member_pids {
+                push(m);
+            }
+        }
+    }
+    out
+}
+
+/// Strips Win32 extended-length path prefixes (``\\?\UNC\`` -> ``\\``,
+/// ``\\?\`` -> bare drive path) so Explorer and Shell APIs accept the path.
+fn normalise_win32_path(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let cleaned = if let Some(unc) = trimmed.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        trimmed.to_string()
+    };
+    (!cleaned.is_empty()).then(|| PathBuf::from(cleaned))
+}
+
+/// Resolves the full executable path for the first readable PID in ``pids``
+/// using the minimum-privilege ``PROCESS_QUERY_LIMITED_INFORMATION`` access
+/// right (strictly read-only).
+fn process_image_path(pids: &[u32]) -> Option<PathBuf> {
+    for &pid in pids {
+        if pid == 0 {
+            continue;
+        }
+        if let Some(path) = query_pid_image_path(pid) {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn query_pid_image_path(pid: u32) -> Option<PathBuf> {
+    // SAFETY: ``OpenProcess`` with ``PROCESS_QUERY_LIMITED_INFORMATION`` is
+    // strictly read-only; the returned handle is closed via ``HandleGuard``.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return None;
+    }
+    struct HandleGuard(HANDLE);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            // SAFETY: owns the valid process handle returned by ``OpenProcess``.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+    let _guard = HandleGuard(handle);
+
+    let mut cap: usize = 512;
+    loop {
+        let mut buf = vec![0u16; cap];
+        let mut len = buf.len() as u32;
+        // SAFETY: ``handle`` is valid and ``buf`` has ``len`` UTF-16 elements.
+        let ok = unsafe { QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len) };
+        if ok != 0 {
+            let used = (len as usize).min(buf.len());
+            let raw = String::from_utf16_lossy(&buf[..used]);
+            return normalise_win32_path(&raw);
+        }
+        // SAFETY: reads thread-local Win32 error immediately after failure.
+        if unsafe { GetLastError() } == ERROR_INSUFFICIENT_BUFFER && cap < 4096 {
+            cap = (cap * 2).min(4096);
+            continue;
+        }
+        return None;
+    }
+}
+
+/// Opens Windows Explorer with ``path`` selected via Shell PIDLs
+/// (``ILCreateFromPathW`` + ``SHOpenFolderAndSelectItems``), avoiding any
+/// command-line parsing or argument-injection surface.
+fn open_file_location(path: &Path) -> Result<(), String> {
+    if !path.is_absolute() || !path.is_file() {
+        return Err("Couldn't locate executable.".into());
+    }
+    let wide_path = wide(path.as_os_str());
+    // SAFETY: called on the tray thread where COM STA is initialised by
+    // ``ComGuard::init()`` in ``src/tray.rs``; ``wide_path`` is NUL-terminated
+    // and ``pidl`` is freed via ``ILFree`` before returning.
+    unsafe {
+        let pidl = ILCreateFromPathW(wide_path.as_ptr());
+        if pidl.is_null() {
+            return Err("Couldn't open file location.".into());
+        }
+        let hr = SHOpenFolderAndSelectItems(pidl, 0, std::ptr::null(), 0);
+        ILFree(pidl);
+        if hr < 0 {
+            return Err("Couldn't open file location.".into());
+        }
+    }
+    Ok(())
+}
+
+/// Launches Windows Task Manager from the OS system directory
+/// (``GetSystemDirectoryW`` -> ``Taskmgr.exe``) via ``ShellExecuteW`` so it
+/// never depends on ``PATH`` and handles UAC elevation cleanly.
+fn open_task_manager() -> Result<(), String> {
+    let mut buf = vec![0u16; 260];
+    // SAFETY: ``buf`` has capacity ``buf.len()`` UTF-16 units.
+    let mut len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if len >= buf.len() {
+        buf.resize(len + 1, 0);
+        // SAFETY: ``buf`` was resized to hold ``len`` UTF-16 units plus NUL.
+        len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    }
+    if len == 0 || len >= buf.len() {
+        return Err("Couldn't open Task Manager.".into());
+    }
+    let exe = PathBuf::from(String::from_utf16_lossy(&buf[..len])).join("Taskmgr.exe");
+    if !exe.is_file() {
+        return Err("Couldn't open Task Manager.".into());
+    }
+    let op = wide("open");
+    let file = wide(exe.as_os_str());
+    // SAFETY: ``op`` and ``file`` are NUL-terminated UTF-16 strings.
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            op.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    } as isize;
+    if result <= 32 {
+        return Err("Couldn't open Task Manager.".into());
+    }
+    Ok(())
+}
+
+/// Builds and displays the native Win32 read-only process row context menu,
+/// returning the selected ``ProcessMenuCmd`` (or ``None`` if dismissed).
+///
+/// # Safety
+/// Must be called on the tray thread with ``hwnd`` live and no thread-local
+/// ``RefCell`` borrowed.
+unsafe fn popup_process_menu(
+    hwnd: HWND,
+    pt: POINT,
+    raw_name: &str,
+    pid: u32,
+    can_locate: bool,
+) -> Option<ProcessMenuCmd> {
+    let clean_name = raw_name.trim();
+    let display = escape_menu_label(&truncate_label(clean_name, 32));
+    let copy_name_label = if display.is_empty() {
+        "Copy name".to_string()
+    } else {
+        format!("Copy name ({display})")
+    };
+    let copy_pid_label = if pid > 0 {
+        format!("Copy PID ({pid})")
+    } else {
+        "Copy PID".to_string()
+    };
+    // SAFETY (caller): plain Win32 menu calls on this thread's live window;
+    // every string buffer outlives its ``AppendMenuW`` call.
+    unsafe {
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return None;
+        }
+        let add = |flags, id: ProcessMenuCmd, label: &str| {
+            let text = wide(label);
+            AppendMenuW(menu, MF_STRING | flags, id as usize, text.as_ptr());
+        };
+
+        add(
+            if clean_name.is_empty() { MF_GRAYED } else { 0 },
+            ProcessMenuCmd::CopyName,
+            &copy_name_label,
+        );
+        add(
+            if pid == 0 { MF_GRAYED } else { 0 },
+            ProcessMenuCmd::CopyPid,
+            &copy_pid_label,
+        );
+        add(
+            if clean_name.is_empty() && pid == 0 {
+                MF_GRAYED
+            } else {
+                0
+            },
+            ProcessMenuCmd::CopyNameAndPid,
+            "Copy name && PID",
+        );
+        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+        add(
+            if can_locate { 0 } else { MF_GRAYED },
+            ProcessMenuCmd::OpenFileLocation,
+            "Open file location",
+        );
+        add(0, ProcessMenuCmd::OpenTaskManager, "Open Task Manager");
+
+        SetForegroundWindow(hwnd);
+        let picked = TrackPopupMenu(
+            menu,
+            TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            std::ptr::null(),
+        );
+        PostMessageW(hwnd, WM_NULL, 0, 0);
+        DestroyMenu(menu);
+        u32::try_from(picked).ok().and_then(ProcessMenuCmd::from_id)
+    }
+}
+
+/// Returns true when the public server is running with a valid HTTP(S) URL
+/// that can be opened in the default browser.
+fn can_open_browser(status: &Status) -> bool {
+    status.serving && status.url.as_deref().is_some_and(is_web_address)
+}
+
+/// Returns true when a client-area right-click falls inside the live window
+/// bounds and targets either the HUD strip or the compact title bar.
+fn is_chrome_client_click(pt: POINT, client: RECT, hud: bool, bar_height: f32, scale: f32) -> bool {
+    if pt.x < 0 || pt.x >= client.right || pt.y < 0 || pt.y >= client.bottom {
+        return false;
+    }
+    hud || (pt.y as f32 / scale.max(0.5)) < bar_height
+}
+
+/// Returns true when ``WM_CONTEXTMENU``'s ``lparam`` encodes the Win32
+/// keyboard invocation sentinel ``(-1, -1)`` (whether sign-extended or
+/// zero-extended on 64-bit Windows).
+fn is_keyboard_context_menu(lparam: LPARAM) -> bool {
+    let pt = shell::point(lparam);
+    pt.x == -1 && pt.y == -1
+}
+
+/// Builds and displays the native Win32 right-click context menu for both the
+/// compact title bar and the horizontal HUD strip, returning the selected
+/// ``ChromeMenuCmd`` (or ``None`` if dismissed).
+///
+/// # Safety
+/// Must be called on the tray thread with ``hwnd`` live and no thread-local
+/// ``RefCell`` borrowed.
+unsafe fn popup_chrome_menu(
+    hwnd: HWND,
+    pt: POINT,
+    look: WindowLook,
+    browser_ready: bool,
+) -> Option<ChromeMenuCmd> {
+    let check = |on: bool| if on { MF_CHECKED } else { 0 };
+    // SAFETY (caller): plain Win32 menu calls on this thread's live window;
+    // every string buffer outlives its ``AppendMenuW`` call.
+    unsafe {
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return None;
+        }
+        let add = |target, flags, id: ChromeMenuCmd, label: &str| {
+            let text = wide(label);
+            AppendMenuW(target, MF_STRING | flags, id as usize, text.as_ptr());
+        };
+        let sep = |target| {
+            AppendMenuW(target, MF_SEPARATOR, 0, std::ptr::null());
+        };
+
+        add(
+            menu,
+            check(look.always_on_top),
+            ChromeMenuCmd::TogglePin,
+            "Always on top\tP",
+        );
+        add(
+            menu,
+            check(look.hud),
+            ChromeMenuCmd::ToggleHud,
+            "HUD strip\tH",
+        );
+        add(
+            menu,
+            check(look.hud_click_through),
+            ChromeMenuCmd::ToggleClickThrough,
+            "Click-through HUD",
+        );
+
+        // In HUD mode keep segment toggles at top level; in compact mode group
+        // them cleanly under a submenu.
+        if look.hud {
+            sep(menu);
+            add(
+                menu,
+                check(look.hud_show_temps),
+                ChromeMenuCmd::ToggleHudTemps,
+                "Show temperatures",
+            );
+            add(
+                menu,
+                check(look.hud_show_net),
+                ChromeMenuCmd::ToggleHudNet,
+                "Show network",
+            );
+            add(
+                menu,
+                check(look.hud_show_disk),
+                ChromeMenuCmd::ToggleHudDisk,
+                "Show disk I/O",
+            );
+        } else {
+            let sub = CreatePopupMenu();
+            if !sub.is_null() {
+                add(
+                    sub,
+                    check(look.hud_show_temps),
+                    ChromeMenuCmd::ToggleHudTemps,
+                    "Show temperatures",
+                );
+                add(
+                    sub,
+                    check(look.hud_show_net),
+                    ChromeMenuCmd::ToggleHudNet,
+                    "Show network",
+                );
+                add(
+                    sub,
+                    check(look.hud_show_disk),
+                    ChromeMenuCmd::ToggleHudDisk,
+                    "Show disk I/O",
+                );
+                let label = wide("HUD segments");
+                if AppendMenuW(menu, MF_POPUP, sub as usize, label.as_ptr()) == 0 {
+                    DestroyMenu(sub);
+                }
+            }
+        }
+
+        sep(menu);
+        // ``Space`` and ``R`` are compact-card shortcuts only; omit their key
+        // hints in HUD mode so every advertised shortcut stays accurate.
+        let live_label = match (look.live, look.hud) {
+            (true, false) => "Pause live updates\tSpace",
+            (false, false) => "Resume live updates\tSpace",
+            (true, true) => "Pause live updates",
+            (false, true) => "Resume live updates",
+        };
+        add(menu, 0, ChromeMenuCmd::ToggleLive, live_label);
+        add(
+            menu,
+            0,
+            ChromeMenuCmd::RecheckServices,
+            if look.hud {
+                "Recheck services"
+            } else {
+                "Recheck services\tR"
+            },
+        );
+        add(
+            menu,
+            check(look.dark),
+            ChromeMenuCmd::ToggleTheme,
+            "Dark theme\tT",
+        );
+
+        sep(menu);
+        add(
+            menu,
+            0,
+            ChromeMenuCmd::CopyDiagnostics,
+            "Copy diagnostics\tCtrl+Shift+C",
+        );
+
+        sep(menu);
+        add(menu, 0, ChromeMenuCmd::OpenFull, "Full dashboard\tF");
+        add(
+            menu,
+            if browser_ready { 0 } else { MF_GRAYED },
+            ChromeMenuCmd::OpenBrowser,
+            "Open in browser",
+        );
+        add(menu, 0, ChromeMenuCmd::OpenSettings, "Settings\tCtrl+,");
+
+        sep(menu);
+        add(menu, 0, ChromeMenuCmd::HideToTray, "Hide to tray\tEsc");
+
+        SetForegroundWindow(hwnd);
+        let picked = TrackPopupMenu(
+            menu,
+            TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            std::ptr::null(),
+        );
+        PostMessageW(hwnd, WM_NULL, 0, 0);
+        DestroyMenu(menu);
+        u32::try_from(picked).ok().and_then(ChromeMenuCmd::from_id)
     }
 }
 
@@ -969,20 +2044,130 @@ unsafe extern "system" fn window_proc(
         let Some(open) = open().filter(|open| open.shell.hwnd == hwnd) else {
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         };
-        // Spacebar toggles live/paused freeze in the compact card view (never
-        // on auto-repeat or when modifiers are held).
+        // Native keyboard shortcuts and scrolling (ignored while minimised or
+        // while a Win32 popup menu owns keyboard navigation).
         if msg == WM_KEYDOWN
-            && wparam == VK_SPACE
-            && !open.ui.get_hud()
-            && (lparam & (1 << 30)) == 0
-            && GetKeyState(VK_CONTROL) >= 0
-            && GetKeyState(VK_MENU) >= 0
-            && GetKeyState(VK_SHIFT) >= 0
+            && !open.shell.minimized()
+            && IsIconic(hwnd) == 0
+            && !open.menu_open.get()
         {
-            PostMessageW(hwnd, WM_ASKED, Ask::Live as WPARAM, 0);
+            let modifiers = Modifiers {
+                ctrl: GetKeyState(VK_CONTROL) < 0,
+                shift: GetKeyState(VK_SHIFT) < 0,
+                alt: GetKeyState(VK_MENU) < 0,
+                win: GetKeyState(VK_LWIN) < 0 || GetKeyState(VK_RWIN) < 0,
+            };
+            let repeated = (lparam & (1 << 30)) != 0;
+            if let Some(shortcut) =
+                shortcuts::resolve(wparam as u32, modifiers, repeated, open.ui.get_hud())
+            {
+                let scroll = |step: fn(&CompactWindow)| {
+                    // Flush pending Slint ``changed max-scroll`` trackers so
+                    // drawer toggles, resizes, and HUD exits are reflected
+                    // even when ``WM_KEYDOWN`` runs ahead of ``WM_PAINT``.
+                    surface::tick();
+                    let before = open.ui.get_scroll_y();
+                    step(&open.ui);
+                    // Drop hover/tooltip state when cards scroll out from under
+                    // a stationary cursor (without disrupting active capture).
+                    if open.ui.get_scroll_y() != before && GetCapture() != hwnd {
+                        open.shell.send(WindowEvent::PointerExited);
+                    }
+                };
+                match shortcut {
+                    Shortcut::Hide => {
+                        PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                    }
+                    Shortcut::ToggleLive => {
+                        PostMessageW(hwnd, WM_ASKED, Ask::Live as WPARAM, 0);
+                    }
+                    Shortcut::TogglePin => {
+                        PostMessageW(hwnd, WM_ASKED, Ask::Pin as WPARAM, 0);
+                    }
+                    Shortcut::ToggleHud => {
+                        let ask = if open.ui.get_hud() {
+                            Ask::LeaveHud
+                        } else {
+                            Ask::EnterHud
+                        };
+                        PostMessageW(hwnd, WM_ASKED, ask as WPARAM, 0);
+                    }
+                    Shortcut::ToggleTheme => {
+                        PostMessageW(hwnd, WM_ASKED, Ask::Theme as WPARAM, 0);
+                    }
+                    Shortcut::OpenFull => {
+                        PostMessageW(hwnd, WM_ASKED, Ask::Full as WPARAM, 0);
+                    }
+                    Shortcut::OpenSettings => {
+                        PostMessageW(hwnd, WM_ASKED, Ask::Settings as WPARAM, 0);
+                    }
+                    Shortcut::CopyDiagnostics => {
+                        PostMessageW(hwnd, WM_ASKED, Ask::CopyDiagnostics as WPARAM, 0);
+                    }
+                    Shortcut::RecheckServices => {
+                        PostMessageW(hwnd, WM_ASKED, Ask::RecheckServices as WPARAM, 0);
+                    }
+                    Shortcut::ScrollLineUp => scroll(|ui| ui.invoke_scroll_by(-SCROLL_LINE_PX)),
+                    Shortcut::ScrollLineDown => scroll(|ui| ui.invoke_scroll_by(SCROLL_LINE_PX)),
+                    Shortcut::ScrollPageUp => scroll(|ui| ui.invoke_scroll_page(-1)),
+                    Shortcut::ScrollPageDown => scroll(|ui| ui.invoke_scroll_page(1)),
+                    Shortcut::ScrollTop => scroll(|ui| ui.invoke_scroll_to_edge(false)),
+                    Shortcut::ScrollBottom => scroll(|ui| ui.invoke_scroll_to_edge(true)),
+                }
+                return 0;
+            }
+        }
+        // Right-clicking the non-client caption area (the bare compact title
+        // bar or the HUD metrics strip) opens Vigil's own context menu instead
+        // of Windows' default system menu.
+        if msg == WM_NCRBUTTONUP && wparam as u32 == HTCAPTION {
+            open.queue_chrome_menu(shell::point(lparam));
             return 0;
         }
-        let bar = (open.ui.get_bar_height(), open.ui.get_caption_until());
+        // Right-clicking interactive controls in the title bar or HUD strip
+        // opens the chrome context menu; swallow ``WM_RBUTTONDOWN`` in chrome
+        // too so ``Shell`` never acquires body capture for it, and ignore
+        // ``WM_RBUTTONUP`` over chrome while dragging from the body.
+        if msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP {
+            let mut client = RECT::default();
+            let mut pt = shell::point(lparam);
+            if !open.shell.has_capture()
+                && GetClientRect(hwnd, &mut client) != 0
+                && is_chrome_client_click(
+                    pt,
+                    client,
+                    open.ui.get_hud(),
+                    open.ui.get_bar_height(),
+                    open.shell.scale(),
+                )
+            {
+                if msg == WM_RBUTTONUP {
+                    ClientToScreen(hwnd, &mut pt);
+                    open.queue_chrome_menu(pt);
+                }
+                return 0;
+            }
+        }
+        // Keyboard context-menu invocation (``Shift+F10`` or ``VK_APPS`` sends
+        // ``(-1, -1)`` in ``lparam``).
+        if msg == WM_CONTEXTMENU && is_keyboard_context_menu(lparam) {
+            if !open.shell.minimized() && IsIconic(hwnd) == 0 {
+                let scale = open.shell.scale();
+                let mut pt = POINT {
+                    x: (16.0 * scale).round() as i32,
+                    y: (open.ui.get_bar_height() * scale).round() as i32,
+                };
+                ClientToScreen(hwnd, &mut pt);
+                open.queue_chrome_menu(pt);
+            }
+            return 0;
+        }
+        let bar = BarHit {
+            height: open.ui.get_bar_height(),
+            caption_until: open.ui.get_caption_until(),
+            exclude: (!open.ui.get_hud())
+                .then(|| (open.ui.get_status_dot_start(), open.ui.get_status_dot_end())),
+        };
         if let Some(answer) =
             open.shell
                 .handle_with_mode(msg, wparam, lparam, bar, open.ui.get_hud())
@@ -1002,11 +2187,15 @@ unsafe extern "system" fn window_proc(
                             let readings = open.feed.readings.borrow().clone();
                             open.show_readings(&readings);
                         }
+                        if !open.ui.get_hud() {
+                            open.show_server_status();
+                        }
                         open.show_alerts();
                         open.check_services();
                     }
                 } else if open.shell.minimized() {
                     open.feed.demand.set_compact_processes(false);
+                    open.shell.send(WindowEvent::PointerExited);
                 }
                 0
             }
@@ -1026,6 +2215,10 @@ unsafe extern "system" fn window_proc(
                         open.check_services()
                     }
                     PAUSED_TIMER if !open.ui.get_live() => open.take_readings(),
+                    TOAST_TIMER => {
+                        KillTimer(hwnd, TOAST_TIMER);
+                        open.clear_toast();
+                    }
                     _ => {}
                 }
                 0
@@ -1033,6 +2226,11 @@ unsafe extern "system" fn window_proc(
             WM_READINGS => {
                 if open.ui.get_live() {
                     open.take_readings();
+                } else if !open.shell.minimized()
+                    && !open.ui.get_hud()
+                    && open.feed.active_ws.load(Ordering::Acquire) != open.last_ws.get()
+                {
+                    open.show_server_status();
                 }
                 0
             }
@@ -1040,6 +2238,9 @@ unsafe extern "system" fn window_proc(
                 open.checking.set(false);
                 while let Ok(found) = open.checked.try_recv() {
                     view::show_services(&open.ui, &found);
+                }
+                if open.manual_recheck.replace(false) {
+                    open.show_toast("Services updated", false);
                 }
                 0
             }
@@ -1057,6 +2258,12 @@ unsafe extern "system" fn window_proc(
                 open.show_alerts();
                 0
             }
+            WM_SERVER_STATUS => {
+                if !open.shell.minimized() && !open.ui.get_hud() {
+                    open.show_server_status();
+                }
+                0
+            }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
     }
@@ -1065,14 +2272,17 @@ unsafe extern "system" fn window_proc(
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::atomic::Ordering;
     use std::sync::mpsc as std_mpsc;
 
+    use slint::ComponentHandle;
     use tokio::sync::{oneshot, watch};
     use windows_sys::Win32::Foundation::{HWND, POINT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        HTCAPTION, HTCLIENT, HTTOP, IsIconic, IsWindow, SendMessageW, WM_KEYDOWN, WM_LBUTTONDOWN,
-        WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST,
+        HTCAPTION, HTCLIENT, HTTOP, IsIconic, IsWindow, MSG, PM_REMOVE, PeekMessageW, SendMessageW,
+        WM_CLOSE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST,
+        WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER,
     };
 
     use super::super::tests::{snapshot, without_a_graphics_card};
@@ -1183,6 +2393,14 @@ mod tests {
             Ask::Snooze30m,
             Ask::Snooze2h,
             Ask::SnoozeResume,
+            Ask::ServerStatus,
+            Ask::CopyDiagnostics,
+            Ask::RecheckServices,
+            Ask::ChromeMenu,
+            Ask::ProcessMenu,
+            Ask::CopyProcessInfo,
+            Ask::LocateProcess,
+            Ask::OpenTaskManager,
         ] {
             assert_eq!(
                 Ask::from_wparam(ask as usize).map(|a| a as usize),
@@ -1191,6 +2409,209 @@ mod tests {
         }
         assert!(Ask::from_wparam(0).is_none());
         assert!(Ask::from_wparam(99).is_none());
+    }
+
+    #[test]
+    fn every_process_menu_command_round_trips() {
+        use super::ProcessMenuCmd;
+        for cmd in [
+            ProcessMenuCmd::CopyName,
+            ProcessMenuCmd::CopyPid,
+            ProcessMenuCmd::CopyNameAndPid,
+            ProcessMenuCmd::OpenFileLocation,
+            ProcessMenuCmd::OpenTaskManager,
+        ] {
+            assert_eq!(ProcessMenuCmd::from_id(cmd as u32), Some(cmd));
+        }
+        assert_eq!(ProcessMenuCmd::from_id(0), None);
+        assert_eq!(ProcessMenuCmd::from_id(99), None);
+    }
+
+    #[test]
+    fn process_helpers_query_own_image_and_format_safely() {
+        use super::{
+            ConfigProcessSort, UiProcessSort, candidate_pids_for, config_to_ui_sort,
+            escape_menu_label, format_process_copy, normalise_win32_path, process_image_path,
+            truncate_label, ui_to_config_sort,
+        };
+
+        // Process sort converts losslessly between config and Slint enums.
+        for (cfg_sort, ui_sort) in [
+            (ConfigProcessSort::Cpu, UiProcessSort::Cpu),
+            (ConfigProcessSort::Gpu, UiProcessSort::Gpu),
+            (ConfigProcessSort::Memory, UiProcessSort::Memory),
+        ] {
+            assert_eq!(config_to_ui_sort(cfg_sort), ui_sort);
+            assert_eq!(ui_to_config_sort(ui_sort), cfg_sort);
+        }
+
+        // Current test binary's PID resolves via ``PROCESS_QUERY_LIMITED_INFORMATION``.
+        let own_pid = std::process::id();
+        let resolved = process_image_path(&[0, u32::MAX, own_pid])
+            .expect("own test process executable path should resolve");
+        assert!(resolved.is_absolute());
+        assert!(resolved.is_file());
+
+        // ``open_file_location`` rejects relative or non-existent paths safely.
+        assert_eq!(
+            super::open_file_location(std::path::Path::new("relative.exe")),
+            Err("Couldn't locate executable.".into())
+        );
+        assert_eq!(
+            super::open_file_location(std::path::Path::new(r"C:\__vigil_nonexistent__\app.exe")),
+            Err("Couldn't locate executable.".into())
+        );
+
+        // Extended-length and UNC path prefixes strip cleanly.
+        assert_eq!(
+            normalise_win32_path(r"\\?\C:\Windows\System32\Taskmgr.exe"),
+            Some(std::path::PathBuf::from(r"C:\Windows\System32\Taskmgr.exe"))
+        );
+        assert_eq!(
+            normalise_win32_path(r"\\?\UNC\server\share\app.exe"),
+            Some(std::path::PathBuf::from(r"\\server\share\app.exe"))
+        );
+        assert_eq!(normalise_win32_path("   "), None);
+
+        // Menu escaping doubles ampersands and strips control / tab characters.
+        assert_eq!(escape_menu_label("a&b\tc\nd"), "a&&b c d");
+        assert_eq!(truncate_label("short", 10), "short");
+        assert_eq!(truncate_label("abcdefghijk", 6), "abcde…");
+
+        // Copy formatting handles every combination cleanly.
+        let (text, toast) = format_process_copy("chrome.exe", 4096).expect("both");
+        assert_eq!(text, "chrome.exe (PID 4096)");
+        assert_eq!(toast, "Copied chrome.exe (PID 4096)");
+        assert_eq!(
+            format_process_copy("chrome.exe", 0),
+            Some(("chrome.exe".into(), "Copied chrome.exe".into()))
+        );
+        assert_eq!(
+            format_process_copy("", 4096),
+            Some(("PID 4096".into(), "Copied PID 4096".into()))
+        );
+        assert_eq!(format_process_copy("  ", 0), None);
+
+        // Candidate PID resolution orders clicked PID first and falls back to ``member_pids``.
+        let mut s = snapshot(0);
+        s.processes_by_cpu[0].pid = 2000;
+        s.processes_by_cpu[0].member_pids = vec![2000, 1000, 3000];
+        s.processes_by_cpu[1].pid = 9999;
+        s.processes_by_cpu[1].member_pids = vec![9999, 8888];
+        let by_name = candidate_pids_for(&s, Some(&s.processes_by_cpu[0].name), 9999);
+        // When a process name is given, a recycled PID on another process does
+        // not pull in the other process's ``member_pids``.
+        assert_eq!(by_name, vec![9999, 2000, 1000, 3000]);
+        let by_pid = candidate_pids_for(&s, None, 2000);
+        assert_eq!(by_pid, vec![2000, 1000, 3000]);
+    }
+
+    #[test]
+    fn every_chrome_menu_command_round_trips() {
+        use super::{
+            ChromeMenuCmd, can_open_browser, is_chrome_client_click, is_keyboard_context_menu,
+        };
+        use crate::supervisor::Status;
+        use windows_sys::Win32::Foundation::RECT;
+
+        for cmd in [
+            ChromeMenuCmd::TogglePin,
+            ChromeMenuCmd::ToggleHud,
+            ChromeMenuCmd::ToggleClickThrough,
+            ChromeMenuCmd::ToggleHudTemps,
+            ChromeMenuCmd::ToggleHudNet,
+            ChromeMenuCmd::ToggleHudDisk,
+            ChromeMenuCmd::ToggleLive,
+            ChromeMenuCmd::RecheckServices,
+            ChromeMenuCmd::ToggleTheme,
+            ChromeMenuCmd::CopyDiagnostics,
+            ChromeMenuCmd::OpenFull,
+            ChromeMenuCmd::OpenBrowser,
+            ChromeMenuCmd::OpenSettings,
+            ChromeMenuCmd::HideToTray,
+        ] {
+            assert_eq!(ChromeMenuCmd::from_id(cmd as u32), Some(cmd));
+        }
+        assert_eq!(ChromeMenuCmd::from_id(0), None);
+        assert_eq!(ChromeMenuCmd::from_id(99), None);
+
+        // ``can_open_browser`` requires serving AND a valid HTTP(S) URL.
+        assert!(can_open_browser(&Status {
+            serving: true,
+            url: Some("http://127.0.0.1:4500".into()),
+            ..Status::default()
+        }));
+        assert!(!can_open_browser(&Status {
+            serving: true,
+            url: None,
+            ..Status::default()
+        }));
+        assert!(!can_open_browser(&Status {
+            serving: true,
+            url: Some("file:///C:/Windows".into()),
+            ..Status::default()
+        }));
+        assert!(!can_open_browser(&Status {
+            serving: false,
+            url: Some("http://127.0.0.1:4500".into()),
+            ..Status::default()
+        }));
+
+        // ``is_chrome_client_click`` enforces client bounds and bar height at HiDPI.
+        let rect = RECT {
+            left: 0,
+            top: 0,
+            right: 630,
+            bottom: 900,
+        };
+        assert!(is_chrome_client_click(
+            POINT { x: 100, y: 20 },
+            rect,
+            false,
+            33.0,
+            1.5
+        ));
+        assert!(!is_chrome_client_click(
+            POINT { x: 100, y: 60 },
+            rect,
+            false,
+            33.0,
+            1.5
+        ));
+        assert!(is_chrome_client_click(
+            POINT { x: 100, y: 40 },
+            rect,
+            true,
+            36.0,
+            1.5
+        ));
+        assert!(!is_chrome_client_click(
+            POINT { x: -1, y: 10 },
+            rect,
+            true,
+            36.0,
+            1.5
+        ));
+        assert!(!is_chrome_client_click(
+            POINT { x: 630, y: 10 },
+            rect,
+            true,
+            36.0,
+            1.5
+        ));
+        assert!(!is_chrome_client_click(
+            POINT { x: 100, y: -5 },
+            rect,
+            false,
+            33.0,
+            1.0
+        ));
+
+        // ``is_keyboard_context_menu`` handles both sign- and zero-extended (-1, -1).
+        assert!(is_keyboard_context_menu(-1isize));
+        assert!(is_keyboard_context_menu(0xFFFF_FFFF_u32 as isize));
+        assert!(is_keyboard_context_menu(lparam(-1.0, -1.0)));
+        assert!(!is_keyboard_context_menu(lparam(120.0, 240.0)));
     }
 
     /// The picture as it stands, brought up to date first.
@@ -1222,6 +2643,13 @@ mod tests {
             });
         });
         let (readings, _) = watch::channel(Arc::new(snapshot(0)));
+        let (status_tx, status_rx) = watch::channel(crate::supervisor::Status {
+            serving: true,
+            listen: Some("127.0.0.1:4500".into()),
+            url: Some("http://127.0.0.1:4500".into()),
+            ..Default::default()
+        });
+        let active_ws = Arc::new(std::sync::atomic::AtomicUsize::new(2));
         let feed = Feed {
             readings: readings.subscribe(),
             history: Arc::new(crate::history::HistoryStore::default()),
@@ -1235,11 +2663,26 @@ mod tests {
             )),
             updater: crate::updater::UpdateManager::for_tests(),
             demand: Arc::new(crate::sampler::SamplerDemand::new()),
+            status: status_rx,
+            active_ws: active_ws.clone(),
+            stats: Arc::new(crate::sampler::SamplerStats::default()),
             runtime: handle_rx.recv().expect("the runtime's handle"),
         };
+        let diag = feed.diagnostics_markdown();
+        assert!(diag.contains("# Vigil Diagnostics Report"));
+        assert!(diag.contains("Windows 11 Pro"));
 
-        let look = WindowLook::default();
+        let look = WindowLook {
+            process_sort: super::ConfigProcessSort::Memory,
+            ..WindowLook::default()
+        };
         let open = raise(&feed, look, None).expect("the window opens");
+        assert_eq!(open.ui.get_process_sort(), super::UiProcessSort::Memory);
+        assert_eq!(
+            super::current_look(&open.ui).process_sort,
+            super::ConfigProcessSort::Memory
+        );
+        open.ui.set_process_sort(super::UiProcessSort::Cpu);
         let hwnd = open.shell.hwnd;
         let scale = open.shell.scale();
         drop(open);
@@ -1273,30 +2716,316 @@ mod tests {
             }
         };
         assert_eq!(part(60.0, 16.0), HTCAPTION);
+        assert_eq!(part(44.0, 16.0), HTCLIENT);
+        assert_eq!(part(44.0, 1.0), HTTOP);
         assert_eq!(part(layout_width - 20.0, 16.0), HTCLIENT);
         assert_eq!(part(100.0, 200.0), HTCLIENT);
         assert_eq!(part(100.0, 1.0), HTTOP);
 
-        // New readings arrive from the other thread and change the picture.
-        readings.send_replace(Arc::new(snapshot(7)));
+        // Initial server status reflects serving + connected WebSocket count,
+        // and updates via ``WM_SERVER_STATUS`` when the supervisor stops or fails.
+        assert_eq!(super::open().expect("still open").ui.get_server_state(), 1);
         assert!(
-            pump(|| picture(hwnd) != first),
-            "new readings were never shown"
+            super::open()
+                .expect("still open")
+                .ui
+                .get_server_tip()
+                .as_str()
+                .contains("2 connected")
+        );
+        status_tx.send_replace(crate::supervisor::Status {
+            serving: false,
+            error: Some("port in use".into()),
+            ..Default::default()
+        });
+        assert!(
+            pump(|| super::open().expect("still open").ui.get_server_state() == 2),
+            "WM_SERVER_STATUS did not propagate server error state"
+        );
+        status_tx.send_replace(crate::supervisor::Status {
+            serving: true,
+            listen: Some("127.0.0.1:4500".into()),
+            url: Some("http://127.0.0.1:4500".into()),
+            ..Default::default()
+        });
+        assert!(
+            pump(|| super::open().expect("still open").ui.get_server_state() == 1),
+            "WM_SERVER_STATUS did not restore serving state"
         );
 
-        // Spacebar pauses live updates, and a second Spacebar resumes them.
+        // New readings arrive from the other thread, change the picture, and
+        // pick up connected WebSocket count changes while live.
+        active_ws.store(5, Ordering::Release);
+        readings.send_replace(Arc::new(snapshot(7)));
+        assert!(
+            pump(|| picture(hwnd) != first
+                && super::open()
+                    .expect("still open")
+                    .ui
+                    .get_server_tip()
+                    .as_str()
+                    .contains("5 connected")),
+            "new readings or live active_ws update were never shown"
+        );
+
+        // Spacebar pauses live updates (ignoring auto-repeat), ``active_ws``
+        // still updates on readings, and a second Spacebar resumes live updates.
         // SAFETY: message to this thread's own window.
-        unsafe { SendMessageW(hwnd, WM_KEYDOWN, super::VK_SPACE, 0) };
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_KEYDOWN,
+                super::shortcuts::VK_SPACE as WPARAM,
+                1 << 30,
+            )
+        };
+        // SAFETY: ``MSG`` is a plain Win32 POD struct; ``PeekMessageW`` checks
+        // only ``WM_ASKED`` on this thread's own window queue.
+        let repeated_space_asked = unsafe {
+            let mut msg: MSG = std::mem::zeroed();
+            PeekMessageW(&mut msg, hwnd, super::WM_ASKED, super::WM_ASKED, PM_REMOVE)
+        };
+        assert_eq!(
+            repeated_space_asked, 0,
+            "repeated Spacebar should not queue WM_ASKED"
+        );
+        assert!(
+            super::open().expect("still open").ui.get_live(),
+            "repeated Spacebar should not pause live updates"
+        );
+        // SAFETY: message to this thread's own window.
+        unsafe { SendMessageW(hwnd, WM_KEYDOWN, super::shortcuts::VK_SPACE as WPARAM, 0) };
         assert!(
             pump(|| !super::open().expect("still open").ui.get_live()),
             "Spacebar did not pause live updates"
         );
+        active_ws.store(7, Ordering::Release);
+        readings.send_replace(Arc::new(snapshot(8)));
+        assert!(
+            pump(|| super::open()
+                .expect("still open")
+                .ui
+                .get_server_tip()
+                .as_str()
+                .contains("7 connected")),
+            "paused active_ws update was not reflected"
+        );
         // SAFETY: message to this thread's own window.
-        unsafe { SendMessageW(hwnd, WM_KEYDOWN, super::VK_SPACE, 0) };
+        unsafe { SendMessageW(hwnd, WM_KEYDOWN, super::shortcuts::VK_SPACE as WPARAM, 0) };
         assert!(
             pump(|| super::open().expect("still open").ui.get_live()),
             "Spacebar did not resume live updates"
         );
+
+        // Keyboard scrolling via ``WM_KEYDOWN`` works immediately after
+        // expanding content (without an intermediate ``WM_PAINT``), supports
+        // Up/Down/PageUp/PageDown/Home/End and auto-repeat, and is ignored
+        // while a popup menu is active.
+        let before_overflow = picture(hwnd);
+        readings.send_replace(Arc::new(super::super::tests::with_more_disks(9)));
+        assert!(
+            pump(|| picture(hwnd) != before_overflow),
+            "multi-disk readings were not painted"
+        );
+        {
+            let current = super::open().expect("still open");
+            current.ui.set_processes_all(true);
+            assert_eq!(current.ui.get_scroll_y(), 0.0);
+        }
+        // SAFETY: message to this thread's own window.
+        unsafe { SendMessageW(hwnd, WM_KEYDOWN, super::shortcuts::VK_DOWN as WPARAM, 0) };
+        let after_down = super::open().expect("still open").ui.get_scroll_y();
+        assert!(after_down < 0.0, "Down arrow did not scroll: {after_down}");
+        // Repeated ``VK_DOWN`` continues scrolling.
+        // SAFETY: message to this thread's own window.
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_KEYDOWN,
+                super::shortcuts::VK_DOWN as WPARAM,
+                1 << 30,
+            )
+        };
+        let after_repeat = super::open().expect("still open").ui.get_scroll_y();
+        assert!(
+            after_repeat < after_down,
+            "repeated Down arrow did not keep scrolling: {after_repeat} vs {after_down}"
+        );
+        // ``VK_UP`` scrolls back upward.
+        // SAFETY: message to this thread's own window.
+        unsafe { SendMessageW(hwnd, WM_KEYDOWN, super::shortcuts::VK_UP as WPARAM, 0) };
+        let after_up = super::open().expect("still open").ui.get_scroll_y();
+        assert!(
+            after_up > after_repeat,
+            "Up arrow did not scroll back up: {after_up} vs {after_repeat}"
+        );
+        // ``VK_NEXT`` (PageDown) and ``VK_PRIOR`` (PageUp) jump by viewport page.
+        // SAFETY: message to this thread's own window.
+        unsafe { SendMessageW(hwnd, WM_KEYDOWN, super::shortcuts::VK_NEXT as WPARAM, 0) };
+        let after_pgdn = super::open().expect("still open").ui.get_scroll_y();
+        assert!(
+            after_pgdn < after_up,
+            "PageDown did not scroll: {after_pgdn} vs {after_up}"
+        );
+        // SAFETY: message to this thread's own window.
+        unsafe { SendMessageW(hwnd, WM_KEYDOWN, super::shortcuts::VK_PRIOR as WPARAM, 0) };
+        assert_eq!(super::open().expect("still open").ui.get_scroll_y(), 0.0);
+        // ``VK_END`` reaches bottom and ``VK_HOME`` returns to top.
+        // SAFETY: message to this thread's own window.
+        unsafe { SendMessageW(hwnd, WM_KEYDOWN, super::shortcuts::VK_END as WPARAM, 0) };
+        let after_end = super::open().expect("still open").ui.get_scroll_y();
+        assert!(
+            after_end <= after_pgdn,
+            "End did not reach bottom: {after_end} vs {after_pgdn}"
+        );
+        // While ``menu_open`` is set, keyboard shortcuts are ignored.
+        super::open().expect("still open").menu_open.set(true);
+        // SAFETY: message to this thread's own window.
+        unsafe { SendMessageW(hwnd, WM_KEYDOWN, super::shortcuts::VK_HOME as WPARAM, 0) };
+        assert_eq!(
+            super::open().expect("still open").ui.get_scroll_y(),
+            after_end
+        );
+        super::open().expect("still open").menu_open.set(false);
+        // SAFETY: message to this thread's own window.
+        unsafe { SendMessageW(hwnd, WM_KEYDOWN, super::shortcuts::VK_HOME as WPARAM, 0) };
+        assert_eq!(super::open().expect("still open").ui.get_scroll_y(), 0.0);
+        // ``VK_ESCAPE`` queues ``WM_CLOSE`` (popped without invoking ``close``
+        // so the test never writes ``window.json``).
+        // SAFETY: message to this thread's own window.
+        unsafe { SendMessageW(hwnd, WM_KEYDOWN, super::shortcuts::VK_ESCAPE as WPARAM, 0) };
+        // SAFETY: ``MSG`` is a plain Win32 POD struct; ``PeekMessageW`` drains
+        // only ``WM_CLOSE`` from this thread's own window queue.
+        let got_close = unsafe {
+            let mut close_msg: MSG = std::mem::zeroed();
+            PeekMessageW(&mut close_msg, hwnd, WM_CLOSE, WM_CLOSE, PM_REMOVE)
+        };
+        assert_ne!(got_close, 0, "Esc did not post WM_CLOSE");
+        {
+            let current = super::open().expect("still open");
+            current.ui.set_processes_all(false);
+            let _ = current.shell.picture();
+        }
+
+        // Transient toasts set text/error state and clear on ``TOAST_TIMER``.
+        {
+            let current = super::open().expect("still open");
+            current.show_toast("Diagnostics copied", false);
+            assert_eq!(current.ui.get_toast_text().as_str(), "Diagnostics copied");
+            assert!(!current.ui.get_toast_error());
+            current.show_toast("Clipboard busy", true);
+            assert_eq!(current.ui.get_toast_text().as_str(), "Clipboard busy");
+            assert!(current.ui.get_toast_error());
+        }
+        // SAFETY: message to this thread's own window.
+        unsafe { SendMessageW(hwnd, WM_TIMER, super::TOAST_TIMER, 0) };
+        {
+            let current = super::open().expect("still open");
+            assert!(current.ui.get_toast_text().is_empty());
+            assert!(!current.ui.get_toast_error());
+        }
+
+        // Pin and theme helpers drive UI and Win32 chrome cleanly without
+        // rewriting ``window.json`` during tests.
+        {
+            let current = super::open().expect("still open");
+            assert!(!current.ui.get_pinned());
+            current.apply_pin(true, false);
+            assert!(current.ui.get_pinned());
+            current.apply_pin(false, false);
+            assert!(!current.ui.get_pinned());
+
+            let dark_before = current.ui.global::<crate::native::ui::Theme>().get_dark();
+            current.apply_theme(!dark_before, false);
+            assert_ne!(
+                current.ui.global::<crate::native::ui::Theme>().get_dark(),
+                dark_before
+            );
+            current.apply_theme(dark_before, false);
+            assert_eq!(
+                current.ui.global::<crate::native::ui::Theme>().get_dark(),
+                dark_before
+            );
+
+            // Re-entrancy guard ignores queued or direct ``show_chrome_menu``
+            // and ``show_process_menu`` while a menu loop is already active.
+            current.menu_open.set(true);
+            current.queue_chrome_menu(POINT { x: 20, y: 20 });
+            assert!(current.menu_at.get().is_none());
+            current.show_chrome_menu();
+            *current.process_target.borrow_mut() = Some(super::ProcessTarget {
+                raw_name: "chrome".into(),
+                pid: 4096,
+                menu_at: Some(POINT { x: 40, y: 40 }),
+            });
+            current.show_process_menu();
+            assert!(current.process_target.borrow().is_none());
+            current.menu_open.set(false);
+
+            // ``Ask::LocateProcess`` with an unavailable PID displays an error
+            // toast without launching Explorer.
+            *current.process_target.borrow_mut() = Some(super::ProcessTarget {
+                raw_name: String::new(),
+                pid: 0,
+                menu_at: None,
+            });
+            current.asked(Ask::LocateProcess);
+            assert_eq!(
+                current.ui.get_toast_text().as_str(),
+                "Couldn't locate executable."
+            );
+            assert!(current.ui.get_toast_error());
+
+            // ``Ask::RecheckServices`` deduplicates while a sweep is running
+            // and confirms completion on ``WM_SERVICES``.
+            current.checking.set(true);
+            current.asked(Ask::RecheckServices);
+            assert_eq!(
+                current.ui.get_toast_text().as_str(),
+                "Service check in progress…"
+            );
+            current.manual_recheck.set(true);
+        }
+        // Right-clicking in chrome swallows ``WM_RBUTTONDOWN`` without
+        // acquiring body capture; dragging a right-press from the body onto
+        // chrome releases capture cleanly without queueing ``Ask::ChromeMenu``.
+        let chrome_pt = lparam(44.0 * scale, 16.0 * scale);
+        let body_pt = lparam(100.0 * scale, 120.0 * scale);
+        // SAFETY: message to this thread's own window.
+        unsafe { SendMessageW(hwnd, WM_RBUTTONDOWN, 2, chrome_pt) };
+        assert!(
+            !super::open().expect("still open").shell.has_capture(),
+            "chrome WM_RBUTTONDOWN should not acquire body capture"
+        );
+        // SAFETY: message to this thread's own window.
+        unsafe { SendMessageW(hwnd, WM_RBUTTONDOWN, 2, body_pt) };
+        assert!(
+            super::open().expect("still open").shell.has_capture(),
+            "body WM_RBUTTONDOWN should acquire capture"
+        );
+        // SAFETY: message to this thread's own window.
+        unsafe { SendMessageW(hwnd, WM_RBUTTONUP, 0, chrome_pt) };
+        assert!(
+            !super::open().expect("still open").shell.has_capture(),
+            "body-to-chrome WM_RBUTTONUP should release capture"
+        );
+        // SAFETY: ``MSG`` is a plain Win32 POD struct; ``PeekMessageW`` checks
+        // only ``WM_ASKED`` on this thread's own window queue.
+        let spurious_chrome_menu = unsafe {
+            let mut msg: MSG = std::mem::zeroed();
+            PeekMessageW(&mut msg, hwnd, super::WM_ASKED, super::WM_ASKED, PM_REMOVE)
+        };
+        assert_eq!(
+            spurious_chrome_menu, 0,
+            "releasing a body right-drag over chrome should not queue Ask::ChromeMenu"
+        );
+        // SAFETY: message to this thread's own window.
+        unsafe { SendMessageW(hwnd, super::WM_SERVICES, 0, 0) };
+        {
+            let current = super::open().expect("still open");
+            assert!(!current.checking.get());
+            assert_eq!(current.ui.get_toast_text().as_str(), "Services updated");
+        }
 
         // Snoozing alerts on the shared engine propagates via WM_ALERTS.
         feed.alerts.snooze(std::time::Duration::from_secs(30 * 60));
@@ -1358,6 +3087,36 @@ mod tests {
         assert_eq!(hud_part(120.0, 18.0), HTCAPTION);
         assert_eq!(hud_part(120.0, 1.0), HTCAPTION);
         assert_eq!(hud_part(hud_layout_w - 16.0, 18.0), HTCLIENT);
+
+        // Compact-only keys (``Space`` and ``Down``) are ignored in HUD mode.
+        // SAFETY: messages to this thread's own window.
+        unsafe {
+            SendMessageW(
+                hud_hwnd,
+                WM_KEYDOWN,
+                super::shortcuts::VK_SPACE as WPARAM,
+                0,
+            );
+            SendMessageW(hud_hwnd, WM_KEYDOWN, super::shortcuts::VK_DOWN as WPARAM, 0);
+        }
+        // SAFETY: ``MSG`` is a plain Win32 POD struct; ``PeekMessageW`` checks
+        // only ``WM_ASKED`` on this thread's own window queue.
+        let hud_space_asked = unsafe {
+            let mut msg: MSG = std::mem::zeroed();
+            PeekMessageW(
+                &mut msg,
+                hud_hwnd,
+                super::WM_ASKED,
+                super::WM_ASKED,
+                PM_REMOVE,
+            )
+        };
+        assert_eq!(hud_space_asked, 0, "HUD Spacebar should not queue WM_ASKED");
+        assert!(super::open().expect("HUD still open").ui.get_live());
+        assert_eq!(
+            super::open().expect("HUD still open").ui.get_scroll_y(),
+            0.0
+        );
 
         // Enabling Disk I/O alongside Network I/O live-widens the HUD strip so
         // both segments fit cleanly, and disabling it trims back to default.

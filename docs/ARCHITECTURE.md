@@ -58,12 +58,14 @@ src/
 │                        optional api_token; MIN_/MAX_PROBE_TIMEOUT;
 │                        window.json (private port, Compact/HUD/Full/Settings places,
 │                        theme, live, always-on-top pin, HUD mode, click-through & strip item
-│                        toggles, expanded panel states, tray meter, hotkey, and updater prefs)
+│                        toggles, expanded panel states, process sort order, tray meter,
+│                        hotkey, and updater prefs)
 ├── desktop.rs           Windows desktop & tray helpers: global hotkey parser, HKCU Run
 │                        startup registry helper, live tray tooltip formatter, 8-step
 │                        quantised CPU/RAM tray meter icon & alert badge renderer
 ├── diagnostics.rs       privacy-safe Markdown diagnostics summary builder (used by native
-│                        Settings → About → Copy Markdown; redacts tokens/webhooks)
+│                        Settings → About → Copy Markdown and compact window diagnostics
+│                        copy; redacts tokens/webhooks)
 ├── log.rs               tracing: stdout, app.log (4 MiB cap; written only while logging
 │                        is on) and the last 2000 lines in memory; level and on/off
 │                        changed at run time; colour decisions
@@ -98,11 +100,15 @@ src/
 │                        mouse, keyboard, hit testing, Slint's clock)
 ├── compact/             the Vigil window: a compact dashboard
 │   ├── mod.rs           which parts build where; what the tray calls
-│   ├── view.rs          words the readings and alerts; keeps the sparklines' last 60 readings
+│   ├── view.rs          words the readings, server status, alerts and process drill-down
+│   │                    metadata; keeps the sparklines' last 60 readings
 │   ├── spark.rs         the sparklines' curves and the tint under them
-│   ├── host.rs          Windows: the window, fed from the sampler, updates and alerts (Feed);
-│   │                    title-bar Live/Pause freeze toggle (Space shortcut), Alerts drawer &
-│   │                    quick snooze (show_alerts), and which service links open (link_to_open)
+│   ├── shortcuts.rs     platform-neutral keyboard shortcut and scroll-key resolver
+│   ├── host.rs          Windows: the window, fed from the sampler, server status, updates
+│   │                    and alerts (Feed); title-bar Live/Pause toggle, status dot, hover
+│   │                    tooltips, transient toasts, Win32 chrome & read-only process
+│   │                    context menus, keyboard shortcuts/scrolling, diagnostics copy,
+│   │                    Alerts drawer & quick snooze (show_alerts), and link validation
 │   └── tests.rs         draws the window into a picture on every platform
 ├── settings/            the Settings window
 │   ├── mod.rs           which parts build where; what the tray calls
@@ -878,13 +884,27 @@ renderer, with no WebView2, no GPU and no windowing library.
   balloon (`NIN_BALLOONUSERCLICK`) invokes `compact::show_alerts`, which
   opens or restores the compact window, exits HUD mode if active, and
   expands the Alerts drawer.
+  A fourth watch forwarder relays public server `Status` changes
+  (`WM_SERVER_STATUS`) to drive a quiet 7 px status dot in `TitleBar`
+  beside the Vigil mark (green while serving, muted grey when stopped, red
+  on error; kept interactive via `bar::part_at_excluding` while the
+  surrounding bar drags). Its hover tooltip includes the listen address and
+  live WebSocket count (`active_ws`, also updated when readings arrive even
+  while paused), and clicking it opens the public dashboard in the default
+  browser when serving (after `link_to_open` validation) or Settings
+  otherwise. Transient feedback toasts (`toast-text` / `toast-error`,
+  auto-cleared by a one-shot `TOAST_TIMER` after 2.5 s) confirm actions such
+  as copying diagnostics, copying process info, or rechecking services in
+  both compact and HUD modes.
   Service checks run on the runtime thread through the shared
   `Arc<ProbeRunner>` (15 s TTL single-flight cache, reading the settings file
   on the blocking pool), at once on opening and then every 30 seconds, and
   come back over a channel and `WM_SERVICES`. The layout's buttons post
   `WM_ASKED` with an `Ask` (minimise, full dashboard, Settings, live/pause
-  toggle, Alerts drawer toggle, quick alert snooze/resume, a link, the
-  theme) rather than acting at once, because a press arrives while Slint is
+  toggle, Alerts drawer toggle, quick alert snooze/resume, server status,
+  diagnostics copy, manual service recheck, context menus, process copy/locate,
+  Task Manager launch, a link, the theme, or persisting look/sort state)
+  rather than acting at once, because a press arrives while Slint is
   handling the mouse. Only `http://` and `https://` service rows are
   clickable (rows for `tcp://` checks carry a `TCP` badge and ignore clicks);
   a pressed link opens in the default browser only if it passes
@@ -900,12 +920,49 @@ renderer, with no WebView2, no GPU and no windowing library.
   `disk`. Rows are changed where they stand; only a different number of
   disks builds the cards again.
 - **Top processes** are sorted by CPU, GPU or memory from the column
-  headings. The GPU column shows whenever a process in `processes` or
-  `processes_by_cpu` carries a GPU share, but its heading is a sort
+  headings, with the chosen order persisted in `window.json` (`process_sort`,
+  omitted when `cpu`). The GPU column shows whenever a process in `processes`
+  or `processes_by_cpu` carries a GPU share, but its heading is a sort
   heading only while the snapshot's `processes_by_gpu` is not empty;
   without that list it is plain text (`SortHeading`'s `enabled`) that
   doesn't light up or take a press, as on the web page. A GPU order
   chosen earlier falls back to CPU while the list is missing.
+  Left-clicking any process row toggles an inline detail drawer (keyed by
+  collector `raw-name` so expansion follows the process across 5-second
+  rescans) showing PID, username, grouped instance count, up to five
+  in-memory `member_pids` (kept on `Process` / `ProcessCpu` with
+  `#[serde(skip)]` so HTTP and WebSocket JSON stays unchanged), and
+  read-only **Copy**, **Locate**, and **Task Mgr** action pills.
+  Right-clicking a process row (or its expanded drawer) opens a native Win32
+  `TrackPopupMenu` with strictly read-only inspection actions: *Copy name*,
+  *Copy PID*, *Copy name & PID*, *Open file location* (querying
+  `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` +
+  `QueryFullProcessImageNameW` with fallback across `member_pids` and
+  selecting the `.exe` in Explorer via `ILCreateFromPathW` +
+  `SHOpenFolderAndSelectItems`, greyed out when unreadable), and *Open Task
+  Manager* (`GetSystemDirectoryW` → `Taskmgr.exe` via `ShellExecuteW`).
+- **Hover tooltips, chrome context menus, shortcuts and scrollbar.**
+  Every icon-only button in `TitleBar` and `HudBar` exposes a pure reactive
+  hover tooltip (integer-pixel snapped, clamped inside window margins, and
+  taking priority over active toasts in `HudBar`; `HudBar` also shows an
+  amber paused dot and border tint while paused). Right-clicking the
+  compact title bar or HUD strip (`WM_NCRBUTTONUP` on `HTCAPTION`,
+  `WM_RBUTTONUP` on chrome controls, or keyboard `Shift+F10` / `VK_APPS`
+  `WM_CONTEXTMENU`) opens a native Win32 `TrackPopupMenu` for Pin, HUD mode,
+  Click-through HUD, HUD segment toggles (top-level in HUD, submenu in
+  compact), Pause/Resume, Recheck services, Dark theme, Copy diagnostics
+  (reusing `diagnostics::build_markdown`), Full dashboard, Open in browser
+  (greyed when not serving), Settings, and Hide to tray. Both popup menus
+  guard against re-entrancy (`menu_open`), release all `RefCell` borrows
+  before `TrackPopupMenu`, and re-check window liveness before acting.
+  [shortcuts.rs](../src/compact/shortcuts.rs) maps `WM_KEYDOWN` to native
+  shortcuts (`Esc`, `P`, `H`, `T`, `F`, `Ctrl+,`, `Ctrl+Shift+C` in both
+  modes; `Space`, `R`, `Up`, `Down`, `PageUp`, `PageDown`, `Home`, `End` in
+  compact card view), flushing `surface::tick()` before keyboard scrolls and
+  clearing stale hover state when content scrolls out from under a
+  stationary cursor. When cards overflow vertically, the 8 px right page
+  margin hosts an interactive draggable scrollbar supporting thumb drag and
+  track click-to-jump with automatic clamping when content shrinks.
 - **Sparklines.** `view.rs` keeps the last 60 values of each series. The
   layout draws a sparkline through two `pure` callbacks, `Charts.line` (an
   SVG path from `spark::line`) and `Charts.tint` (the picture under it from
@@ -966,10 +1023,10 @@ renderer, with no WebView2, no GPU and no windowing library.
   compact window’s title bar uses the mark and controls (including the
   Live/Pause toggle pill), and the Settings
   title bar reads **Settings**. On `WM_SETCURSOR`, the compact window shows
-  the pointing hand over the Alerts banner header and quick mute/resume
-  pills, expandable CPU and Network cards, the update banner,
-  service links, the Services header, "View all", and enabled process sort
-  headings. The expandable CPU per-core grid and per-interface network list
+  the pointing hand over the title-bar server status dot, the Alerts banner
+  header and quick mute/resume pills, expandable CPU and Network cards, the
+  update banner, service links, the Services header, "View all", enabled
+  process sort headings, process rows, and inline process action pills. The expandable CPU per-core grid and per-interface network list
   skip model updates while collapsed (populating immediately from the cached
   snapshot when clicked open). While minimised, restoring catches up
   with the latest reading only when live or when the 30 s static timer
@@ -981,9 +1038,10 @@ renderer, with no WebView2, no GPU and no windowing library.
   the graphics card, which is Vigil's own (the same outline is in the web
   dashboard). The Windows mark and the Vigil logo are Vigil's own paths.
 - **Theme and live.** The moon in the bar switches the theme
-  (`Host.set-dark`): it is saved at once, then `Ask::Theme` tells the
-  full dashboard's page (`window::set_theme`, a
-  `vigil:theme` event) and Settings (`settings::theme_changed`). When the
+  (`Host.set-dark` → `Ask::Theme` → `apply_theme`), which updates the Slint
+  theme, saves `window.json`, refreshes DWM window chrome, and tells the
+  full dashboard's page (`window::set_theme`, a `vigil:theme` event) and
+  Settings (`settings::theme_changed`). When the
   page's own switch is used, `compact::theme_changed` makes this window and
   Settings follow, and saves it even while this window is closed. The
   compact title bar also exposes a clickable Live/Pause freeze toggle
@@ -1222,6 +1280,7 @@ can't read counts as empty.
 | `net_interfaces_open` | `true` while the compact window's Network card interface list is expanded (written only while true) |
 | `services_open` | `true` while the compact window's Services panel is expanded (written only while true) |
 | `processes_all` | `true` while the compact window's Top Processes panel is expanded to View all (written only while true) |
+| `process_sort` | `"gpu"` or `"memory"` for Top Processes sort order (omitted when `"cpu"`, unknown values fall back to CPU) |
 | `tray_meter` | `true` when the opt-in 8-step CPU/RAM tray meter icon is enabled (written only while true) |
 | `hotkey` | canonical global show/hide hotkey chord such as `"Ctrl+Shift+V"` (omitted when empty) |
 | `no_update_check` | `true` when automatic startup GitHub Releases checks are turned off (written only while true) |
@@ -1299,17 +1358,17 @@ collector.
 | Where | Runs on | Covers |
 |---|---|---|
 | `compact/tests.rs`, `settings/tests.rs` | every platform | draw the windows without a screen and check pixels; Settings' also type and press. `VIGIL_PREVIEW_DIR` saves the pictures |
-| `compact/view.rs`, `compact/spark.rs`, `desktop.rs`, `settings/form.rs`, `settings/log.rs`, `native/{surface,bar,keys,clipboard}.rs`, `ico.rs` | every platform | the wording, compact HUD rates, non-finite process guards, disk and history rules, sparkline curves and HiDPI tint padding, hotkey parsing, startup command quoting, live tray tooltips, 8-step meter icon and badge rendering, form verdicts, log folding, pixel blending, hit-test parts (compact and HUD), key mapping, bounded UTF-16 clipboard decoding, icon picking (including the real favicon.ico) |
-| `compact/host.rs`, `settings/host.rs` | Windows | the real windows: open, paint, mouse, keys (Settings, with a stand-in supervisor), close, and close again; which service links open (`link_to_open`) |
-| `tray.rs`, `window.rs`, `frame.rs`, `native/shell.rs` | Windows | the menu's status words, tooltip, colour-code stripping, the menu's dot, `PendingUrl` coalescing, the sign-out wait (`ShutDown`); the page's words and theme script, theme canvas colour (`canvas_colorref`), coordinate packing, which links leave, closing again or mid-borrow, a quit while the control is made (`not_made`); the place check; position decoding and lost mouse capture (`WM_CAPTURECHANGED`, `WM_CANCELMODE`) |
+| `compact/view.rs`, `compact/spark.rs`, `compact/shortcuts.rs`, `desktop.rs`, `settings/form.rs`, `settings/log.rs`, `native/{surface,bar,keys,clipboard}.rs`, `ico.rs` | every platform | the wording, compact server status and process drill-down metadata, compact HUD rates, non-finite process guards, disk and history rules, sparkline curves and HiDPI tint padding, keyboard shortcut/modifier/HUD/auto-repeat mapping, hotkey parsing, startup command quoting, live tray tooltips, 8-step meter icon and badge rendering, form verdicts, log folding, pixel blending, hit-test parts (compact, status-dot exclusion and HUD), key mapping, bounded UTF-16 clipboard decoding, icon picking (including the real favicon.ico) |
+| `compact/host.rs`, `settings/host.rs` | Windows | the real windows: open, paint, mouse, keyboard shortcuts/scrolling, context menu commands, process image lookup/sanitisation, keys (Settings, with a stand-in supervisor), close, and close again; which service links open (`link_to_open`) |
+| `tray.rs`, `window.rs`, `frame.rs`, `native/shell.rs` | Windows | the menu's status words, tooltip, colour-code stripping, the menu's dot, `PendingUrl` coalescing, the sign-out wait (`ShutDown`); the page's words and theme script, theme canvas colour (`canvas_colorref`), coordinate packing, which links leave, closing again or mid-borrow, a quit while the control is made (`not_made`); the place check; position decoding, right-button capture and lost mouse capture (`WM_CAPTURECHANGED`, `WM_CANCELMODE`) |
 | `sampler.rs`, `history.rs`, `systemd.rs` | every platform | the tick's range; the `Clock` taking on a new period (from the last tick, no burst, ending with its `Sampler`); `set_interval` passing on only real changes; the real sampler starting at an interval set while stopped, and retimed without starting again; `SamplerDemand` dormant/active wake-up rules; lazy `CachedJson` on-demand serialisation and generation reuse; `SamplerStats` EMA, self-footprint and `is_healthy` staleness window; `HistoryStore` ring capping (including CPU/GPU temperatures), per-mount alignment/pruning, single-disk zero-rate fallback and `f32` overflow clamping; `systemd::parse_watchdog_usec` |
 | `supervisor.rs` | every platform | binds real `127.0.0.1` ports: stop and start, moving ports, a taken port leaving the server as it was, a live cap change, a CLI port holding until one is chosen, `run` answering commands; a server that stops by itself ending a run nothing else can end, and not one that stays up; in a searching copy, choosing the configured port or the one in use, and a new address keeping the port found; the same address by another name. It never starts the sampler |
 | `alerts.rs` | every platform | sustained breach timing, recovery hysteresis, cooldowns, maintenance mute/snooze and wake-from-sleep grace, swap/battery/PSI/network-error-burst/slow-probe/fast-fill-disk rules, top-3 process capture, webhook payload formatting (`generic`, `ntfy`, `discord`, `slack`), probe outage & HTTPS TLS expiry rules (including keeping active TLS alerts open while an expired-cert HTTPS probe is down) |
 | `diagnostics.rs` | every platform | privacy-safe Markdown snapshot rendering (token/webhook redaction, disk filtering/deduplication, failed HTTP status formatting, CPU process fallback) |
 | `updater.rs` | every platform | SemVer 2.0.0 parsing and ordering, pinned HTTPS and redirect downgrade allowlist, `SHA256SUMS.txt` parsing (BOM/CRLF/GNU `*`/conflicting-entry rejection), install eligibility detection, verified `.new`/`.old` swap and automatic rollback, `.old`/staging cleanup, and end-to-end mock loopback HTTP checks (ETag `304`, rate limits, streaming download, PE + SHA-256 verification and mismatch rejection) |
 | `server/mod.rs` (`bind_tests` & router tests), `server/auth.rs`, `server/control.rs`, `server/http.rs`, `server/metrics_export.rs`, `server/probes.rs` | every platform | `resolve_addr`, `browsable`, the port search, route-layered public auth, unauthenticated `GET /healthz` (200 ok / 503 stale, no dormant demand wake), and `DELETE /auth` cookie clearing; constant-time token matching, multiple `Cookie` headers, conditional `Secure` attribute, `Cache-Control: no-store`; `If-None-Match` / `ETag` `304` handling on `/system`, `/network` and static assets; the `Host` and `Origin` allow-lists, `/control/alerts/snooze`, and `/control/update/*` preference/refusal paths; Prometheus 0.0.4 exposition (`vigil_build_info`, GPU power/fan, disk saturation/await/queue/per-mount rates, net errors/drops/speed, probe uptime, alerts snoozed, label escaping, orphan header prevention, duplicate label deduplication); `ProbeRunner` timeout clamping, single-flight coalescing & leader-cancellation wakeup, `tcp://` & IPv6 probing, and X.509 ASN.1 `Validity.notAfter` DER parsing |
-| `config.rs`, `log.rs` | every platform | `window.json` from older versions (including HUD strip toggles), partial settings, `validate` (HTTP/HTTPS/TCP/IPv6 addresses, cookie-safe `api_token`, thresholds and alerts), `is_web_address`, `is_probe_address`, `Debug` secret redaction, `merged`, the BOM, `peek_settings` never writing, each settings problem logged once; the log file written only while logging is on, the log buffer's numbering, the level directive |
-| `snapshot.rs` | every platform | the wire format: temperature 0, `gpu` null, `disks` and `io`, when `processes_by_gpu` and process `gpu` appear |
+| `config.rs`, `log.rs` | every platform | `window.json` from older versions (including HUD strip toggles and `process_sort`), partial settings, `validate` (HTTP/HTTPS/TCP/IPv6 addresses, cookie-safe `api_token`, thresholds and alerts), `is_web_address`, `is_probe_address`, `Debug` secret redaction, `merged`, the BOM, `peek_settings` never writing, each settings problem logged once; the log file written only while logging is on, the log buffer's numbering, the level directive |
+| `snapshot.rs` | every platform | the wire format: temperature 0, `gpu` null, `disks` and `io`, when `processes_by_gpu` and process `gpu` appear, and omission of internal `member_pids` |
 | `metrics/` | every platform, except as noted | `temp_parse` (including corrupt-header overflow bounds), `gpu_counters` (multi-GPU ordering and counter sums), `gpu_nvidia_linux` (PCI display filter, bus ID normalisation, temperature plausibility), `smbios` (type, maker, speed MT/s, DIMM slots), `mem` (swap conversions), `cgroup` (Linux cgroup v2 `memory.max`, `inactive_file` and working-set calculation), `pressure` (`/proc/pressure` parser), `battery` (Windows status mapping and Linux sysfs/UPS/signed-current parsing), `disk` (block device stripping, saturation/await/queue-depth computation, hwmon & Windows temperature descriptor parsing; one volume-counter test on Windows only), CPU brand tidying, per-core sanitisation and Unix temperature plausibility, uptime wording, `without_marks`, GPU memory, process list tie-breaking, instance counts and GPU ordering, network aggregate + per-adapter rates and link speeds; `gpu_linux` multi-GPU & hwmon power/fan tests over a made-up `/sys/class/drm`, on Linux only; on Windows, `gpu_windows` smoke, TDR recovery and memory-counter retry tests, and `temp_windows` WMI naming and empty-namespace fallback |
 
 Nothing unit-tests `ws.rs`, `worker.rs`, `pdh.rs`, the process

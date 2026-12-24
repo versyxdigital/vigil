@@ -152,8 +152,10 @@ $ vigil --port 4500
     `KeepAlive` can start it again (see [Shutdown](#shutdown)).
 15. **Windows tray mode.** `compact::Feed::new` takes a receiver of the
     sampler's readings together with the shared `Arc<HistoryStore>`,
-    `Arc<AlertEngine>`, `Arc<ProbeRunner>`, and the runtime's handle, for the
-    compact window.
+    `Arc<AlertEngine>`, `Arc<ProbeRunner>`, `Arc<UpdateManager>`,
+    `Arc<SamplerDemand>`, the supervisor's `watch::Receiver<Status>`,
+    `active_ws`, `SamplerStats`, and the runtime's handle, for the compact
+    window.
     [`Tray::start`](../src/tray.rs) spawns the OS thread
     `tray` and blocks until it reports ready. The thread turns on
     per-monitor DPI awareness and COM, creates the hidden

@@ -253,6 +253,17 @@ pub fn theme_changed(dark: bool) {
 pub fn live_changed(live: bool) {
     if let Some(open) = open() {
         open.view.show_live(live);
+        open.shell.keep_time();
+    }
+}
+
+/// The compact window or tray toggled HUD click-through or segment toggles:
+/// mirror them immediately so Settings' switches cannot overwrite them with
+/// stale ``Form`` values before ``LOOK_TIMER`` ticks.
+pub fn hud_prefs_changed(click_through: bool, temps: bool, net: bool, disk: bool) {
+    if let Some(open) = open() {
+        open.view.show_hud_prefs(click_through, temps, net, disk);
+        open.shell.keep_time();
     }
 }
 
