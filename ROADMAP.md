@@ -2,7 +2,7 @@
 
 This document tracks prioritised features, compact desktop ergonomics, HUD strip
 upgrades, telemetry parity, and platform improvements for **Vigil** (current
-release: **v1.5.2**).
+release: **v1.6.0**).
 
 > **For contributors & AI coding agents:** Consult this roadmap before planning
 > or scoping new feature work, work through prioritised milestones in order
@@ -69,21 +69,21 @@ Vigil ships as one self-contained Rust binary organised across three surfaces:
 
 ---
 
-## 5. Compact Alerts, Threshold Parity & Live Freeze *(In Progress)*
+## 5. Compact Alerts, Threshold Parity & Live Freeze *(Shipped in v1.6.0)*
 
-- `[~]` **Active Alerts Banner, Incident Drawer & Quick Snooze**
+- `[x]` **Active Alerts Banner, Incident Drawer & Quick Snooze** *(v1.6.0)*
   - **Target layers:** `collector-core`, `native-desktop`
-  - **Scope:** Close the tray-balloon click dead end (`NIN_BALLOONUSERCLICK`) by wiring `Feed.alerts` directly into the native compact window: display a slim warning/critical/muted banner (matching the existing update banner style) with one-click **Mute 30m / 2h / Resume** actions, and expand on click into a compact incident drawer listing active and recent breaches with peak vs threshold, elapsed duration, and top-3 onset culprit processes.
-- `[~]` **Live / Pause Freeze Toggle in Compact Title Bar**
+  - **Scope:** Wired `Feed.alerts` directly into the native compact window via `AlertEngine::subscribe_revision()`: a slim severity-tinted warning/critical/muted banner with one-click **Mute 30m / 2h / Resume** controls, an expandable incident drawer (up to 6 incidents, active first, showing peak vs threshold, elapsed duration, and top-3 onset culprit processes), and Windows alert-balloon click handoff (`NIN_BALLOONUSERCLICK`) that leaves HUD mode if active and scrolls to top.
+- `[x]` **Live / Pause Freeze Toggle in Compact Title Bar** *(v1.6.0)*
   - **Target layers:** `native-desktop`
-  - **Scope:** Expose the already-wired `CompactWindow.live` state directly in the compact title bar as a clickable Live / Paused pill (with a clear paused indicator and `Space` shortcut) so users can freeze fast-moving process rankings or sparkline spikes in place without opening Settings.
-- `[~]` **Configured `temp_thresholds` Across Snapshot, Compact & HUD**
+  - **Scope:** Exposed `CompactWindow.live` directly in the compact title bar as a clickable Live / Paused pill (green bolt live, amber `PAUSED` pill at ≥ 390 px, compact pause icon below 390 px), paired with `Space` in compact card view, immediate `PAUSED_TIMER` reset on pause, and bidirectional sync with Settings' *Live readings* toggle.
+- `[x]` **Configured `temp_thresholds` Across Snapshot, Compact & HUD** *(v1.6.0)*
   - **Target layers:** `collector-core`, `native-desktop`, `web-dashboard`
-  - **Scope:** Include `temp_thresholds` on `Snapshot` (matching `usage_thresholds`) and replace hardcoded 50/70 °C and 45/60 °C colour bands in compact, HUD, and web views so CPU, GPU, and drive temperature badges always honour user-configured thresholds from `settings.json`.
+  - **Scope:** Stamped `temp_thresholds` on `Snapshot` (`HttpSystemView` and `WsSystemView`, matching `usage_thresholds`) and replaced hardcoded 50/70 °C and 45/60 °C colour bands across Compact, HUD, and Vue web views (including Temps-mode live charts) with inclusive `>=` checks against user-configured thresholds from `settings.json`.
 
 ---
 
-## 6. Everyday Compact Ergonomics & Context Controls *(Planned)*
+## 6. Everyday Compact Ergonomics & Context Controls *(Next Up)*
 
 - `[ ]` **Hover Tooltips & Native Right-Click Context Menus**
   - **Target layers:** `native-desktop`
