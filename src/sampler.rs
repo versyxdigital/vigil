@@ -542,7 +542,8 @@ impl SamplerState {
             processes_by_gpu: self.cached_processes_by_gpu.clone(),
             interfaces,
             network_stats,
-            usage_thresholds: UsageThresholds::default(),
+            usage_thresholds,
+            temp_thresholds,
         };
         stats.record_tick(started.elapsed(), is_seed);
         snapshot
@@ -800,6 +801,7 @@ impl Sampler {
             demand: Arc::new(SamplerDemand::new()),
             readings: watch::Sender::new(Arc::new(Snapshot {
                 usage_thresholds,
+                temp_thresholds,
                 ..Snapshot::default()
             })),
             stop: Arc::new(Notify::new()),
@@ -859,8 +861,10 @@ impl Sampler {
         let readings = self.readings.clone();
         let stop = self.stop.clone();
         let publish_usage = usage_thresholds.clone();
+        let publish_temp = temp_thresholds.clone();
         let publish = move |mut snapshot: Snapshot, record_history: bool| {
             snapshot.usage_thresholds = *publish_usage.borrow();
+            snapshot.temp_thresholds = *publish_temp.borrow();
             let shared = Arc::new(snapshot);
             json.publish(shared.clone());
             if record_history {
@@ -978,7 +982,7 @@ mod tests {
     use tokio::sync::watch;
     use tokio::time::{Instant, timeout};
 
-    use crate::config::UsageThresholds;
+    use crate::config::{AlertSettings, TempThresholds, UsageThresholds};
 
     use super::{CachedJson, Clock, Sampler, SamplerStats, next_tick, tick_interval};
     use crate::snapshot::{Cpu, Snapshot};
@@ -1272,5 +1276,42 @@ mod tests {
         let now = demand.now_mono_ms();
         assert!(demand.is_active_at(now + ACTIVE_HTTP_WINDOW_MS - 1));
         assert!(!demand.is_active_at(now + ACTIVE_HTTP_WINDOW_MS + 1));
+    }
+
+    #[tokio::test]
+    async fn temp_thresholds_propagate_to_published_snapshots_and_update_live() {
+        let mut initial_temp = TempThresholds::default();
+        initial_temp.cpu.warning = 70.0;
+        initial_temp.cpu.critical = 85.0;
+
+        let mut sampler = Sampler::new(
+            0.1,
+            UsageThresholds::default(),
+            initial_temp,
+            AlertSettings::default(),
+        );
+        let mut readings = sampler.readings.subscribe();
+        sampler.start().unwrap();
+        let seed = readings.borrow_and_update().clone();
+        assert_eq!(seed.temp_thresholds.cpu.warning, 70.0);
+        assert_eq!(seed.temp_thresholds.cpu.critical, 85.0);
+
+        let mut updated_temp = initial_temp;
+        updated_temp.gpu.warning = 72.0;
+        updated_temp.gpu.critical = 86.0;
+        sampler.set_alert_config(
+            UsageThresholds::default(),
+            updated_temp,
+            AlertSettings::default(),
+        );
+
+        assert!(matches!(
+            timeout(PATIENCE, readings.changed()).await,
+            Ok(Ok(()))
+        ));
+        let next = readings.borrow_and_update().clone();
+        assert_eq!(next.temp_thresholds.gpu.warning, 72.0);
+        assert_eq!(next.temp_thresholds.gpu.critical, 86.0);
+        sampler.stop();
     }
 }

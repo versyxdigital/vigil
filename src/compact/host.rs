@@ -15,15 +15,17 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::mpsc as std_mpsc;
+use std::time::Duration;
 
 use slint::ComponentHandle;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, HTCLIENT, IDC_HAND, IsIconic, IsWindowVisible, LoadCursorW, PostMessageW,
-    SW_MINIMIZE, SetCursor, SetTimer, ShowWindow, WM_APP, WM_CLOSE, WM_DPICHANGED, WM_SETCURSOR,
-    WM_SIZE, WM_TIMER, WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW,
+    SW_MINIMIZE, SetCursor, SetTimer, ShowWindow, WM_APP, WM_CLOSE, WM_DPICHANGED, WM_KEYDOWN,
+    WM_SETCURSOR, WM_SIZE, WM_TIMER, WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW,
 };
 
 use super::spark::HISTORY;
@@ -78,10 +80,19 @@ const WM_SERVICES: u32 = WM_APP + 2;
 const WM_ASKED: u32 = WM_APP + 3;
 /// Posted when the shared ``UpdateManager`` changes state or download progress.
 const WM_UPDATE: u32 = WM_APP + 4;
+/// Posted when the shared ``AlertEngine`` opens, escalates, resolves, or
+/// snoozes alerts.
+const WM_ALERTS: u32 = WM_APP + 5;
 const SERVICES_TIMER: usize = FIRST_OWN_TIMER;
 /// Brings the readings up to date now and then while they aren't being
 /// followed live.
 const PAUSED_TIMER: usize = FIRST_OWN_TIMER + 1;
+
+/// Virtual key codes used for the Spacebar live/freeze shortcut.
+const VK_SHIFT: i32 = 0x10;
+const VK_CONTROL: i32 = 0x11;
+const VK_MENU: i32 = 0x12;
+const VK_SPACE: WPARAM = 0x20;
 
 /// How often the services are checked, and how often paused readings are
 /// brought up to date: the web dashboard's own intervals.
@@ -112,6 +123,16 @@ enum Ask {
     SaveLook,
     /// Open Settings directly on the About / Updates tab.
     Updates,
+    /// Toggle following live readings vs paused freeze.
+    Live,
+    /// Populate the alerts drawer right after it expands or collapses.
+    AlertsOpen,
+    /// Mute outbound alert notifications for 30 minutes.
+    Snooze30m,
+    /// Mute outbound alert notifications for 2 hours.
+    Snooze2h,
+    /// Resume outbound alert notifications immediately.
+    SnoozeResume,
 }
 
 impl Ask {
@@ -127,6 +148,11 @@ impl Ask {
             Ask::LeaveHud,
             Ask::SaveLook,
             Ask::Updates,
+            Ask::Live,
+            Ask::AlertsOpen,
+            Ask::Snooze30m,
+            Ask::Snooze2h,
+            Ask::SnoozeResume,
         ]
         .into_iter()
         .find(|ask| *ask as usize == wparam)
@@ -184,6 +210,8 @@ struct Open {
     forward: JoinHandle<()>,
     /// The task that posts ``WM_UPDATE`` when updater state changes.
     updater_forward: JoinHandle<()>,
+    /// The task that posts ``WM_ALERTS`` when alert incidents or snooze change.
+    alerts_forward: JoinHandle<()>,
     /// Where finished service checks arrive, and the end handed to each
     /// run of them.
     checked: std_mpsc::Receiver<Vec<ProbeResult>>,
@@ -229,6 +257,23 @@ pub fn show(feed: &Feed) -> Result<(), String> {
     open.check_services();
     // SAFETY: a plain call on this thread's own window.
     unsafe { SetTimer(open.shell.hwnd, SERVICES_TIMER, SERVICES_EVERY_MS, None) };
+    Ok(())
+}
+
+/// Shows the compact card stack with the incident drawer expanded (leaving HUD
+/// mode if currently collapsed into the horizontal strip), used when clicking
+/// a Windows alert notification balloon.
+pub fn show_alerts(feed: &Feed) -> Result<(), String> {
+    show(feed)?;
+    if let Some(open) = open() {
+        if open.ui.get_hud() {
+            open.set_hud_mode(false);
+        }
+        open.ui.set_alerts_open(true);
+        open.ui.set_scroll_y(0.0);
+        open.show_alerts();
+        frame::bring_forward(open.shell.hwnd);
+    }
     Ok(())
 }
 
@@ -355,6 +400,19 @@ fn raise(feed: &Feed, look: WindowLook, place: Option<WindowPlace>) -> Result<Rc
             }
         }
     });
+    let alerts_forward = feed.runtime.spawn({
+        let mut alert_rev = feed.alerts.subscribe_revision();
+        let hwnd = hwnd as usize;
+        async move {
+            while alert_rev.changed().await.is_ok() {
+                // SAFETY: posting to a window from another thread is allowed;
+                // once the window has gone it fails and this task ends.
+                if unsafe { PostMessageW(hwnd as HWND, WM_ALERTS, 0, 0) } == 0 {
+                    break;
+                }
+            }
+        }
+    });
     let (report, checked) = std_mpsc::channel();
     let open = Rc::new(Open {
         shell: Shell::new(hwnd, surface),
@@ -363,6 +421,7 @@ fn raise(feed: &Feed, look: WindowLook, place: Option<WindowPlace>) -> Result<Rc
         feed: feed.clone(),
         forward,
         updater_forward,
+        alerts_forward,
         checked,
         report,
         checking: Cell::new(false),
@@ -375,6 +434,7 @@ fn raise(feed: &Feed, look: WindowLook, place: Option<WindowPlace>) -> Result<Rc
 
     open.fit();
     view::show_update(&open.ui, &open.feed.updater.snapshot());
+    open.show_alerts();
     let initial = open.feed.readings.borrow().clone();
     let seeded = open
         .history
@@ -493,6 +553,7 @@ fn listen(ui: &CompactWindow, hwnd: HWND, link: &Rc<RefCell<Option<String>>>) {
             ask(Ask::Link);
         }
     });
+    host.on_set_live(move |_| ask(Ask::Live));
     host.on_set_dark({
         let ui = ui.as_weak();
         move |dark| {
@@ -514,6 +575,15 @@ fn listen(ui: &CompactWindow, hwnd: HWND, link: &Rc<RefCell<Option<String>>>) {
     });
     host.on_set_hud(move |hud| {
         ask(if hud { Ask::EnterHud } else { Ask::LeaveHud });
+    });
+    host.on_set_alerts_open(move |_| ask(Ask::AlertsOpen));
+    host.on_snooze_alerts(move |minutes| {
+        let choice = match minutes {
+            0 => Ask::SnoozeResume,
+            120 => Ask::Snooze2h,
+            _ => Ask::Snooze30m,
+        };
+        ask(choice);
     });
     host.on_set_cpu_cores_open(move |_| ask(Ask::SaveLook));
     host.on_set_net_interfaces_open(move |_| ask(Ask::SaveLook));
@@ -623,14 +693,7 @@ pub fn theme_changed(dark: bool) {
 /// (see ``PAUSED_TIMER``).
 pub fn set_live(live: bool) {
     match open() {
-        Some(open) => {
-            open.ui.set_live(live);
-            remember_look(&open.ui);
-            if live {
-                // Catch up at once rather than at the next reading.
-                open.take_readings();
-            }
-        }
+        Some(open) => open.apply_live(live, false),
         None => config::remember_window_look(WindowLook {
             live,
             ..config::window_look()
@@ -660,6 +723,7 @@ fn shut() -> Option<WindowPlace> {
     open.feed.demand.set_compact_processes(false);
     open.forward.abort();
     open.updater_forward.abort();
+    open.alerts_forward.abort();
     open.shell.destroy()
 }
 
@@ -676,6 +740,28 @@ impl Open {
     fn fit(&self) {
         self.ui.global::<Charts>().set_scale(self.shell.scale());
         self.shell.fit();
+    }
+
+    fn apply_live(&self, live: bool, notify_settings: bool) {
+        self.ui.set_live(live);
+        remember_look(&self.ui);
+        if notify_settings {
+            crate::settings::live_changed(live);
+        }
+        if live {
+            // Catch up at once rather than waiting for the next reading.
+            self.take_readings();
+        } else {
+            // Reset the 30 s background refresh timer so pausing gives a full
+            // undisturbed window immediately.
+            // SAFETY: a plain call on this thread's own live window.
+            unsafe { SetTimer(self.shell.hwnd, PAUSED_TIMER, PAUSED_EVERY_MS, None) };
+        }
+    }
+
+    fn show_alerts(&self) {
+        let response = self.feed.alerts.response(view::COMPACT_INCIDENT_LIMIT);
+        view::show_alerts(&self.ui, &response);
     }
 
     /// Takes the newest readings: into the sparklines' history, and onto
@@ -695,6 +781,13 @@ impl Open {
         self.stale.set(false);
         view::show(&self.ui, readings);
         view::redraw_sparklines(&self.ui);
+        if !self.ui.get_hud()
+            && (self.ui.get_alerts_active_count() > 0
+                || self.ui.get_alerts_muted()
+                || self.ui.get_alerts_open())
+        {
+            self.show_alerts();
+        }
     }
 
     /// Has the services checked on the collector's thread. The answer
@@ -728,6 +821,20 @@ impl Open {
             Ask::Full => crate::tray::open_full(),
             Ask::Settings => crate::tray::open_settings(),
             Ask::Updates => crate::tray::open_updates(false),
+            Ask::Live => self.apply_live(!self.ui.get_live(), true),
+            Ask::AlertsOpen => self.show_alerts(),
+            Ask::Snooze30m => {
+                self.feed.alerts.snooze(Duration::from_secs(30 * 60));
+                self.show_alerts();
+            }
+            Ask::Snooze2h => {
+                self.feed.alerts.snooze(Duration::from_secs(120 * 60));
+                self.show_alerts();
+            }
+            Ask::SnoozeResume => {
+                self.feed.alerts.snooze(Duration::ZERO);
+                self.show_alerts();
+            }
             Ask::Link => {
                 let link = self.link.borrow_mut().take();
                 if let Some(link) = link_to_open(link) {
@@ -760,65 +867,66 @@ impl Open {
                 remember_look(&self.ui);
             }
             Ask::EnterHud | Ask::LeaveHud => {
-                let now_hud = matches!(ask, Ask::EnterHud);
-                if self.ui.get_hud() == now_hud {
-                    return;
-                }
-                let previous_kind = if now_hud {
-                    WindowKind::Compact
-                } else {
-                    WindowKind::Hud
-                };
-                if let Some(place) = frame::placement(self.shell.hwnd) {
-                    config::remember_window_place(
-                        previous_kind,
-                        WindowPlace {
-                            maximized: false,
-                            ..place
-                        },
-                    );
-                }
-                self.ui.set_hud(now_hud);
-                self.feed.demand.set_compact_processes(!now_hud);
-                remember_look(&self.ui);
-                let target_kind = if now_hud {
-                    WindowKind::Hud
-                } else {
-                    WindowKind::Compact
-                };
-                let readings = self.feed.readings.borrow().clone();
-                let look = current_look(&self.ui);
-                let (default_size, strip) = if now_hud {
-                    (
-                        hud_default_size(&readings, look),
-                        Some(hud_strip_bounds(&readings, look)),
-                    )
-                } else {
-                    (first_size(&readings), None)
-                };
-                // SAFETY: ``self.shell.hwnd`` is this thread's live window.
-                unsafe {
-                    frame::resize_for_mode(
-                        self.shell.hwnd,
-                        config::window_place(target_kind),
-                        default_size,
-                        strip,
-                    );
-                }
-                if self.ui.get_pinned() {
-                    frame::set_topmost(self.shell.hwnd, true);
-                }
-                frame::set_click_through(
-                    self.shell.hwnd,
-                    now_hud && self.ui.get_hud_click_through(),
-                );
-                self.ui.invoke_forget_pointer();
-                self.fit();
-                if !now_hud {
-                    self.show_readings(&readings);
-                    self.check_services();
-                }
+                self.set_hud_mode(matches!(ask, Ask::EnterHud));
             }
+        }
+    }
+
+    fn set_hud_mode(&self, now_hud: bool) {
+        if self.ui.get_hud() == now_hud {
+            return;
+        }
+        let previous_kind = if now_hud {
+            WindowKind::Compact
+        } else {
+            WindowKind::Hud
+        };
+        if let Some(place) = frame::placement(self.shell.hwnd) {
+            config::remember_window_place(
+                previous_kind,
+                WindowPlace {
+                    maximized: false,
+                    ..place
+                },
+            );
+        }
+        self.ui.set_hud(now_hud);
+        self.feed.demand.set_compact_processes(!now_hud);
+        remember_look(&self.ui);
+        let target_kind = if now_hud {
+            WindowKind::Hud
+        } else {
+            WindowKind::Compact
+        };
+        let readings = self.feed.readings.borrow().clone();
+        let look = current_look(&self.ui);
+        let (default_size, strip) = if now_hud {
+            (
+                hud_default_size(&readings, look),
+                Some(hud_strip_bounds(&readings, look)),
+            )
+        } else {
+            (first_size(&readings), None)
+        };
+        // SAFETY: ``self.shell.hwnd`` is this thread's live window.
+        unsafe {
+            frame::resize_for_mode(
+                self.shell.hwnd,
+                config::window_place(target_kind),
+                default_size,
+                strip,
+            );
+        }
+        if self.ui.get_pinned() {
+            frame::set_topmost(self.shell.hwnd, true);
+        }
+        frame::set_click_through(self.shell.hwnd, now_hud && self.ui.get_hud_click_through());
+        self.ui.invoke_forget_pointer();
+        self.fit();
+        if !now_hud {
+            self.show_readings(&readings);
+            self.show_alerts();
+            self.check_services();
         }
     }
 }
@@ -861,6 +969,19 @@ unsafe extern "system" fn window_proc(
         let Some(open) = open().filter(|open| open.shell.hwnd == hwnd) else {
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         };
+        // Spacebar toggles live/paused freeze in the compact card view (never
+        // on auto-repeat or when modifiers are held).
+        if msg == WM_KEYDOWN
+            && wparam == VK_SPACE
+            && !open.ui.get_hud()
+            && (lparam & (1 << 30)) == 0
+            && GetKeyState(VK_CONTROL) >= 0
+            && GetKeyState(VK_MENU) >= 0
+            && GetKeyState(VK_SHIFT) >= 0
+        {
+            PostMessageW(hwnd, WM_ASKED, Ask::Live as WPARAM, 0);
+            return 0;
+        }
         let bar = (open.ui.get_bar_height(), open.ui.get_caption_until());
         if let Some(answer) =
             open.shell
@@ -881,6 +1002,7 @@ unsafe extern "system" fn window_proc(
                             let readings = open.feed.readings.borrow().clone();
                             open.show_readings(&readings);
                         }
+                        open.show_alerts();
                         open.check_services();
                     }
                 } else if open.shell.minimized() {
@@ -931,6 +1053,10 @@ unsafe extern "system" fn window_proc(
                 view::show_update(&open.ui, &open.feed.updater.snapshot());
                 0
             }
+            WM_ALERTS => {
+                open.show_alerts();
+                0
+            }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
     }
@@ -945,8 +1071,8 @@ mod tests {
     use windows_sys::Win32::Foundation::{HWND, POINT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        HTCAPTION, HTCLIENT, HTTOP, IsIconic, IsWindow, SendMessageW, WM_LBUTTONDOWN, WM_LBUTTONUP,
-        WM_MOUSEMOVE, WM_NCHITTEST,
+        HTCAPTION, HTCLIENT, HTTOP, IsIconic, IsWindow, SendMessageW, WM_KEYDOWN, WM_LBUTTONDOWN,
+        WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST,
     };
 
     use super::super::tests::{snapshot, without_a_graphics_card};
@@ -1052,6 +1178,11 @@ mod tests {
             Ask::LeaveHud,
             Ask::SaveLook,
             Ask::Updates,
+            Ask::Live,
+            Ask::AlertsOpen,
+            Ask::Snooze30m,
+            Ask::Snooze2h,
+            Ask::SnoozeResume,
         ] {
             assert_eq!(
                 Ask::from_wparam(ask as usize).map(|a| a as usize),
@@ -1151,6 +1282,32 @@ mod tests {
         assert!(
             pump(|| picture(hwnd) != first),
             "new readings were never shown"
+        );
+
+        // Spacebar pauses live updates, and a second Spacebar resumes them.
+        // SAFETY: message to this thread's own window.
+        unsafe { SendMessageW(hwnd, WM_KEYDOWN, super::VK_SPACE, 0) };
+        assert!(
+            pump(|| !super::open().expect("still open").ui.get_live()),
+            "Spacebar did not pause live updates"
+        );
+        // SAFETY: message to this thread's own window.
+        unsafe { SendMessageW(hwnd, WM_KEYDOWN, super::VK_SPACE, 0) };
+        assert!(
+            pump(|| super::open().expect("still open").ui.get_live()),
+            "Spacebar did not resume live updates"
+        );
+
+        // Snoozing alerts on the shared engine propagates via WM_ALERTS.
+        feed.alerts.snooze(std::time::Duration::from_secs(30 * 60));
+        assert!(
+            pump(|| super::open().expect("still open").ui.get_alerts_muted()),
+            "WM_ALERTS did not propagate mute state to the compact window"
+        );
+        feed.alerts.snooze(std::time::Duration::ZERO);
+        assert!(
+            pump(|| !super::open().expect("still open").ui.get_alerts_muted()),
+            "WM_ALERTS did not propagate resume state to the compact window"
         );
 
         // The minimise button, third from the right, is pressed.

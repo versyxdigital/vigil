@@ -183,6 +183,20 @@ impl TempThreshold {
     fn or_default(self, default: Self) -> Self {
         if self.valid() { self } else { default }
     }
+
+    /// Temperatures at a threshold already belong to the higher band.
+    #[cfg(any(windows, test))]
+    pub fn band(self, celsius: f64) -> UsageBand {
+        if !celsius.is_finite() {
+            UsageBand::Normal
+        } else if celsius >= self.critical {
+            UsageBand::Critical
+        } else if celsius >= self.warning {
+            UsageBand::Warning
+        } else {
+            UsageBand::Normal
+        }
+    }
 }
 
 /// Temperature alert thresholds for CPU, GPU, and storage drives.
@@ -1556,6 +1570,17 @@ mod tests {
         assert_eq!(thresholds.gpu.band(70.0), UsageBand::Warning);
         assert_eq!(thresholds.gpu.band(88.0), UsageBand::Critical);
         assert!(changed.validate().is_ok());
+
+        let temps = super::TempThresholds::default();
+        assert_eq!(temps.cpu.band(74.9), UsageBand::Normal);
+        assert_eq!(temps.cpu.band(75.0), UsageBand::Warning);
+        assert_eq!(temps.cpu.band(89.9), UsageBand::Warning);
+        assert_eq!(temps.cpu.band(90.0), UsageBand::Critical);
+        assert_eq!(temps.disk.band(54.9), UsageBand::Normal);
+        assert_eq!(temps.disk.band(55.0), UsageBand::Warning);
+        assert_eq!(temps.disk.band(65.0), UsageBand::Critical);
+        assert_eq!(temps.gpu.band(f64::NAN), UsageBand::Normal);
+        assert_eq!(temps.gpu.band(f64::INFINITY), UsageBand::Normal);
     }
 
     #[test]

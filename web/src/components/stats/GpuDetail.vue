@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import type { UsageBand } from "@/utilities/usage";
+import type { TempThresholds, UsageBand } from "@/utilities/usage";
 import { computed } from "vue";
 import type { GpuInformation } from "@/interfaces/SystemInformation";
 import { mapTemperatureColor } from "@/utilities/color-map";
@@ -9,6 +9,7 @@ import { gpuModel } from "@/utilities/hardware";
 const props = defineProps<{
   detail: GpuInformation;
   band?: UsageBand;
+  tempThresholds?: TempThresholds;
   /** All detected GPUs when the host has more than one. */
   gpus?: GpuInformation[];
   selectedIndex?: number;
@@ -100,7 +101,7 @@ const powerFan = computed(() => {
       <span class="row-label">TEMP</span>
       <!-- 0 means the card's driver doesn't report one. -->
       <span v-if="detail.temp > 0" class="row-value mono">
-        <span :style="{ color: mapTemperatureColor(detail.temp) }">{{ detail.temp.toFixed(1) }}</span>
+        <span :style="{ color: mapTemperatureColor(detail.temp, 'gpu', tempThresholds) }">{{ detail.temp.toFixed(1) }}</span>
         <span class="row-unit">°C</span>
       </span>
       <span v-else class="row-value mono row-na" title="No temperature sensor available">n/a</span>

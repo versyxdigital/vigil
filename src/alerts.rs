@@ -253,6 +253,8 @@ struct EngineInner {
     slow_probe_streaks: HashMap<String, u32>,
     /// Rolling free-GiB baselines keyed by mountpoint for fast-fill alerts.
     disk_free_baseline: HashMap<String, VecDeque<(u64, f64)>>,
+    /// Monotonic counter bumped whenever incidents or snooze state change.
+    revision: u64,
 }
 
 /// Thread-safe sustained-breach alert engine and bounded incident store.
@@ -261,6 +263,7 @@ pub struct AlertEngine {
     started: Instant,
     level: AtomicU8,
     state_tx: watch::Sender<AlertStateSummary>,
+    revision_tx: watch::Sender<u64>,
     desktop_sink: Mutex<Option<DesktopSink>>,
     /// Built lazily on the first webhook delivery with redirects disabled so
     /// hosts without a webhook pay zero HTTP client setup or pool overhead.
@@ -277,6 +280,7 @@ impl AlertEngine {
             .filter(|name| !name.is_empty())
             .unwrap_or_else(|| "this host".into());
         let (state_tx, _) = watch::channel(AlertStateSummary::default());
+        let (revision_tx, _) = watch::channel(0u64);
         Self {
             inner: Mutex::new(EngineInner {
                 config: AlertConfig {
@@ -294,10 +298,12 @@ impl AlertEngine {
                 net_err_prev: HashMap::new(),
                 slow_probe_streaks: HashMap::new(),
                 disk_free_baseline: HashMap::new(),
+                revision: 0,
             }),
             started: Instant::now(),
             level: AtomicU8::new(AlertLevel::Ok as u8),
             state_tx,
+            revision_tx,
             desktop_sink: Mutex::new(None),
             webhook_client: OnceLock::new(),
             webhook_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_WEBHOOKS)),
@@ -336,6 +342,13 @@ impl AlertEngine {
         self.state_tx.subscribe()
     }
 
+    /// Watches a monotonic revision bumped whenever incidents open, escalate,
+    /// resolve, or alert snooze state changes (used by the compact window).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn subscribe_revision(&self) -> watch::Receiver<u64> {
+        self.revision_tx.subscribe()
+    }
+
     /// Lock-free current worst active alert level.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn level(&self) -> AlertLevel {
@@ -357,27 +370,43 @@ impl AlertEngine {
     }
 
     pub(crate) fn snooze_at(&self, duration: Duration, wall_ms: u64, mono_ms: u64) -> Option<u64> {
-        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        if duration.is_zero() {
-            inner.snoozed_until_mono_ms = None;
-            inner.snoozed_until_wall_ms = None;
-            return None;
-        }
-        let max_ms = u64::from(MAX_SNOOZE_MINUTES).saturating_mul(60_000);
-        let dur_ms = (duration.as_millis().min(u64::MAX as u128) as u64).min(max_ms);
-        let until_mono = mono_ms.saturating_add(dur_ms);
-        let until_wall = wall_ms.saturating_add(dur_ms);
-        inner.snoozed_until_mono_ms = Some(until_mono);
-        inner.snoozed_until_wall_ms = Some(until_wall);
-        Some(until_wall)
+        let (until, revision) = {
+            let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            if duration.is_zero() {
+                let was_snoozed =
+                    inner.snoozed_until_mono_ms.is_some() || inner.snoozed_until_wall_ms.is_some();
+                inner.snoozed_until_mono_ms = None;
+                inner.snoozed_until_wall_ms = None;
+                if was_snoozed {
+                    inner.mark_changed();
+                }
+                (None, inner.revision)
+            } else {
+                let max_ms = u64::from(MAX_SNOOZE_MINUTES).saturating_mul(60_000);
+                let dur_ms = (duration.as_millis().min(u64::MAX as u128) as u64).min(max_ms);
+                let until_mono = mono_ms.saturating_add(dur_ms);
+                let until_wall = wall_ms.saturating_add(dur_ms);
+                inner.snoozed_until_mono_ms = Some(until_mono);
+                inner.snoozed_until_wall_ms = Some(until_wall);
+                inner.mark_changed();
+                (Some(until_wall), inner.revision)
+            }
+        };
+        self.publish_revision(revision);
+        until
     }
 
     /// Wall-clock Unix ms when the active snooze expires, or ``None`` if not
     /// muted (auto-clearing an expired snooze).
     pub fn snoozed_until_ms(&self) -> Option<u64> {
         let now_mono = self.now_mono_ms();
-        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        inner.active_snooze_wall_ms(now_mono)
+        let (until, revision) = {
+            let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            let until = inner.active_snooze_wall_ms(now_mono);
+            (until, inner.revision)
+        };
+        self.publish_revision(revision);
+        until
     }
 
     /// Whether outbound notifications are currently muted by snooze.
@@ -425,7 +454,7 @@ impl AlertEngine {
     /// currently active incidents immediately so the tray and dashboard clear.
     pub fn configure(&self, usage: UsageThresholds, temp: TempThresholds, alerts: AlertSettings) {
         let now_ms = now_unix_ms();
-        let summary = {
+        let (summary, revision) = {
             let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             let disabling = inner.config.alerts.enabled && !alerts.enabled;
             inner.config = AlertConfig {
@@ -436,9 +465,9 @@ impl AlertEngine {
             if disabling {
                 inner.resolve_all(now_ms);
             }
-            inner.summary()
+            (inner.summary(), inner.revision)
         };
-        self.publish_summary(summary);
+        self.publish_summary(summary, revision);
     }
 
     /// Evaluates one sampler snapshot and dispatches any resulting alerts.
@@ -464,7 +493,7 @@ impl AlertEngine {
         wall_ms: u64,
         mono_ms: u64,
     ) -> (Vec<AlertNotification>, AlertSettings) {
-        let (notifications, settings, summary) = {
+        let (notifications, settings, summary, revision) = {
             let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             if !inner.config.alerts.enabled {
                 return (Vec::new(), inner.config.alerts.clone());
@@ -837,9 +866,9 @@ impl AlertEngine {
 
             let settings = inner.config.alerts.clone();
             let summary = inner.summary();
-            (notifications, settings, summary)
+            (notifications, settings, summary, inner.revision)
         };
-        self.publish_summary(summary);
+        self.publish_summary(summary, revision);
         (notifications, settings)
     }
 
@@ -850,7 +879,7 @@ impl AlertEngine {
         wall_ms: u64,
         mono_ms: u64,
     ) -> (Vec<AlertNotification>, AlertSettings) {
-        let (notifications, settings, summary) = {
+        let (notifications, settings, summary, revision) = {
             let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             inner.last_probe_mono_ms = Some(mono_ms);
             if !inner.config.alerts.enabled {
@@ -881,8 +910,11 @@ impl AlertEngine {
                     let message = format!("Service {} is down ({detail})", probe.name);
                     let existing_id = inner.rules.get(&key).and_then(|r| r.active_incident_id);
                     if let Some(id) = existing_id {
-                        if let Some(incident) = inner.find_incident_mut(id) {
+                        if let Some(incident) = inner.find_incident_mut(id)
+                            && incident.message != message
+                        {
                             incident.message = message;
+                            inner.mark_changed();
                         }
                     } else {
                         let id = inner.next_id;
@@ -942,6 +974,7 @@ impl AlertEngine {
                     if let Some(incident) = inner.find_incident_mut(id) {
                         incident.active = false;
                         incident.resolved_ms = Some(wall_ms.max(incident.started_ms));
+                        inner.mark_changed();
                     }
                     if was_notified && !snoozed {
                         notifications.push(AlertNotification {
@@ -994,11 +1027,20 @@ impl AlertEngine {
                             .and_then(|r| r.active_incident_id.zip(r.active_severity));
                         if let Some((id, prev_sev)) = existing {
                             if let Some(incident) = inner.find_incident_mut(id) {
-                                incident.message = message.clone();
-                                incident.peak = incident.peak.min(days as f64);
-                                if sev == AlertSeverity::Critical {
-                                    incident.severity = AlertSeverity::Critical;
-                                    incident.threshold = threshold;
+                                let new_peak = incident.peak.min(days as f64);
+                                let escalated = sev == AlertSeverity::Critical
+                                    && incident.severity != AlertSeverity::Critical;
+                                if incident.message != message
+                                    || (new_peak - incident.peak).abs() > f64::EPSILON
+                                    || escalated
+                                {
+                                    incident.message = message.clone();
+                                    incident.peak = new_peak;
+                                    if sev == AlertSeverity::Critical {
+                                        incident.severity = AlertSeverity::Critical;
+                                        incident.threshold = threshold;
+                                    }
+                                    inner.mark_changed();
                                 }
                             }
                             if sev == AlertSeverity::Critical && prev_sev == AlertSeverity::Warning
@@ -1087,6 +1129,7 @@ impl AlertEngine {
                         if let Some(incident) = inner.find_incident_mut(id) {
                             incident.active = false;
                             incident.resolved_ms = Some(wall_ms.max(incident.started_ms));
+                            inner.mark_changed();
                         }
                         if was_notified && !snoozed {
                             notifications.push(AlertNotification {
@@ -1132,12 +1175,17 @@ impl AlertEngine {
                             .and_then(|r| r.active_incident_id);
                         if let Some(id) = existing_id {
                             if let Some(incident) = inner.find_incident_mut(id) {
-                                incident.peak = incident.peak.max(probe.latency_ms as f64);
-                                incident.message = format!(
+                                let next_peak = incident.peak.max(probe.latency_ms as f64);
+                                let next_msg = format!(
                                     "Service {} is slow (peak {} ms)",
                                     probe.name,
-                                    incident.peak.round() as u64
+                                    next_peak.round() as u64
                                 );
+                                if next_peak > incident.peak || incident.message != next_msg {
+                                    incident.peak = next_peak;
+                                    incident.message = next_msg;
+                                    inner.mark_changed();
+                                }
                             }
                         } else {
                             let id = inner.next_id;
@@ -1200,6 +1248,7 @@ impl AlertEngine {
                         if let Some(incident) = inner.find_incident_mut(id) {
                             incident.active = false;
                             incident.resolved_ms = Some(wall_ms.max(incident.started_ms));
+                            inner.mark_changed();
                         }
                         if was_notified && !snoozed && probe.ok {
                             notifications.push(AlertNotification {
@@ -1235,9 +1284,9 @@ impl AlertEngine {
 
             let settings = inner.config.alerts.clone();
             let summary = inner.summary();
-            (notifications, settings, summary)
+            (notifications, settings, summary, inner.revision)
         };
-        self.publish_summary(summary);
+        self.publish_summary(summary, revision);
         (notifications, settings)
     }
 
@@ -1246,17 +1295,24 @@ impl AlertEngine {
     pub fn response(&self, limit: usize) -> EventsResponse {
         let limit = limit.clamp(1, CAPACITY);
         let now_mono = self.now_mono_ms();
-        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        let snoozed_until_ms = inner.active_snooze_wall_ms(now_mono);
-        let summary = inner.summary();
-        let events = inner.ring.iter().rev().take(limit).cloned().collect();
-        EventsResponse {
-            now_ms: now_unix_ms(),
-            active_count: summary.active_count,
-            severity: summary.level.as_str(),
-            snoozed_until_ms,
-            events,
-        }
+        let (response, revision) = {
+            let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            let snoozed_until_ms = inner.active_snooze_wall_ms(now_mono);
+            let summary = inner.summary();
+            let events = inner.ring.iter().rev().take(limit).cloned().collect();
+            (
+                EventsResponse {
+                    now_ms: now_unix_ms(),
+                    active_count: summary.active_count,
+                    severity: summary.level.as_str(),
+                    snoozed_until_ms,
+                    events,
+                },
+                inner.revision,
+            )
+        };
+        self.publish_revision(revision);
+        response
     }
 
     /// Dispatches notifications to the desktop tray sink (if enabled) and
@@ -1394,13 +1450,25 @@ impl AlertEngine {
         }
     }
 
-    fn publish_summary(&self, summary: AlertStateSummary) {
+    fn publish_revision(&self, revision: u64) {
+        self.revision_tx.send_if_modified(|current| {
+            if revision > *current {
+                *current = revision;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    fn publish_summary(&self, summary: AlertStateSummary, revision: u64) {
         self.level.store(summary.level as u8, Ordering::Release);
         self.state_tx.send_if_modified(|current| {
             let changed = *current != summary;
             *current = summary;
             changed
         });
+        self.publish_revision(revision);
     }
 }
 
@@ -1445,6 +1513,10 @@ struct RuleEval<'a> {
 }
 
 impl EngineInner {
+    fn mark_changed(&mut self) {
+        self.revision = self.revision.saturating_add(1);
+    }
+
     fn is_snoozed_at(&mut self, mono_ms: u64) -> bool {
         self.active_snooze_wall_ms(mono_ms).is_some()
     }
@@ -1455,6 +1527,7 @@ impl EngineInner {
             Some(_) => {
                 self.snoozed_until_mono_ms = None;
                 self.snoozed_until_wall_ms = None;
+                self.mark_changed();
                 None
             }
             None => None,
@@ -1483,13 +1556,18 @@ impl EngineInner {
     }
 
     fn resolve_all(&mut self, wall_ms: u64) {
+        let mut any = false;
         for incident in &mut self.ring {
             if incident.active {
                 incident.active = false;
                 incident.resolved_ms = Some(wall_ms.max(incident.started_ms));
+                any = true;
             }
         }
         self.rules.clear();
+        if any {
+            self.mark_changed();
+        }
     }
 
     /// Resolves any active rule whose sensor, volume, or probe disappeared and
@@ -1530,7 +1608,9 @@ impl EngineInner {
                 let threshold = if let Some(incident) = self.find_incident_mut(id) {
                     incident.active = false;
                     incident.resolved_ms = Some(wall_ms.max(incident.started_ms));
-                    incident.threshold
+                    let t = incident.threshold;
+                    self.mark_changed();
+                    t
                 } else {
                     0.0
                 };
@@ -1578,6 +1658,7 @@ impl EngineInner {
             }
         }
         self.ring.push_back(incident);
+        self.mark_changed();
     }
 
     fn eval_numeric(
@@ -1703,7 +1784,10 @@ impl EngineInner {
                             eval.unit,
                         );
                         incident.message = msg.clone();
-                        (msg, incident.top_processes.clone(), incident.peak)
+                        let procs = incident.top_processes.clone();
+                        let peak = incident.peak;
+                        self.mark_changed();
+                        (msg, procs, peak)
                     } else {
                         let msg = incident_message(
                             &subject,
@@ -1741,6 +1825,7 @@ impl EngineInner {
                             incident.peak,
                             eval.unit,
                         );
+                        self.mark_changed();
                     }
                 }
                 _ => {}
@@ -1762,7 +1847,9 @@ impl EngineInner {
                 let threshold = if let Some(incident) = self.find_incident_mut(id) {
                     incident.active = false;
                     incident.resolved_ms = Some(eval.wall_ms.max(incident.started_ms));
-                    incident.threshold
+                    let t = incident.threshold;
+                    self.mark_changed();
+                    t
                 } else {
                     eval.warning
                 };
@@ -1912,6 +1999,7 @@ impl EngineInner {
                         incident.threshold = threshold;
                         incident.peak = incident.peak.min(pct);
                         incident.message = msg.clone();
+                        self.mark_changed();
                     }
                     if notify {
                         notifications.push(AlertNotification {
@@ -1934,6 +2022,7 @@ impl EngineInner {
                     {
                         incident.peak = pct;
                         incident.message = msg;
+                        self.mark_changed();
                     }
                 }
                 _ => {}
@@ -1953,6 +2042,7 @@ impl EngineInner {
                 if let Some(incident) = self.find_incident_mut(id) {
                     incident.active = false;
                     incident.resolved_ms = Some(wall_ms.max(incident.started_ms));
+                    self.mark_changed();
                 }
                 if was_notified && !snoozed {
                     let body = if bat.ac_plugged {
@@ -2100,8 +2190,12 @@ impl EngineInner {
                 }
                 (RuleAction::UpdatePeak, Some(id)) => {
                     if let Some(incident) = self.find_incident_mut(id) {
-                        incident.peak = incident.peak.min(mins);
-                        incident.message = msg;
+                        let next_peak = incident.peak.min(mins);
+                        if next_peak < incident.peak || incident.message != msg {
+                            incident.peak = next_peak;
+                            incident.message = msg;
+                            self.mark_changed();
+                        }
                     }
                 }
                 _ => {}
@@ -2121,6 +2215,7 @@ impl EngineInner {
                 if let Some(incident) = self.find_incident_mut(id) {
                     incident.active = false;
                     incident.resolved_ms = Some(wall_ms.max(incident.started_ms));
+                    self.mark_changed();
                 }
                 if was_notified && !snoozed {
                     notifications.push(AlertNotification {
@@ -3236,5 +3331,73 @@ mod tests {
         assert_eq!(notes.len(), 1);
         assert_eq!(notes[0].metric, "disk_growth");
         assert_eq!(notes[0].kind, NotificationKind::Resolved);
+    }
+
+    #[test]
+    fn revision_watch_bumps_on_incidents_and_snooze_without_spurious_state_watch_updates() {
+        let engine = engine_with(5, 0);
+        let mut rev_rx = engine.subscribe_revision();
+        let mut state_rx = engine.state_watch();
+        let _ = rev_rx.borrow_and_update();
+        let _ = state_rx.borrow_and_update();
+
+        // Idle evaluation does not bump revision or tray state.
+        engine.evaluate_snapshot_at(&snap_cpu(20.0, None), 1_000, 1_000);
+        assert!(!rev_rx.has_changed().unwrap());
+        assert!(!state_rx.has_changed().unwrap());
+
+        // Snoozing bumps revision (for compact UI) without triggering a tray badge rebuild.
+        assert!(
+            engine
+                .snooze_at(Duration::from_secs(1800), 2_000, 2_000)
+                .is_some()
+        );
+        assert!(rev_rx.has_changed().unwrap());
+        let _ = rev_rx.borrow_and_update();
+        assert!(!state_rx.has_changed().unwrap());
+
+        // Resuming bumps revision; resuming again while already unmuted is a no-op.
+        assert_eq!(engine.snooze_at(Duration::ZERO, 3_000, 3_000), None);
+        assert!(rev_rx.has_changed().unwrap());
+        let _ = rev_rx.borrow_and_update();
+        assert_eq!(engine.snooze_at(Duration::ZERO, 4_000, 4_000), None);
+        assert!(!rev_rx.has_changed().unwrap());
+
+        // Sustained breach bumps both revision and tray state; recovery bumps both again.
+        engine.evaluate_snapshot_at(&snap_cpu(98.0, None), 5_000, 5_000);
+        engine.evaluate_snapshot_at(&snap_cpu(98.0, None), 10_000, 10_000);
+        assert!(rev_rx.has_changed().unwrap());
+        assert!(state_rx.has_changed().unwrap());
+        let _ = rev_rx.borrow_and_update();
+        let _ = state_rx.borrow_and_update();
+
+        // Peak climb bumps revision (so paused drawer sees updated peak) without
+        // triggering a tray badge redraw.
+        engine.evaluate_snapshot_at(&snap_cpu(99.5, None), 11_000, 11_000);
+        assert!(rev_rx.has_changed().unwrap());
+        assert!(!state_rx.has_changed().unwrap());
+        let _ = rev_rx.borrow_and_update();
+
+        // A second alert escalating Warning -> Critical while CPU is already Critical
+        // keeps AlertStateSummary at (Critical, 2) yet still bumps revision.
+        let mut with_mem_warn = snap_cpu(99.5, None);
+        with_mem_warn.mem.percent = 85.0;
+        engine.evaluate_snapshot_at(&with_mem_warn, 12_000, 12_000);
+        engine.evaluate_snapshot_at(&with_mem_warn, 17_000, 17_000);
+        assert!(rev_rx.has_changed().unwrap());
+        assert!(state_rx.has_changed().unwrap());
+        let _ = rev_rx.borrow_and_update();
+        let _ = state_rx.borrow_and_update();
+
+        let mut with_mem_crit = snap_cpu(99.5, None);
+        with_mem_crit.mem.percent = 97.0;
+        engine.evaluate_snapshot_at(&with_mem_crit, 18_000, 18_000);
+        assert!(rev_rx.has_changed().unwrap());
+        assert!(!state_rx.has_changed().unwrap());
+        let _ = rev_rx.borrow_and_update();
+
+        engine.evaluate_snapshot_at(&snap_cpu(15.0, None), 25_000, 25_000);
+        assert!(rev_rx.has_changed().unwrap());
+        assert!(state_rx.has_changed().unwrap());
     }
 }

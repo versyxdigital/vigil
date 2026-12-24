@@ -21,9 +21,13 @@ export global Host {
     callback open-updates();
     // Open a service's address in the browser.
     callback open-url(string);
+    callback set-live(bool);
     callback set-dark(bool);
     callback set-pinned(bool);
     callback set-hud(bool);
+    callback set-alerts-open(bool);
+    // 30 or 120 minutes to mute alert notifications; 0 resumes immediately.
+    callback snooze-alerts(int);
     callback set-cpu-cores-open(bool);
     callback set-net-interfaces-open(bool);
     callback set-services-open(bool);
@@ -396,6 +400,333 @@ export struct DiskRow {
     // The sparkline of its reads and writes (see Charts), or none below
     // zero.
     series: int,
+}
+
+// ─── Active alerts & recent incidents ─────────────────────────────────
+// Slim banner shown while alerts are active, notifications are muted, or
+// the incident drawer is open; hidden when all is quiet.
+
+export struct IncidentRow {
+    // 0 resolved, 1 warning, 2 critical.
+    severity: int,
+    active: bool,
+    badge: string,
+    message: string,
+    timing: string,
+    // Formatted top-3 onset processes, or empty when none were captured.
+    onset: string,
+}
+
+component AlertsPanel inherits Rectangle {
+    // 0 all clear, 1 warning, 2 critical.
+    in property <int> severity;
+    in property <int> active-count;
+    in property <bool> muted;
+    in property <string> summary;
+    in property <string> mute-pill;
+    in property <[IncidentRow]> rows;
+    in-out property <bool> open;
+    callback toggled(bool);
+    callback snooze(int);
+
+    property <color> tone: self.severity == 2 ? Theme.crit
+        : (self.severity == 1 || self.muted) ? Theme.warn : Theme.ok;
+
+    border-radius: 9px;
+    background: Theme.surface;
+    border-width: 1px;
+    border-color: root.tone.with-alpha(0.35);
+    clip: true;
+
+    VerticalLayout {
+        padding: 1px;
+        Rectangle {
+            height: 30px;
+            border-radius: root.open ? 0px : 8px;
+            border-top-left-radius: 8px;
+            border-top-right-radius: 8px;
+            background: root.tone.with-alpha(head.has-hover ? 0.14 : 0.08);
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 8px;
+                spacing: 6px;
+                head := TouchArea {
+                    horizontal-stretch: 1;
+                    min-width: 0;
+                    changed has-hover => {
+                        Pointer.over-link = max(0, Pointer.over-link + (self.has-hover ? 1 : -1));
+                    }
+                    clicked => {
+                        root.open = !root.open;
+                        root.toggled(root.open);
+                    }
+                    HorizontalLayout {
+                        spacing: 7px;
+                        VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 6px;
+                                height: 6px;
+                                border-radius: 3px;
+                                background: root.tone;
+                            }
+                        }
+                        Text {
+                            horizontal-stretch: 1;
+                            min-width: 0;
+                            text: root.summary;
+                            font-size: 10.5px;
+                            font-weight: 600;
+                            color: Theme.text;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+                }
+                if !root.open && (root.muted || root.active-count > 0): VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        height: 18px;
+                        border-radius: 4px;
+                        background: root.tone.with-alpha(quick-btn.has-hover ? 0.28 : 0.16);
+                        border-width: 1px;
+                        border-color: root.tone.with-alpha(0.35);
+                        quick-btn := TouchArea {
+                            changed has-hover => {
+                                Pointer.over-link = max(0, Pointer.over-link + (self.has-hover ? 1 : -1));
+                            }
+                            clicked => {
+                                root.snooze(root.muted ? 0 : 30);
+                            }
+                        }
+                        HorizontalLayout {
+                            padding-left: 6px;
+                            padding-right: 6px;
+                            Text {
+                                text: root.muted ? "Resume" : "Mute 30m";
+                                font-family: Type.mono;
+                                font-weight: 600;
+                                font-size: 9px;
+                                color: root.tone;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+                chevron-area := TouchArea {
+                    width: 16px;
+                    changed has-hover => {
+                        Pointer.over-link = max(0, Pointer.over-link + (self.has-hover ? 1 : -1));
+                    }
+                    clicked => {
+                        root.open = !root.open;
+                        root.toggled(root.open);
+                    }
+                    Icon {
+                        glyph: root.open ? Icons.arrow-up : Icons.arrow-down;
+                        size: 8.5px;
+                        fill: (head.has-hover || chevron-area.has-hover) ? Theme.text : Theme.dim;
+                    }
+                }
+            }
+        }
+        if root.open: VerticalLayout {
+            Rectangle {
+                height: 1px;
+                background: Theme.hair;
+            }
+            Rectangle {
+                height: 26px;
+                background: Theme.elevated.with-alpha(0.5);
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 8px;
+                    spacing: 6px;
+                    Text {
+                        horizontal-stretch: 1;
+                        min-width: 0;
+                        text: root.muted ? root.mute-pill : "Mute notifications";
+                        font-family: Type.mono;
+                        font-size: 9.5px;
+                        color: root.muted ? Theme.warn : Theme.dim;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    if !root.muted: VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            height: 17px;
+                            border-radius: 4px;
+                            background: mute-30.has-hover ? Theme.hover : Theme.surface;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            mute-30 := TouchArea {
+                                changed has-hover => {
+                                    Pointer.over-link = max(0, Pointer.over-link + (self.has-hover ? 1 : -1));
+                                }
+                                clicked => {
+                                    root.snooze(30);
+                                }
+                            }
+                            HorizontalLayout {
+                                padding-left: 6px;
+                                padding-right: 6px;
+                                Text {
+                                    text: "30m";
+                                    font-family: Type.mono;
+                                    font-weight: 600;
+                                    font-size: 9px;
+                                    color: Theme.text;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                    if !root.muted: VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            height: 17px;
+                            border-radius: 4px;
+                            background: mute-120.has-hover ? Theme.hover : Theme.surface;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            mute-120 := TouchArea {
+                                changed has-hover => {
+                                    Pointer.over-link = max(0, Pointer.over-link + (self.has-hover ? 1 : -1));
+                                }
+                                clicked => {
+                                    root.snooze(120);
+                                }
+                            }
+                            HorizontalLayout {
+                                padding-left: 6px;
+                                padding-right: 6px;
+                                Text {
+                                    text: "2h";
+                                    font-family: Type.mono;
+                                    font-weight: 600;
+                                    font-size: 9px;
+                                    color: Theme.text;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                    if root.muted: VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            height: 17px;
+                            border-radius: 4px;
+                            background: Theme.warn.with-alpha(resume-btn.has-hover ? 0.24 : 0.14);
+                            border-width: 1px;
+                            border-color: Theme.warn.with-alpha(0.35);
+                            resume-btn := TouchArea {
+                                changed has-hover => {
+                                    Pointer.over-link = max(0, Pointer.over-link + (self.has-hover ? 1 : -1));
+                                }
+                                clicked => {
+                                    root.snooze(0);
+                                }
+                            }
+                            HorizontalLayout {
+                                padding-left: 6px;
+                                padding-right: 6px;
+                                Text {
+                                    text: "Resume alerts";
+                                    font-family: Type.mono;
+                                    font-weight: 600;
+                                    font-size: 9px;
+                                    color: Theme.warn;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for row in root.rows: Rectangle {
+                property <color> row-tone: !row.active ? Theme.ok
+                    : row.severity == 2 ? Theme.crit : Theme.warn;
+                background: row.active ? row-tone.with-alpha(0.05) : transparent;
+                VerticalLayout {
+                    Rectangle {
+                        height: 1px;
+                        background: Theme.hair;
+                    }
+                    VerticalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        padding-top: 6px;
+                        padding-bottom: 6px;
+                        spacing: 3px;
+                        HorizontalLayout {
+                            spacing: 6px;
+                            VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    height: 14px;
+                                    border-radius: 3px;
+                                    background: row-tone.with-alpha(0.16);
+                                    HorizontalLayout {
+                                        padding-left: 5px;
+                                        padding-right: 5px;
+                                        Text {
+                                            text: row.badge;
+                                            font-family: Type.mono;
+                                            font-weight: 700;
+                                            font-size: 8.5px;
+                                            letter-spacing: 0.6px;
+                                            color: row-tone;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+                            }
+                            Text {
+                                horizontal-stretch: 1;
+                                min-width: 0;
+                                text: row.message;
+                                font-size: 10.5px;
+                                font-weight: 600;
+                                color: Theme.text;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+                        Text {
+                            text: row.timing;
+                            font-family: Type.mono;
+                            font-size: 9.5px;
+                            color: Theme.muted;
+                            overflow: elide;
+                        }
+                        if row.onset != "": Text {
+                            text: row.onset;
+                            font-family: Type.mono;
+                            font-size: 9.5px;
+                            color: Theme.dim;
+                            overflow: elide;
+                        }
+                    }
+                }
+            }
+            if root.rows.length == 0: Rectangle {
+                height: 26px;
+                Rectangle {
+                    y: 0;
+                    height: 1px;
+                    background: Theme.hair;
+                }
+                Text {
+                    x: 10px;
+                    text: "No incidents recorded yet.";
+                    font-size: 10.5px;
+                    color: Theme.muted;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
 }
 
 // ─── Services ─────────────────────────────────────────────────────────
@@ -926,14 +1257,59 @@ component Processes inherits Rectangle {
 // src/native/bar.rs).
 
 component TitleBar inherits BarBack {
+    in property <bool> live: true;
     in property <bool> pinned;
+    property <bool> paused-label: !root.live && root.width >= 390px;
     controls := HorizontalLayout {
-        // Right cluster is 120 px window buttons + 6 px gap + 122 px pill controls = 248 px.
+        // Right cluster is 120 px window buttons + 6 px gap + 154 px pills
+        // (194 px while widened with the PAUSED label) = 280 px or 320 px.
         x: root.width - 126px - self.width;
         y: 0;
         width: self.preferred-width;
         height: 32px;
         spacing: 6px;
+        // Toggle live updates or freeze readings in place (also Spacebar).
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: root.paused-label ? 66px : 26px;
+                height: 20px;
+                border-radius: 10px;
+                background: !root.live ? #eab54f24 : live-btn.has-hover ? #ffffff14 : #ffffff07;
+                border-width: 1px;
+                border-color: !root.live ? #eab54f60 : live-btn.has-hover ? #ffffff1a : #ffffff08;
+                live-btn := TouchArea {
+                    clicked => {
+                        Host.set-live(!root.live);
+                    }
+                }
+                if !root.paused-label: Icon {
+                    glyph: root.live ? Icons.bolt : Icons.pause;
+                    size: 9.5px;
+                    fill: root.live ? #34d399 : #eab54f;
+                }
+                if root.paused-label: HorizontalLayout {
+                    alignment: center;
+                    spacing: 4px;
+                    VerticalLayout {
+                        alignment: center;
+                        Icon {
+                            glyph: Icons.pause;
+                            size: 8.5px;
+                            fill: #eab54f;
+                        }
+                    }
+                    Text {
+                        text: "PAUSED";
+                        font-family: Type.mono-semibold;
+                        font-size: 8.5px;
+                        letter-spacing: 0.4px;
+                        color: #eab54f;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
         // Pin the window above all other windows.
         VerticalLayout {
             alignment: center;
@@ -1366,6 +1742,31 @@ export component CompactWindow inherits Window {
     in-out property <bool> net-interfaces-open;
     in-out property <bool> services-open;
     in-out property <bool> processes-all;
+    in-out property <bool> alerts-open;
+    in-out property <length> scroll-y: 0px;
+    in property <int> alerts-severity;
+    in property <int> alerts-active-count;
+    in property <bool> alerts-muted;
+    in property <string> alerts-summary;
+    in property <string> alerts-mute-pill;
+    in property <[IncidentRow]> alerts;
+    property <bool> alerts-banner-shown: root.alerts-active-count > 0 || root.alerts-muted || root.alerts-open;
+    changed alerts-banner-shown => {
+        if !self.alerts-banner-shown {
+            Pointer.over-link = 0;
+        }
+    }
+    changed alerts-open => {
+        Pointer.over-link = 0;
+    }
+    changed alerts-muted => {
+        Pointer.over-link = 0;
+    }
+    changed alerts-active-count => {
+        if self.alerts-active-count == 0 {
+            Pointer.over-link = 0;
+        }
+    }
     in property <string> update-banner-text;
     in property <string> update-banner-action;
     in property <bool> update-banner-ready;
@@ -1438,9 +1839,10 @@ export component CompactWindow inherits Window {
     // For the program's own hit testing: the bar's height, and how far
     // from the left it is bare (see TitleBar / HudBar).
     out property <length> bar-height: root.hud ? root.height : 33px;
-    // Matches the exact right-side button clusters in TitleBar (126 + 122 = 248 px)
-    // and HudBar (4 + 24 + 4 + 24 + 4 + 24 = 84 px).
-    out property <length> caption-until: root.hud ? root.width - 84px : root.width - 248px;
+    // Matches the exact right-side button clusters in TitleBar (280 px live
+    // or narrow, 320 px with PAUSED label) and HudBar (84 px).
+    out property <length> caption-until: root.hud ? root.width - 84px
+        : root.width - (!root.live && root.width >= 390px ? 320px : 280px);
     // The pointer is over a link or interactive heading.
     out property <bool> over-link: Pointer.over-link > 0;
     // A row or heading the pointer was over may have gone without the
@@ -1485,6 +1887,7 @@ export component CompactWindow inherits Window {
     if !root.hud: TitleBar {
         y: 0;
         width: root.width;
+        live: root.live;
         pinned: root.pinned;
     }
 
@@ -1499,6 +1902,7 @@ export component CompactWindow inherits Window {
             interactive: false;
             content-width: self.width;
             content-height: max(self.height, column.preferred-height);
+            content-y <=> root.scroll-y;
             column := VerticalLayout {
                 width: scroller.width;
                 padding: 8px;
@@ -1560,6 +1964,21 @@ export component CompactWindow inherits Window {
                                 }
                             }
                         }
+                    }
+                }
+                if root.alerts-banner-shown: AlertsPanel {
+                    severity: root.alerts-severity;
+                    active-count: root.alerts-active-count;
+                    muted: root.alerts-muted;
+                    summary: root.alerts-summary;
+                    mute-pill: root.alerts-mute-pill;
+                    rows: root.alerts;
+                    open <=> root.alerts-open;
+                    toggled(v) => {
+                        Host.set-alerts-open(v);
+                    }
+                    snooze(mins) => {
+                        Host.snooze-alerts(mins);
                     }
                 }
                 Card {

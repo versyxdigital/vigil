@@ -14,11 +14,12 @@ use slint::{
 };
 
 use super::spark::{self, HISTORY, Scale};
+use crate::alerts::{AlertSeverity, EventsResponse, Incident, IncidentProcess};
 use crate::config::UsageBand;
 use crate::history::HistoryPoints;
 use crate::native::ui::{
-    Charts, CompactWindow, CpuCoreRow, DiskRow, NetInterfaceRow, ProcessRow, ReadingBand,
-    ServiceRow,
+    Charts, CompactWindow, CpuCoreRow, DiskRow, IncidentRow, NetInterfaceRow, ProcessRow,
+    ReadingBand, ServiceRow,
 };
 use crate::server::probes::ProbeResult;
 use crate::snapshot::{DiskInfo, Snapshot};
@@ -27,6 +28,9 @@ use crate::updater::{UpdatePhase, UpdateSnapshot};
 /// A response slower than this, in milliseconds, counts as slow (the web
 /// dashboard's ``config.services.thresholds.slow``).
 const SLOW_MS: u64 = 800;
+
+/// Maximum number of incidents displayed inside the compact alerts drawer.
+pub const COMPACT_INCIDENT_LIMIT: usize = 6;
 
 /// The sparklines. ``ui/compact.slint`` knows each by a number (see
 /// ``Series::index``).
@@ -322,6 +326,7 @@ pub fn show(ui: &CompactWindow, snapshot: &Snapshot) {
     ui.set_uptime(or_dash(&short_uptime(&snapshot.uptime)).into());
 
     let thresholds = &snapshot.usage_thresholds;
+    let temp_thresholds = &snapshot.temp_thresholds;
     ui.set_cpu_value(percent(snapshot.cpu.usage).into());
     ui.set_cpu_band(reading_band(thresholds.cpu.band(snapshot.cpu.usage)));
     ui.set_cpu_name(snapshot.cpu.name.as_str().into());
@@ -336,7 +341,7 @@ pub fn show(ui: &CompactWindow, snapshot: &Snapshot) {
     if snapshot.cpu.temp > 0.0 && snapshot.cpu.temp.is_finite() {
         ui.set_cpu_temperature(format!("{:.0} °C", snapshot.cpu.temp).into());
         ui.set_hud_cpu_temp(format!("{:.0}°C", snapshot.cpu.temp).into());
-        ui.set_cpu_temperature_band(temperature_band(snapshot.cpu.temp));
+        ui.set_cpu_temperature_band(reading_band(temp_thresholds.cpu.band(snapshot.cpu.temp)));
     } else {
         ui.set_cpu_temperature(SharedString::new());
         ui.set_hud_cpu_temp(SharedString::new());
@@ -362,7 +367,7 @@ pub fn show(ui: &CompactWindow, snapshot: &Snapshot) {
         if gpu.temp > 0.0 && gpu.temp.is_finite() {
             ui.set_gpu_temperature(format!("{:.0} °C", gpu.temp).into());
             ui.set_hud_gpu_temp(format!("{:.0}°C", gpu.temp).into());
-            ui.set_gpu_temperature_band(temperature_band(gpu.temp));
+            ui.set_gpu_temperature_band(reading_band(temp_thresholds.gpu.band(gpu.temp)));
         } else {
             ui.set_gpu_temperature(SharedString::new());
             ui.set_hud_gpu_temp(SharedString::new());
@@ -627,7 +632,10 @@ fn disk_rows(snapshot: &Snapshot) -> Vec<DiskRow> {
             detail.push_str(&format!(" · {b:.0}% busy"));
         }
         let (temp_text, temp_band) = match temp.filter(|t| t.is_finite() && *t > 0.0) {
-            Some(c) => (format!("{c:.0} °C"), drive_temperature_band(c)),
+            Some(c) => (
+                format!("{c:.0} °C"),
+                reading_band(snapshot.temp_thresholds.disk.band(c)),
+            ),
             None => (String::new(), ReadingBand::Normal),
         };
         DiskRow {
@@ -691,6 +699,224 @@ fn disk_rows(snapshot: &Snapshot) -> Vec<DiskRow> {
 pub fn redraw_sparklines(ui: &CompactWindow) {
     let charts = ui.global::<Charts>();
     charts.set_revision(charts.get_revision().wrapping_add(1));
+}
+
+/// Shows active alerts, mute state, and recent incidents in the compact
+/// window's slim alert banner and expandable incident drawer.
+pub fn show_alerts(ui: &CompactWindow, response: &EventsResponse) {
+    let severity = match response.severity {
+        "critical" => 2,
+        "warning" => 1,
+        _ => 0,
+    };
+    let active_count = response.active_count.min(i32::MAX as usize) as i32;
+    let mute_remaining = response
+        .snoozed_until_ms
+        .filter(|&until| until > response.now_ms)
+        .map(|until| format_mute_remaining(until.saturating_sub(response.now_ms)));
+    let muted = mute_remaining.is_some();
+    let mute_pill = mute_remaining
+        .as_deref()
+        .map(|rem| format!("Muted · {rem} left"))
+        .unwrap_or_default();
+    let summary = alerts_summary(response, mute_remaining.as_deref());
+
+    if ui.get_alerts_severity() != severity {
+        ui.set_alerts_severity(severity);
+    }
+    if ui.get_alerts_active_count() != active_count {
+        ui.set_alerts_active_count(active_count);
+    }
+    if ui.get_alerts_muted() != muted {
+        ui.set_alerts_muted(muted);
+    }
+    if ui.get_alerts_summary().as_str() != summary {
+        ui.set_alerts_summary(summary.into());
+    }
+    if ui.get_alerts_mute_pill().as_str() != mute_pill {
+        ui.set_alerts_mute_pill(mute_pill.into());
+    }
+
+    // Only build and diff incident rows while the drawer is actually open so
+    // collapsed 1 Hz ticks never allocate or touch the row model. IncidentRow
+    // has no interactive TouchAreas, so updating rows never resets Pointer.
+    let rows = if ui.get_alerts_open() {
+        incident_rows(&response.events, response.now_ms)
+    } else {
+        Vec::new()
+    };
+    if let Some(rows) = changed(&ui.get_alerts(), rows) {
+        ui.set_alerts(rows);
+    }
+}
+
+/// Concise header sentence for the compact alerts banner.
+fn alerts_summary(response: &EventsResponse, mute_remaining: Option<&str>) -> String {
+    if response.active_count > 0 {
+        let count = response.active_count;
+        let head = if count == 1 {
+            response
+                .events
+                .iter()
+                .find(|e| e.active)
+                .map(|e| format!("1 active · {}", incident_subject(e)))
+                .unwrap_or_else(|| "1 active alert".into())
+        } else {
+            format!("{count} active alerts")
+        };
+        match mute_remaining {
+            Some(rem) => format!("{head} · Muted {rem}"),
+            None => head,
+        }
+    } else if let Some(rem) = mute_remaining {
+        format!("Alerts muted · {rem} left")
+    } else {
+        let recent = response.events.len();
+        if recent == 0 {
+            "All clear".into()
+        } else {
+            format!("All clear · {recent} recent")
+        }
+    }
+}
+
+/// Short subject label for a single active incident in the collapsed banner.
+fn incident_subject(incident: &Incident) -> String {
+    let base = match incident.metric.as_str() {
+        "cpu" => "CPU usage",
+        "cpu_temp" => "CPU temp",
+        "gpu" => "GPU usage",
+        "gpu_temp" => "GPU temp",
+        "memory" => "Memory",
+        "swap" => "Swap",
+        "disk" => "Disk",
+        "disk_temp" => "Drive temp",
+        "disk_growth" => "Disk fill",
+        "battery" => "Battery",
+        "pressure" => "PSI stall",
+        "net_errors" => "Network errors",
+        "probe" => "Service down",
+        "probe_slow" => "Slow service",
+        "probe_tls" => "TLS expiry",
+        _ => "Alert",
+    };
+    if incident.target.is_empty() {
+        base.into()
+    } else {
+        format!("{base} ({})", incident.target)
+    }
+}
+
+/// Orders active incidents first (newest first) followed by newest resolved
+/// incidents, capped to ``COMPACT_INCIDENT_LIMIT``.
+fn incident_rows(events: &[Incident], now_ms: u64) -> Vec<IncidentRow> {
+    let active = events.iter().filter(|e| e.active);
+    let resolved = events.iter().filter(|e| !e.active);
+    active
+        .chain(resolved)
+        .take(COMPACT_INCIDENT_LIMIT)
+        .map(|inc| {
+            let (severity, badge) = if !inc.active {
+                (0, "OK")
+            } else {
+                match inc.severity {
+                    AlertSeverity::Critical => (2, "CRIT"),
+                    AlertSeverity::Warning => (1, "WARN"),
+                }
+            };
+            IncidentRow {
+                severity,
+                active: inc.active,
+                badge: badge.into(),
+                message: inc.message.as_str().into(),
+                timing: format!(
+                    "{} · {}",
+                    format_relative(inc.started_ms, now_ms),
+                    format_duration(inc, now_ms)
+                )
+                .into(),
+                onset: format_onset_processes(&inc.top_processes).into(),
+            }
+        })
+        .collect()
+}
+
+fn format_mute_remaining(remaining_ms: u64) -> String {
+    let mins = remaining_ms.div_ceil(60_000).max(1) as u32;
+    format_mins(mins)
+}
+
+fn format_relative(started_ms: u64, now_ms: u64) -> String {
+    let diff_secs = now_ms.saturating_sub(started_ms) / 1000;
+    if diff_secs < 60 {
+        format!("{diff_secs}s ago")
+    } else if diff_secs < 3600 {
+        format!("{}m ago", diff_secs / 60)
+    } else if diff_secs < 86_400 {
+        let hrs = diff_secs / 3600;
+        let mins = (diff_secs % 3600) / 60;
+        if mins == 0 {
+            format!("{hrs}h ago")
+        } else {
+            format!("{hrs}h {mins}m ago")
+        }
+    } else {
+        format!("{}d ago", diff_secs / 86_400)
+    }
+}
+
+fn format_duration(incident: &Incident, now_ms: u64) -> String {
+    let end = if incident.active {
+        now_ms
+    } else {
+        incident.resolved_ms.unwrap_or(incident.started_ms)
+    };
+    let secs = end.saturating_sub(incident.started_ms) / 1000;
+    let span = if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        let mins = secs / 60;
+        let rem_s = secs % 60;
+        if rem_s == 0 {
+            format!("{mins}m")
+        } else {
+            format!("{mins}m {rem_s}s")
+        }
+    } else {
+        let hrs = secs / 3600;
+        let rem_m = (secs % 3600) / 60;
+        if rem_m == 0 {
+            format!("{hrs}h")
+        } else {
+            format!("{hrs}h {rem_m}m")
+        }
+    };
+    if incident.active {
+        format!("ongoing {span}")
+    } else {
+        format!("lasted {span}")
+    }
+}
+
+fn format_onset_processes(procs: &[IncidentProcess]) -> String {
+    if procs.is_empty() {
+        return String::new();
+    }
+    let items: Vec<String> = procs
+        .iter()
+        .take(3)
+        .map(|p| {
+            let val = if !p.value.is_finite() {
+                "0".to_string()
+            } else if p.value.fract().abs() < 0.05 {
+                format!("{:.0}", p.value)
+            } else {
+                format!("{:.1}", p.value)
+            };
+            format!("{} {val}{}", p.name, p.unit)
+        })
+        .collect();
+    format!("At onset: {}", items.join(" · "))
 }
 
 /// Shows what the service checks last found.
@@ -940,30 +1166,6 @@ fn reading_band(band: UsageBand) -> ReadingBand {
         UsageBand::Normal => ReadingBand::Normal,
         UsageBand::Warning => ReadingBand::Warning,
         UsageBand::Critical => ReadingBand::Critical,
-    }
-}
-
-/// Green to 50 °C, amber to 70, red beyond (the web dashboard's
-/// ``mapTemperatureColor``).
-fn temperature_band(celsius: f64) -> ReadingBand {
-    if celsius > 70.0 {
-        ReadingBand::Critical
-    } else if celsius > 50.0 {
-        ReadingBand::Warning
-    } else {
-        ReadingBand::Normal
-    }
-}
-
-/// Drive temperature bands: green to 45 °C, amber to 60, red beyond
-/// (the web dashboard's ``mapDriveTemperatureColor``).
-fn drive_temperature_band(celsius: f64) -> ReadingBand {
-    if celsius > 60.0 {
-        ReadingBand::Critical
-    } else if celsius > 45.0 {
-        ReadingBand::Warning
-    } else {
-        ReadingBand::Normal
     }
 }
 
@@ -1634,9 +1836,9 @@ mod tests {
     #[test]
     fn battery_drive_temp_and_swap_helpers_handle_bands_and_non_finite_values() {
         use super::{
-            battery_band, battery_detail, battery_percent, drive_temperature_band, format_mins,
-            memory_detail,
+            battery_band, battery_detail, battery_percent, format_mins, memory_detail, reading_band,
         };
+        use crate::config::TempThresholds;
         use crate::native::ui::ReadingBand;
         use crate::snapshot::Battery;
 
@@ -1644,10 +1846,17 @@ mod tests {
         assert_eq!(format_mins(120), "2h");
         assert_eq!(format_mins(135), "2h 15m");
 
-        assert_eq!(drive_temperature_band(45.0), ReadingBand::Normal);
-        assert_eq!(drive_temperature_band(46.0), ReadingBand::Warning);
-        assert_eq!(drive_temperature_band(60.0), ReadingBand::Warning);
-        assert_eq!(drive_temperature_band(61.0), ReadingBand::Critical);
+        let temps = TempThresholds::default();
+        assert_eq!(reading_band(temps.disk.band(54.9)), ReadingBand::Normal);
+        assert_eq!(reading_band(temps.disk.band(55.0)), ReadingBand::Warning);
+        assert_eq!(reading_band(temps.disk.band(64.9)), ReadingBand::Warning);
+        assert_eq!(reading_band(temps.disk.band(65.0)), ReadingBand::Critical);
+        assert_eq!(reading_band(temps.cpu.band(74.9)), ReadingBand::Normal);
+        assert_eq!(reading_band(temps.cpu.band(75.0)), ReadingBand::Warning);
+        assert_eq!(reading_band(temps.cpu.band(90.0)), ReadingBand::Critical);
+        assert_eq!(reading_band(temps.gpu.band(79.9)), ReadingBand::Normal);
+        assert_eq!(reading_band(temps.gpu.band(80.0)), ReadingBand::Warning);
+        assert_eq!(reading_band(temps.gpu.band(92.0)), ReadingBand::Critical);
 
         let discharging_low = Battery {
             percent: 9.0,
@@ -1766,5 +1975,130 @@ mod tests {
         assert!(ifaces[0].up.starts_with("↑ "));
         assert_eq!(ifaces[1].speed.as_str(), "");
         assert_eq!(ifaces[1].issue.as_str(), "3 drop · 1 err");
+    }
+
+    #[test]
+    fn alerts_banner_and_incident_rows_format_and_prioritise_active_first() {
+        use crate::alerts::{AlertSeverity, EventsResponse, Incident, IncidentProcess};
+
+        let now = 1_700_000_600_000u64;
+        let resolved = Incident {
+            id: 2,
+            metric: "disk".into(),
+            target: "D:\\".into(),
+            severity: AlertSeverity::Warning,
+            active: false,
+            started_ms: now - 300_000,
+            resolved_ms: Some(now - 240_000),
+            peak: 86.2,
+            threshold: 80.0,
+            unit: "%".into(),
+            message: "Disk D:\\ reached 86.2% (warning >= 80%)".into(),
+            top_processes: Vec::new(),
+        };
+        let active = Incident {
+            id: 1,
+            metric: "cpu_temp".into(),
+            target: String::new(),
+            severity: AlertSeverity::Critical,
+            active: true,
+            started_ms: now - 95_000,
+            resolved_ms: None,
+            peak: 93.4,
+            threshold: 90.0,
+            unit: "°C".into(),
+            message: "CPU temperature reached 93.4 °C (critical >= 90 °C)".into(),
+            top_processes: vec![
+                IncidentProcess {
+                    pid: 100,
+                    name: "rustc".into(),
+                    value: 64.2,
+                    unit: "%",
+                },
+                IncidentProcess {
+                    pid: 200,
+                    name: "chrome".into(),
+                    value: 12.0,
+                    unit: "%",
+                },
+            ],
+        };
+
+        // Even when the resolved incident is newer (listed first), active rows
+        // appear first in the compact drawer.
+        let rows = super::incident_rows(&[resolved.clone(), active.clone()], now);
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].active);
+        assert_eq!(rows[0].severity, 2);
+        assert_eq!(rows[0].badge.as_str(), "CRIT");
+        assert_eq!(rows[0].timing.as_str(), "1m ago · ongoing 1m 35s");
+        assert_eq!(rows[0].onset.as_str(), "At onset: rustc 64.2% · chrome 12%");
+
+        assert!(!rows[1].active);
+        assert_eq!(rows[1].severity, 0);
+        assert_eq!(rows[1].badge.as_str(), "OK");
+        assert_eq!(rows[1].timing.as_str(), "5m ago · lasted 1m");
+        assert_eq!(rows[1].onset.as_str(), "");
+
+        // Linux PSI incidents use metric "pressure" and include their target.
+        let psi = Incident {
+            id: 3,
+            metric: "pressure".into(),
+            target: "CPU".into(),
+            severity: AlertSeverity::Warning,
+            active: true,
+            started_ms: now - 7_200_000,
+            resolved_ms: None,
+            peak: 31.0,
+            threshold: 25.0,
+            unit: "%".into(),
+            message: "CPU stall pressure reached 31.0% (warning >= 25%)".into(),
+            top_processes: Vec::new(),
+        };
+        let psi_resp = EventsResponse {
+            now_ms: now,
+            active_count: 1,
+            severity: "warning",
+            snoozed_until_ms: None,
+            events: vec![psi.clone()],
+        };
+        assert_eq!(
+            super::alerts_summary(&psi_resp, None),
+            "1 active · PSI stall (CPU)"
+        );
+        let psi_rows = super::incident_rows(&[psi], now);
+        assert_eq!(psi_rows[0].timing.as_str(), "2h ago · ongoing 2h");
+
+        let active_resp = EventsResponse {
+            now_ms: now,
+            active_count: 1,
+            severity: "critical",
+            snoozed_until_ms: None,
+            events: vec![resolved.clone(), active.clone()],
+        };
+        assert_eq!(
+            super::alerts_summary(&active_resp, None),
+            "1 active · CPU temp"
+        );
+        assert_eq!(
+            super::alerts_summary(&active_resp, Some("28m")),
+            "1 active · CPU temp · Muted 28m"
+        );
+
+        let muted_only = EventsResponse {
+            now_ms: now,
+            active_count: 0,
+            severity: "ok",
+            snoozed_until_ms: Some(now + 28 * 60_000),
+            events: vec![resolved],
+        };
+        assert_eq!(
+            super::alerts_summary(&muted_only, Some("28m")),
+            "Alerts muted · 28m left"
+        );
+        assert_eq!(
+            super::alerts_summary(&muted_only, None),
+            "All clear · 1 recent"
+        );
     }
 }

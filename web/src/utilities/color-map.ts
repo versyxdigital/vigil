@@ -1,4 +1,5 @@
 import type { ColorMap } from "@/interfaces/ColorMap";
+import { tempBand, type TempMetric, type TempThresholds } from "@/utilities/usage";
 
 export const mapTextContrast = <ColorMap>{
   dark: "white",
@@ -9,17 +10,19 @@ export const mapTextContrast = <ColorMap>{
   light: "dark",
 };
 
-export const mapTemperatureColor = (value: number) => {
-  if (value > 70) return "var(--status-crit)";
-  if (value > 50) return "var(--status-warn)";
+export const mapTemperatureColor = (
+  value: number,
+  metric: TempMetric = "cpu",
+  thresholds?: TempThresholds,
+) => {
+  const band = tempBand(value, metric, thresholds);
+  if (band === "critical") return "var(--status-crit)";
+  if (band === "warning") return "var(--status-warn)";
   return "var(--status-ok)";
 };
 
-export const mapDriveTemperatureColor = (value: number) => {
-  if (value > 60) return "var(--status-crit)";
-  if (value > 45) return "var(--status-warn)";
-  return "var(--status-ok)";
-};
+export const mapDriveTemperatureColor = (value: number, thresholds?: TempThresholds) =>
+  mapTemperatureColor(value, "disk", thresholds);
 
 export const mapSpeedtestColor = (metric: string, { min, max }: { min: number; max: number }) => {
   const value = parseInt(metric);

@@ -1,5 +1,6 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { mount } from "@vue/test-utils";
+import * as colorMap from "@/utilities/color-map";
 import GpuDetail from "../../stats/GpuDetail.vue";
 
 describe("GpuDetail", () => {
@@ -57,5 +58,23 @@ describe("GpuDetail", () => {
       props: { detail: { ...detail, fan_rpm: 1200 } },
     });
     expect(fanOnly.text()).toContain("FAN1200 RPM");
+  });
+
+  it("colours GPU temperature using configured tempThresholds", () => {
+    const spy = vi.spyOn(colorMap, "mapTemperatureColor");
+    mount(GpuDetail, { props: { detail: { ...detail, temp: 74 } } });
+    expect(spy).toHaveBeenLastCalledWith(74, "gpu", undefined);
+    expect(spy.mock.results.at(-1)?.value).toBe("var(--status-ok)");
+
+    const custom = { gpu: { warning: 65, critical: 74 } };
+    mount(GpuDetail, {
+      props: {
+        detail: { ...detail, temp: 74 },
+        tempThresholds: custom,
+      },
+    });
+    expect(spy).toHaveBeenLastCalledWith(74, "gpu", custom);
+    expect(spy.mock.results.at(-1)?.value).toBe("var(--status-crit)");
+    spy.mockRestore();
   });
 });

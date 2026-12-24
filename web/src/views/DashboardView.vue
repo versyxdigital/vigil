@@ -26,7 +26,7 @@ import CompactDashboard from "@/components/compact/CompactDashboard.vue";
 import { useCompactLayout } from "@/composables/useCompactLayout";
 import { useWindowFrame } from "@/composables/useWindowFrame";
 import { useEvents } from "@/composables/useEvents";
-import { usageBand } from "@/utilities/usage";
+import { tempBand, usageBand } from "@/utilities/usage";
 import { formatLinkSpeed as formatSpeed, memoryName } from "@/utilities/hardware";
 import { zipNullableSeries, zipSeries } from "@/utilities/chart-window";
 import { downloadHistoryCsv } from "@/utilities/csv-export";
@@ -114,18 +114,12 @@ const chartColumn = computed(() =>
 const chartWindowLabel = computed(
   () => CHART_WINDOWS.find((w) => w.ms === chartWindowMs.value)?.label ?? "30s",
 );
-const cpuTempBand = computed(() => {
-  const t = system.realtime.cpu?.temp ?? 0;
-  if (t > 70) return "critical" as const;
-  if (t > 50) return "warning" as const;
-  return "normal" as const;
-});
-const gpuTempBand = computed(() => {
-  const t = system.realtime.gpu?.temp ?? 0;
-  if (t > 70) return "critical" as const;
-  if (t > 50) return "warning" as const;
-  return "normal" as const;
-});
+const cpuTempBand = computed(() =>
+  tempBand(system.realtime.cpu?.temp, "cpu", system.tempThresholds),
+);
+const gpuTempBand = computed(() =>
+  tempBand(system.realtime.gpu?.temp, "gpu", system.tempThresholds),
+);
 
 // Lazy seed getters: read non-reactive ``longHistory`` only when a chart
 // runs ``draw()`` (mount, resize, timeframe switch, or history hydration)
@@ -284,6 +278,7 @@ onBeforeMount(async () => {
                   :band="bands.cpu"
                   :detail="system.live ? system.realtime.cpu : system.data.cpu"
                   :thresholds="system.usageThresholds"
+                  :temp-thresholds="system.tempThresholds"
                 />
               </template>
             </StatCard>
@@ -294,6 +289,7 @@ onBeforeMount(async () => {
                 <GpuDetail
                   :detail="gpu"
                   :band="bands.gpu"
+                  :temp-thresholds="system.tempThresholds"
                   :gpus="gpus"
                   :selected-index="activeGpuIdx"
                   @select="selectedGpuIdx = $event"
@@ -824,6 +820,7 @@ onBeforeMount(async () => {
               <div class="panel-body">
                 <DiskList
                   :thresholds="system.usageThresholds"
+                  :temp-thresholds="system.tempThresholds"
                   :disks="
                     system.live && system.realtime.disks?.length
                       ? system.realtime.disks

@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 
-use crate::config::UsageThresholds;
+use crate::config::{TempThresholds, UsageThresholds};
 
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
@@ -38,6 +38,7 @@ pub struct Snapshot {
     pub interfaces: Vec<String>,
     pub network_stats: BTreeMap<String, NetIfaceStats>,
     pub usage_thresholds: UsageThresholds,
+    pub temp_thresholds: TempThresholds,
 }
 
 #[derive(Serialize, Clone, Debug, Default)]
@@ -332,6 +333,7 @@ pub struct HttpSystemView<'a> {
     #[serde(skip_serializing_if = "<[Process]>::is_empty")]
     pub processes_by_gpu: &'a [Process],
     pub usage_thresholds: &'a UsageThresholds,
+    pub temp_thresholds: &'a TempThresholds,
 }
 
 /// WebSocket frame projection. It began as the Python collector's
@@ -364,6 +366,7 @@ pub struct WsSystemView<'a> {
     #[serde(skip_serializing_if = "<[Process]>::is_empty")]
     pub processes_by_gpu: &'a [Process],
     pub usage_thresholds: &'a UsageThresholds,
+    pub temp_thresholds: &'a TempThresholds,
 }
 
 /// HTTP `/network` projection. Mirrors ``server/http/network.py``.
@@ -394,6 +397,7 @@ impl Snapshot {
             processes_by_cpu: &self.processes_by_cpu,
             processes_by_gpu: &self.processes_by_gpu,
             usage_thresholds: &self.usage_thresholds,
+            temp_thresholds: &self.temp_thresholds,
         }
     }
 
@@ -416,6 +420,7 @@ impl Snapshot {
             processes_by_cpu: &self.processes_by_cpu,
             processes_by_gpu: &self.processes_by_gpu,
             usage_thresholds: &self.usage_thresholds,
+            temp_thresholds: &self.temp_thresholds,
         }
     }
 
@@ -700,6 +705,19 @@ mod tests {
             assert_eq!(json["battery"]["time_remaining_mins"], 45);
             assert_eq!(json["network_interfaces"][0]["speed_mbps"], 1000);
             assert_eq!(json["disks"][0]["temp"], 39.0);
+            assert_eq!(json["temp_thresholds"]["cpu"]["warning"], 75.0);
+            assert_eq!(json["temp_thresholds"]["gpu"]["critical"], 92.0);
+            assert_eq!(json["temp_thresholds"]["disk"]["warning"], 55.0);
+        }
+
+        full.temp_thresholds.cpu.warning = 68.0;
+        full.temp_thresholds.cpu.critical = 84.0;
+        for json in [
+            serde_json::to_value(full.http_view()).unwrap(),
+            serde_json::to_value(full.ws_view()).unwrap(),
+        ] {
+            assert_eq!(json["temp_thresholds"]["cpu"]["warning"], 68.0);
+            assert_eq!(json["temp_thresholds"]["cpu"]["critical"], 84.0);
         }
     }
 }

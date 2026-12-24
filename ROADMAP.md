@@ -69,15 +69,15 @@ Vigil ships as one self-contained Rust binary organised across three surfaces:
 
 ---
 
-## 5. Compact Alerts, Threshold Parity & Live Freeze *(Next Up)*
+## 5. Compact Alerts, Threshold Parity & Live Freeze *(In Progress)*
 
-- `[ ]` **Active Alerts Banner, Incident Drawer & Quick Snooze**
+- `[~]` **Active Alerts Banner, Incident Drawer & Quick Snooze**
   - **Target layers:** `collector-core`, `native-desktop`
   - **Scope:** Close the tray-balloon click dead end (`NIN_BALLOONUSERCLICK`) by wiring `Feed.alerts` directly into the native compact window: display a slim warning/critical/muted banner (matching the existing update banner style) with one-click **Mute 30m / 2h / Resume** actions, and expand on click into a compact incident drawer listing active and recent breaches with peak vs threshold, elapsed duration, and top-3 onset culprit processes.
-- `[ ]` **Live / Pause Freeze Toggle in Compact Title Bar**
+- `[~]` **Live / Pause Freeze Toggle in Compact Title Bar**
   - **Target layers:** `native-desktop`
   - **Scope:** Expose the already-wired `CompactWindow.live` state directly in the compact title bar as a clickable Live / Paused pill (with a clear paused indicator and `Space` shortcut) so users can freeze fast-moving process rankings or sparkline spikes in place without opening Settings.
-- `[ ]` **Configured `temp_thresholds` Across Snapshot, Compact & HUD**
+- `[~]` **Configured `temp_thresholds` Across Snapshot, Compact & HUD**
   - **Target layers:** `collector-core`, `native-desktop`, `web-dashboard`
   - **Scope:** Include `temp_thresholds` on `Snapshot` (matching `usage_thresholds`) and replace hardcoded 50/70 °C and 45/60 °C colour bands in compact, HUD, and web views so CPU, GPU, and drive temperature badges always honour user-configured thresholds from `settings.json`.
 

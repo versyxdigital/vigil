@@ -232,6 +232,8 @@ export const useSystemStore = defineStore("system", {
   getters: {
     usageThresholds: (state) =>
       (state.live ? state.realtime.usage_thresholds : undefined) ?? state.data.usage_thresholds,
+    tempThresholds: (state) =>
+      (state.live ? state.realtime.temp_thresholds : undefined) ?? state.data.temp_thresholds,
     /** What the navbar's chip shows. */
     status: (state): ConnectionStatus => {
       if (state.connectionType === "http") return state.failed ? "offline" : "static";
@@ -624,6 +626,7 @@ export const useSystemStore = defineStore("system", {
     liveUpdate(realtime: RealtimeSystemResponse) {
       this.$patch({ realtime });
       this.realtime.usage_thresholds = realtime.usage_thresholds;
+      this.realtime.temp_thresholds = realtime.temp_thresholds;
       this.realtime.gpu = realtime.gpu ?? null;
       this.realtime.processes = realtime.processes ?? [];
       this.realtime.processes_by_cpu = realtime.processes_by_cpu ?? [];

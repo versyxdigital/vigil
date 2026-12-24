@@ -249,6 +249,13 @@ pub fn theme_changed(dark: bool) {
     }
 }
 
+/// The compact window switched following the readings live on or off.
+pub fn live_changed(live: bool) {
+    if let Some(open) = open() {
+        open.view.show_live(live);
+    }
+}
+
 /// Closes the window, if it is open, and remembers where it was. With it
 /// closed already this does nothing, so it is safe to call again: the
 /// tray closes it as the session ends and once more on the way out.
@@ -271,6 +278,7 @@ impl Open {
     fn look(&self) {
         self.view.show(self.panel.status());
         let look = config::window_look();
+        self.view.show_live(look.live);
         self.view.show_hud_prefs(
             look.hud_click_through,
             look.hud_show_temps,
