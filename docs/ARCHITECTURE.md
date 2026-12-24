@@ -58,8 +58,10 @@ src/
 │                        optional api_token; MIN_/MAX_PROBE_TIMEOUT;
 │                        window.json (private port, Compact/HUD/Full/Settings places,
 │                        theme, live, always-on-top pin, HUD mode, HudPrefs overlay/opacity/
-│                        taskbar/segment toggles, expanded panel states, process sort order,
-│                        tray meter, show/hide & click-through hotkeys, and updater prefs)
+│                        taskbar/segment toggles, expanded panel states, active GPU adapter
+│                        index, expanded disk mountpoint keys, sparkline span & temps mode,
+│                        process sort order, tray meter, show/hide & click-through hotkeys,
+│                        and updater prefs)
 ├── desktop.rs           Windows desktop & tray helpers: global hotkey parser, HKCU Run
 │                        startup registry helper, live tray tooltip formatter, 8-step
 │                        quantised CPU/RAM tray meter icon & alert badge renderer
@@ -86,7 +88,8 @@ src/
 │                        magnetic snapping & SnapAnchor docking, mode switching, track
 │                        bounds, DPI changes, taskbar icons)
 ├── history.rs           bounded in-memory ring buffer (900 samples, columnar, including
-│                        CPU/GPU temps) feeding GET /history and seeding compact sparklines
+│                        CPU/GPU temps plus internal #[serde(skip)] secondary-GPU rings)
+│                        feeding GET /history and seeding compact sparklines
 ├── window.rs            Windows: the full dashboard's window, a WebView2 control;
 │                        a quit while it is being made is no failure (not_made)
 ├── window_none.rs       its stand-in where it isn't built (MinGW without the feature)
@@ -105,15 +108,20 @@ src/
 │                        mouse, keyboard, hit testing, Slint's clock)
 ├── compact/             the Vigil window: a compact dashboard
 │   ├── mod.rs           which parts build where; what the tray calls
-│   ├── view.rs          words the readings, server status, alerts and process drill-down
-│   │                    metadata; keeps the sparklines' last 60 readings
-│   ├── spark.rs         the sparklines' curves and the tint under them
+│   ├── view.rs          words the readings, server status, alerts, multi-GPU adapters,
+│   │                    expanded disk I/O, memory DIMM slots/swap, service TLS/uptime
+│   │                    badges and process drill-down metadata; keeps up to 900 samples
+│   │                    (15 m) for interactive 1m/5m/15m Load/Temps sparklines & hover
+│   ├── spark.rs         the sparklines' monotone curves, min/max decimation, native-DPI
+│   │                    composited bitmap renderer, and undecimated hover inspection
 │   ├── shortcuts.rs     platform-neutral keyboard shortcut and scroll-key resolver
 │   ├── host.rs          Windows: the window, fed from the sampler, server status, updates
 │   │                    and alerts (Feed); title-bar Live/Pause toggle, status dot, hover
 │   │                    tooltips, transient toasts, Win32 chrome & read-only process
 │   │                    context menus, keyboard shortcuts/scrolling, diagnostics copy,
-│   │                    Alerts drawer & quick snooze (show_alerts), and link validation
+│   │                    Alerts drawer & quick snooze (show_alerts), multi-GPU selection,
+│   │                    expanded disk persistence, sparkline span/temps controls, and
+│   │                    link validation
 │   └── tests.rs         draws the window into a picture on every platform
 ├── settings/            the Settings window
 │   ├── mod.rs           which parts build where; what the tray calls
@@ -916,12 +924,35 @@ renderer, with no WebView2, no GPU and no windowing library.
   toggle, Alerts drawer toggle, HUD alert-dot jump to Alerts/Services, quick
   alert snooze/resume, server status,
   diagnostics copy, manual service recheck, context menus, process copy/locate,
-  Task Manager launch, a link, the theme, or persisting look/sort state)
+  Task Manager launch, active GPU adapter selection, Disk I/O drawer toggle,
+  sparkline span / temperature-mode switches, a link, the theme, or persisting
+  look/sort state)
   rather than acting at once, because a press arrives while Slint is
-  handling the mouse. Only `http://` and `https://` service rows are
+  handling the mouse. The Services header includes a manual **Recheck** button
+  (`Host.recheck-services` → `Ask::RecheckServices`; icon-only below 384 px and
+  disabled as *Checking* while a sweep is in flight) that invalidates the probe
+  cache and triggers a fresh sweep immediately. Each service row surfaces
+  expiring HTTPS leaf certificates (`TLS Nd` warning ≤ 14 d, critical ≤ 3 d, or
+  `TLS expired`; healthy certs > 14 d stay hidden, while expiring rows
+  auto-surface even when Services is collapsed) and rolling `uptime_percent`
+  badges (`>= 99%` normal, `< 99%` amber, `< 90%` red). Only `http://` and
+  `https://` service rows are
   clickable (rows for `tcp://` checks carry a `TCP` badge and ignore clicks);
   a pressed link opens in the default browser only if it passes
   `link_to_open` (`config::is_web_address`).
+- **Multi-GPU switcher, memory slots/swap, CPU sensor source, and expandable
+  disks.** When `Snapshot.gpus` reports more than one readable adapter, the GPU
+  card shows an inline `#N` active-adapter tag and expands into a clickable
+  per-adapter drawer displaying every GPU's usage, VRAM, power draw / fan RPM,
+  temperature, and meter; selecting an adapter updates the headline GPU card,
+  the HUD strip's GPU/VRAM readout, and the GPU sparkline (persisted as
+  `gpu_index` and `gpu_adapters_open` in `window.json`), while single-GPU
+  machines remain unexpandable. The Memory card shows SMBIOS DIMM occupancy
+  (`slots_used`/`slots_total`, e.g. `2/4 slots`) beside the module name and
+  colours active swap usage against the 80% / 95% warning/critical bands. The
+  expanded CPU drawer includes a footer naming the active `cpu.temp_source`
+  (making CPU expandable even when a host reports a temperature sensor without
+  per-core counters).
 - **A card per disk.** The Disk cards are a list (`DiskRow` in the
   layout), one for each disk `view.rs` picks from the snapshot's `disks`:
   everything listed except what has no size, Linux's loop devices and a
@@ -930,8 +961,12 @@ renderer, with no WebView2, no GPU and no windowing library.
   when another is unplugged. A disk without its own `io` gets no rate and no
   sparkline, unless it is the only one shown, when the machine's `disk_io`
   stands in. A snapshot that lists no disks gets one card for the primary
-  `disk`. Rows are changed where they stand; only a different number of
-  disks builds the cards again.
+  `disk` (keyed as `PRIMARY_DISK_KEY`). Clicking any Disk card that has I/O
+  counters or a filesystem type expands an inline drawer (`disks_open` in
+  `window.json`, capped at 32 keys) showing split Read/Write throughput, IOPS,
+  `avg_await_ms`, `queue_depth`, and uppercase filesystem badge (populated only
+  while expanded so collapsed 1 s ticks stay free). Rows are changed where they
+  stand; only a different number of disks builds the cards again.
 - **Top processes** are sorted by CPU, GPU or memory from the column
   headings, with the chosen order persisted in `window.json` (`process_sort`,
   omitted when `cpu`). The GPU column shows whenever a process in `processes`
@@ -966,7 +1001,8 @@ renderer, with no WebView2, no GPU and no windowing library.
   *Hide from taskbar & Alt+Tab* (in HUD mode), **Snap to ▸** (six monitor
   work-area anchors in HUD mode), **Opacity ▸** (`100%`–`60%` plus *Brighten
   on hover* in HUD mode), **HUD segments ▸** (`Temperatures`, `GPU VRAM`,
-  `Network`, `Disk I/O`, `Battery`), Pause/Resume, Recheck services, Dark
+  `Network`, `Disk I/O`, `Battery`), **Sparklines ▸** (`1 minute`, `5 minutes`,
+  `15 minutes`, and `Temperature curves` in compact card mode), Pause/Resume, Recheck services, Dark
   theme, Copy diagnostics
   (reusing `diagnostics::build_markdown`), Full dashboard, Open in browser
   (greyed when not serving), Settings, and Hide to tray. Both popup menus
@@ -974,21 +1010,39 @@ renderer, with no WebView2, no GPU and no windowing library.
   before `TrackPopupMenu`, and re-check window liveness before acting.
   [shortcuts.rs](../src/compact/shortcuts.rs) maps `WM_KEYDOWN` to native
   shortcuts (`Esc`, `P`, `H`, `T`, `F`, `Ctrl+,`, `Ctrl+Shift+C` in both
-  modes; `Space`, `R`, `Up`, `Down`, `PageUp`, `PageDown`, `Home`, `End` in
+  modes; `Space`, `R`, `1`/`2`/`3` and Numpad `1`–`3` for sparkline spans, `M`
+  for Load/Temps curves, `Up`, `Down`, `PageUp`, `PageDown`, `Home`, `End` in
   compact card view), flushing `surface::tick()` before keyboard scrolls and
   clearing stale hover state when content scrolls out from under a
   stationary cursor. When cards overflow vertically, the 8 px right page
   margin hosts an interactive draggable scrollbar supporting thumb drag and
   track click-to-jump with automatic clamping when content shrinks.
-- **Sparklines.** `view.rs` keeps the last 60 values of each series. The
-  layout draws a sparkline through two `pure` callbacks, `Charts.line` (an
-  SVG path from `spark::line`) and `Charts.tint` (the picture under it from
-  `spark::tint`), which run again when `view.rs` bumps `Charts.revision`
-  after a reading is shown. The layout knows each series by a number that
-  `Series::index` in view.rs gives it: 0 CPU, 1 memory, 2 all disks' I/O,
-  3 sent, 4 received, 5 GPU, 100 + n for the n-th Disk card, and -1 for
-  none. A new series needs a number on both sides.
-- **Size.** The first time, it opens at 420×580 (pixels at 100% scaling),
+- **Interactive sparklines.** `view.rs` keeps up to 900 timestamped readings
+  per series (15 minutes at 1 s), seeded from `HistoryStore::tail(900)` on
+  open, pause-to-resume, and static 30 s refreshes (including internal
+  `#[serde(skip)]` secondary-GPU usage and temperature rings), and appended in
+  O(1) on live ticks. A slim 22 px `TrendBar` between Platform and CPU provides
+  a `1m` / `5m` / `15m` span selector (`spark_span`) and a conditional
+  `Load` / `Temps` toggle (`spark_temps`, hidden when neither CPU nor the
+  selected GPU has temperature history; single-sensor hosts fall back to Load
+  per card rather than drawing a blank curve). For 5 m and 15 m spans,
+  `spark.rs` decimates curves with min/max buckets bounded to 60–160 vertices
+  against logical width so spikes stay crisp and software rendering stays fast.
+  Each card renders its secondary curve (Network TX), soft vertical fade tint,
+  and primary antialiased monotone curve through one `pure` callback
+  (`Charts.render` → `spark::render`) into a native-DPI RGBA bitmap, avoiding
+  SVG reparsing and ensuring exact partial dirty-rect clipping under Slint's
+  `ReusedBuffer` software renderer whenever the hover crosshair moves across a
+  sparkline. Hovering any sparkline invokes `Charts.cursor` and
+  `Charts.inspect` over the full undecimated visible window to paint a 1 px
+  vertical crosshair, 4 px curve dot(s), and a pixel-snapped floating readout
+  pill (`value`, relative sample age, `avg · peak`) that flips below near
+  `TitleBar` and clears on pointer exit, scroll, `forget-pointer()`, or HUD
+  transitions. The layout knows each series by a number that `Series::index`
+  gives it: 0 CPU, 1 memory, 2 all disks' I/O, 3 sent, 4 received, 5 GPU, 6 CPU
+  temperature (sparse), 7 GPU temperature (sparse), 100 + n for the n-th Disk
+  card, and -1 for none. A new series needs a number on both sides.
+- **Size.** The first time, it opens at 420×608 (pixels at 100% scaling),
   52 taller with a GPU, 61 taller with a battery, and 61 taller for each disk
   card after the first (counting up to four), scaled for the display and
   centred on the primary display's work area; after that, where
@@ -1057,16 +1111,20 @@ renderer, with no WebView2, no GPU and no windowing library.
   the compact window's own.
 - **Painting the layout.** Shared Slint components use solid surfaces
   from `Theme`. The mark is a set of flat violet faces. `spark.rs`
-  paints the tint under each sparkline (scaling its vertical padding with
-  `Charts.scale` so strokes and fills stay aligned on dense displays). The
+  rasterises each sparkline's curves and vertical fade tint at physical pixel
+  resolution (scaling vertical padding and stroke widths with `Charts.scale`
+  so dense displays stay razor-sharp). The
   compact window’s title bar uses the mark and controls (including the
   Live/Pause toggle pill), and the Settings
   title bar reads **Settings**. On `WM_SETCURSOR`, the compact window shows
   the pointing hand over the title-bar server status dot, the HUD alert /
   degraded-service dot pill, the Alerts banner
-  header and quick mute/resume pills, expandable CPU and Network cards, the
-  update banner, service links, the Services header, "View all", enabled
-  process sort headings, process rows, and inline process action pills. The expandable CPU per-core grid and per-interface network list
+  header and quick mute/resume pills, `TrendBar` span and Load/Temps chips,
+  expandable CPU, multi-GPU (and adapter rows), Disk I/O, and Network cards, the
+  update banner, service links, the Services header and manual Recheck button,
+  "View all", enabled process sort headings, process rows, and inline process
+  action pills. The expandable CPU per-core grid, multi-GPU adapter drawer,
+  Disk I/O drawers, and per-interface network list
   skip model updates while collapsed (populating immediately from the cached
   snapshot when clicked open). While minimised, restoring catches up
   with the latest reading only when live or when the 30 s static timer
@@ -1326,10 +1384,15 @@ can't read counts as empty.
 | `hud_show_disk` | `true` when the compact disk I/O pill is shown in the HUD strip (written only while true) |
 | `hud_show_battery` | `true` when the compact Battery % readout (with charging bolt) is shown in the HUD strip (written only while true) |
 | `cpu_cores_open` | `true` while the compact window's CPU card per-core grid is expanded (written only while true) |
+| `gpu_adapters_open` | `true` while the compact window's multi-GPU adapter drawer is expanded (written only while true) |
+| `gpu_index` | selected GPU adapter index for the compact GPU card, sparkline and HUD strip (leniently deserialised; omitted when `0`) |
+| `disks_open` | deduplicated array of expanded Disk card mountpoint keys (capped at 32 entries; omitted when empty) |
 | `net_interfaces_open` | `true` while the compact window's Network card interface list is expanded (written only while true) |
 | `services_open` | `true` while the compact window's Services panel is expanded (written only while true) |
 | `processes_all` | `true` while the compact window's Top Processes panel is expanded to View all (written only while true) |
 | `process_sort` | `"gpu"` or `"memory"` for Top Processes sort order (omitted when `"cpu"`, unknown values fall back to CPU) |
+| `spark_span` | `"5m"` or `"15m"` for compact sparkline time span (omitted when `"1m"`, unknown values fall back to `1m`) |
+| `spark_temps` | `true` when CPU and GPU compact sparklines display temperature curves instead of utilisation (written only while true) |
 | `tray_meter` | `true` when the opt-in 8-step CPU/RAM tray meter icon is enabled (written only while true) |
 | `hotkey` | canonical global show/hide hotkey chord such as `"Ctrl+Shift+V"` (omitted when empty) |
 | `click_through_hotkey` | canonical global Click-through HUD hotkey chord such as `"Ctrl+Shift+X"` (omitted when empty) |
@@ -1408,7 +1471,7 @@ collector.
 | Where | Runs on | Covers |
 |---|---|---|
 | `compact/tests.rs`, `settings/tests.rs` | every platform | draw the windows without a screen and check pixels; Settings' also type and press. `VIGIL_PREVIEW_DIR` saves the pictures |
-| `compact/view.rs`, `compact/spark.rs`, `compact/shortcuts.rs`, `desktop.rs`, `settings/form.rs`, `settings/log.rs`, `native/{surface,bar,keys,clipboard,snap}.rs`, `ico.rs` | every platform | the wording, compact server status, HUD VRAM/share/alert-dot and process drill-down metadata, compact HUD rates, non-finite process guards, disk and history rules, sparkline curves and HiDPI tint padding, keyboard shortcut/modifier/HUD/auto-repeat mapping, magnetic monitor-edge/corner snapping, DWM inset maths and opacity-to-alpha conversion, hotkey parsing, startup command quoting, live tray tooltips, 8-step meter icon and badge rendering, form verdicts, log folding, pixel blending, hit-test parts (compact, status-dot exclusion and HUD), key mapping, bounded UTF-16 clipboard decoding, icon picking (including the real favicon.ico) |
+| `compact/view.rs`, `compact/spark.rs`, `compact/shortcuts.rs`, `desktop.rs`, `settings/form.rs`, `settings/log.rs`, `native/{surface,bar,keys,clipboard,snap}.rs`, `ico.rs` | every platform | the wording, compact server status, multi-GPU rows/switching, expanded disk I/O, memory DIMM slots & swap bands, service TLS/uptime badges, HUD VRAM/share/alert-dot and process drill-down metadata, compact HUD rates, non-finite process guards, disk and 900-sample history rules, sparkline decimation, sparse temperature curves, native-DPI composited rendering and undecimated hover inspection, keyboard shortcut/modifier/HUD/auto-repeat mapping, magnetic monitor-edge/corner snapping, DWM inset maths and opacity-to-alpha conversion, hotkey parsing, startup command quoting, live tray tooltips, 8-step meter icon and badge rendering, form verdicts, log folding, pixel blending, hit-test parts (compact, status-dot exclusion and HUD), key mapping, bounded UTF-16 clipboard decoding, icon picking (including the real favicon.ico) |
 | `compact/host.rs`, `settings/host.rs` | Windows | the real windows: open, paint, mouse, keyboard shortcuts/scrolling, HUD `WS_EX_TOOLWINDOW` / `OverlayStyle` opacity & bypass / `WM_MOVING` magnetic snapping / `snap_to_anchor`, context menu commands, process image lookup/sanitisation, keys (Settings, with a stand-in supervisor), close, and close again; which service links open (`link_to_open`) |
 | `tray.rs`, `window.rs`, `frame.rs`, `native/shell.rs` | Windows | the menu's status words, tooltip, colour-code stripping, the menu's dot, `PendingUrl` coalescing, the sign-out wait (`ShutDown`); the page's words and theme script, theme canvas colour (`canvas_colorref`), coordinate packing, which links leave, closing again or mid-borrow, a quit while the control is made (`not_made`); the place check; position decoding, right-button capture and lost mouse capture (`WM_CAPTURECHANGED`, `WM_CANCELMODE`) |
 | `sampler.rs`, `history.rs`, `systemd.rs` | every platform | the tick's range; the `Clock` taking on a new period (from the last tick, no burst, ending with its `Sampler`); `set_interval` passing on only real changes; the real sampler starting at an interval set while stopped, and retimed without starting again; `SamplerDemand` dormant/active wake-up rules; lazy `CachedJson` on-demand serialisation and generation reuse; `SamplerStats` EMA, self-footprint and `is_healthy` staleness window; `HistoryStore` ring capping (including CPU/GPU temperatures), per-mount alignment/pruning, single-disk zero-rate fallback and `f32` overflow clamping; `systemd::parse_watchdog_usec` |

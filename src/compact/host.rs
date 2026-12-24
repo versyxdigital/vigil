@@ -17,7 +17,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc as std_mpsc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use slint::ComponentHandle;
 use slint::platform::WindowEvent;
@@ -52,15 +52,14 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::shortcuts::{self, Modifiers, Shortcut};
-use super::spark::HISTORY;
 use super::view::{self, History};
 use crate::alerts::AlertEngine;
 use crate::config::{
-    self, HudPrefs, ProcessSort as ConfigProcessSort, WindowKind, WindowLook, WindowPlace,
-    is_web_address,
+    self, HudPrefs, ProcessSort as ConfigProcessSort, SparkSpan as ConfigSparkSpan, WindowKind,
+    WindowLook, WindowPlace, is_web_address,
 };
 use crate::frame;
-use crate::history::HistoryStore;
+use crate::history::{CAPACITY as HISTORY_CAPACITY, HistoryStore};
 use crate::native::shell::{self, BarHit, FIRST_OWN_TIMER, Make, Shell, WM_MOUSELEAVE};
 use crate::native::snap::{self, SnapAnchor};
 use crate::native::surface;
@@ -75,7 +74,7 @@ use crate::updater::UpdateManager;
 const CLASS_NAME: &str = "VigilCompactWindow";
 /// The window's first size and its smallest, in pixels at 100% scaling.
 /// At the first, everything fits without scrolling.
-const DEFAULT_SIZE: (i32, i32) = (420, 580);
+const DEFAULT_SIZE: (i32, i32) = (420, 608);
 const MIN_SIZE: (i32, i32) = (360, 300);
 /// Default and minimum dimensions for the slim horizontal HUD strip (at 100% DPI).
 /// All segment widths are multiples of 4 px for crisp scaling at 100/125/150/175/200% DPI.
@@ -200,6 +199,16 @@ enum Ask {
     LocateProcess,
     /// Launch Windows Task Manager from the system directory.
     OpenTaskManager,
+    /// Switch the active GPU adapter (and its sparkline/HUD readout).
+    SelectGpu,
+    /// Expand or collapse a Disk card's I/O and filesystem drawer.
+    ToggleDisk,
+    /// Change the compact sparkline time span (``1m`` / ``5m`` / ``15m``).
+    SparkSpan,
+    /// Apply the sparkline Load/Temps toggle selected in ``TrendBar``.
+    SparkTemps,
+    /// Toggle sparkline temperature curves from keyboard shortcut or menu.
+    ToggleSparkTemps,
 }
 
 impl Ask {
@@ -229,6 +238,11 @@ impl Ask {
             Ask::CopyProcessInfo,
             Ask::LocateProcess,
             Ask::OpenTaskManager,
+            Ask::SelectGpu,
+            Ask::ToggleDisk,
+            Ask::SparkSpan,
+            Ask::SparkTemps,
+            Ask::ToggleSparkTemps,
         ]
         .into_iter()
         .find(|ask| *ask as usize == wparam)
@@ -304,6 +318,10 @@ enum ChromeMenuCmd {
     SnapBottomLeft = 27,
     SnapBottomCentre = 28,
     SnapBottomRight = 29,
+    SparkSpan1m = 30,
+    SparkSpan5m = 31,
+    SparkSpan15m = 32,
+    ToggleSparkTemps = 33,
 }
 
 impl ChromeMenuCmd {
@@ -338,6 +356,10 @@ impl ChromeMenuCmd {
             ChromeMenuCmd::SnapBottomLeft,
             ChromeMenuCmd::SnapBottomCentre,
             ChromeMenuCmd::SnapBottomRight,
+            ChromeMenuCmd::SparkSpan1m,
+            ChromeMenuCmd::SparkSpan5m,
+            ChromeMenuCmd::SparkSpan15m,
+            ChromeMenuCmd::ToggleSparkTemps,
         ]
         .into_iter()
         .find(|cmd| *cmd as u32 == id)
@@ -469,6 +491,26 @@ struct Open {
     link: Rc<RefCell<Option<String>>>,
     /// Process row queued for a context menu, clipboard copy, or Explorer reveal.
     process_target: Rc<RefCell<Option<ProcessTarget>>>,
+    /// Persisted GPU adapter selection index (clamped dynamically when rendered).
+    gpu_index: Cell<u8>,
+    /// Queued GPU adapter index from ``Host.select-gpu``.
+    pending_gpu: Rc<Cell<Option<u8>>>,
+    /// Mountpoint keys of currently expanded compact Disk cards.
+    expanded_disks: RefCell<Vec<String>>,
+    /// Queued Disk mountpoint toggle keys from ``Host.toggle-disk-open``.
+    pending_disk_toggles: Rc<RefCell<Vec<String>>>,
+    /// Queued sparkline time span from ``TrendBar`` or keyboard shortcuts.
+    pending_spark_span: Rc<Cell<Option<ConfigSparkSpan>>>,
+    /// Last committed sparkline temperature-curve preference (avoids redundant
+    /// repaints or ``window.json`` writes when unchanged).
+    spark_temps: Cell<bool>,
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
 }
 
 thread_local! {
@@ -602,11 +644,18 @@ fn raise(feed: &Feed, look: WindowLook, place: Option<WindowPlace>) -> Result<Rc
     ui.set_hud_show_disk(look.hud_show_disk);
     ui.set_hud_show_battery(look.hud_show_battery);
     ui.set_cpu_cores_open(look.cpu_cores_open);
+    ui.set_gpu_adapters_open(look.gpu_adapters_open);
+    ui.set_gpu_selected(i32::from(look.gpu_index));
     ui.set_net_interfaces_open(look.net_interfaces_open);
     ui.set_services_open(look.services_open);
     ui.set_processes_all(look.processes_all);
     ui.set_process_sort(config_to_ui_sort(look.process_sort));
-    let history = Rc::new(RefCell::new(History::default()));
+    ui.set_spark_span(view::config_to_ui_spark_span(look.spark_span));
+    ui.set_spark_temps(look.spark_temps);
+    let mut initial_history = History::default();
+    initial_history.set_selected_gpu(usize::from(look.gpu_index));
+    initial_history.set_span(look.spark_span);
+    let history = Rc::new(RefCell::new(initial_history));
     view::draw_from(&ui, &history);
 
     let (default_size, strip) = {
@@ -647,7 +696,18 @@ fn raise(feed: &Feed, look: WindowLook, place: Option<WindowPlace>) -> Result<Rc
     }
     let link = Rc::new(RefCell::new(None));
     let process_target = Rc::new(RefCell::new(None));
-    listen(&ui, hwnd, &link, &process_target);
+    let pending_gpu = Rc::new(Cell::new(None));
+    let pending_disk_toggles = Rc::new(RefCell::new(Vec::new()));
+    let pending_spark_span = Rc::new(Cell::new(None));
+    listen(
+        &ui,
+        hwnd,
+        &link,
+        &process_target,
+        &pending_gpu,
+        &pending_disk_toggles,
+        &pending_spark_span,
+    );
 
     let forward = feed.runtime.spawn({
         let mut readings = feed.readings.clone();
@@ -745,6 +805,21 @@ fn raise(feed: &Feed, look: WindowLook, place: Option<WindowPlace>) -> Result<Rc
         applied_overlay: Cell::new(None),
         link,
         process_target,
+        gpu_index: Cell::new(look.gpu_index),
+        pending_gpu,
+        expanded_disks: RefCell::new({
+            #[cfg(not(test))]
+            {
+                config::expanded_disks()
+            }
+            #[cfg(test)]
+            {
+                Vec::new()
+            }
+        }),
+        pending_disk_toggles,
+        pending_spark_span,
+        spark_temps: Cell::new(look.spark_temps),
     });
     OPEN.set(Some(open.clone()));
     drop(_creating_hud);
@@ -763,7 +838,7 @@ fn raise(feed: &Feed, look: WindowLook, place: Option<WindowPlace>) -> Result<Rc
     let seeded = open
         .history
         .borrow_mut()
-        .seed(&open.feed.history.tail(HISTORY), &initial);
+        .seed(&open.feed.history.tail(HISTORY_CAPACITY), &initial);
     if seeded {
         open.show_readings(&initial);
     } else {
@@ -778,7 +853,7 @@ fn raise(feed: &Feed, look: WindowLook, place: Option<WindowPlace>) -> Result<Rc
 /// The size the window opens at the first time: tall enough for every
 /// card this machine has.
 fn first_size(readings: &Snapshot) -> (i32, i32) {
-    let gpu = if readings.gpu.is_some() {
+    let gpu = if !view::readable_gpus(readings).is_empty() {
         GPU_CARD_HEIGHT
     } else {
         0
@@ -795,16 +870,16 @@ fn first_size(readings: &Snapshot) -> (i32, i32) {
     )
 }
 
-fn gpu_has_vram(readings: &Snapshot) -> bool {
-    readings
-        .gpu
-        .as_ref()
+fn gpu_has_vram(readings: &Snapshot, selected: usize) -> bool {
+    let gpus = view::readable_gpus(readings);
+    let idx = view::clamped_gpu_index(selected, gpus.len());
+    gpus.get(idx)
         .is_some_and(|g| g.mem.used.is_finite() && g.mem.total.is_finite() && g.mem.total > 0.0)
 }
 
 fn hud_default_size(readings: &Snapshot, look: WindowLook) -> (i32, i32) {
-    let gpu = readings.gpu.is_some();
-    let vram = look.hud_show_vram && gpu_has_vram(readings);
+    let gpu = !view::readable_gpus(readings).is_empty();
+    let vram = look.hud_show_vram && gpu_has_vram(readings, usize::from(look.gpu_index));
     let battery = look.hud_show_battery && readings.battery.is_some();
     let mut width = HUD_BASE_WIDTH;
     if gpu {
@@ -831,8 +906,8 @@ fn hud_default_size(readings: &Snapshot, look: WindowLook) -> (i32, i32) {
 /// Minimum logical client width at which ``HudBar`` shows every enabled
 /// segment (mirrors ``ui/compact.slint`` ``HudBar`` thresholds).
 fn hud_min_fit_width(readings: &Snapshot, look: WindowLook) -> i32 {
-    let gpu = readings.gpu.is_some();
-    let vram = look.hud_show_vram && gpu_has_vram(readings);
+    let gpu = !view::readable_gpus(readings).is_empty();
+    let vram = look.hud_show_vram && gpu_has_vram(readings, usize::from(look.gpu_index));
     let battery = look.hud_show_battery && readings.battery.is_some();
     let temps = if look.hud_show_temps {
         if gpu { 2 } else { 1 }
@@ -879,6 +954,9 @@ fn listen(
     hwnd: HWND,
     link: &Rc<RefCell<Option<String>>>,
     process_target: &Rc<RefCell<Option<ProcessTarget>>>,
+    pending_gpu: &Rc<Cell<Option<u8>>>,
+    pending_disk_toggles: &Rc<RefCell<Vec<String>>>,
+    pending_spark_span: &Rc<Cell<Option<ConfigSparkSpan>>>,
 ) {
     let ask = move |ask: Ask| {
         // SAFETY: posting to this thread's own window; one that has gone
@@ -903,6 +981,7 @@ fn listen(
             ask(Ask::Link);
         }
     });
+    host.on_recheck_services(move || ask(Ask::RecheckServices));
     host.on_set_live(move |_| ask(Ask::Live));
     host.on_set_dark(move |_| ask(Ask::Theme));
     host.on_set_pinned(move |_| ask(Ask::Pin));
@@ -920,10 +999,34 @@ fn listen(
         ask(choice);
     });
     host.on_set_cpu_cores_open(move |_| ask(Ask::SaveLook));
+    host.on_set_gpu_adapters_open(move |_| ask(Ask::SaveLook));
+    host.on_select_gpu({
+        let pending_gpu = pending_gpu.clone();
+        move |index| {
+            let idx = u8::try_from(index.max(0)).unwrap_or(u8::MAX);
+            pending_gpu.set(Some(idx));
+            ask(Ask::SelectGpu);
+        }
+    });
+    host.on_toggle_disk_open({
+        let pending_disks = pending_disk_toggles.clone();
+        move |key| {
+            pending_disks.borrow_mut().push(key.to_string());
+            ask(Ask::ToggleDisk);
+        }
+    });
     host.on_set_net_interfaces_open(move |_| ask(Ask::SaveLook));
     host.on_set_services_open(move |_| ask(Ask::SaveLook));
     host.on_set_processes_all(move |_| ask(Ask::SaveLook));
     host.on_set_process_sort(move |_| ask(Ask::SaveLook));
+    host.on_set_spark_span({
+        let pending = pending_spark_span.clone();
+        move |span| {
+            pending.set(Some(view::ui_to_config_spark_span(span)));
+            ask(Ask::SparkSpan);
+        }
+    });
+    host.on_set_spark_temps(move |_| ask(Ask::SparkTemps));
     host.on_process_context_menu({
         let target = process_target.clone();
         move |raw_name, pid| {
@@ -1156,16 +1259,25 @@ impl Open {
             hud_show_disk: self.ui.get_hud_show_disk(),
             hud_show_battery: self.ui.get_hud_show_battery(),
             cpu_cores_open: self.ui.get_cpu_cores_open(),
+            gpu_adapters_open: self.ui.get_gpu_adapters_open(),
+            gpu_index: self.gpu_index.get(),
             net_interfaces_open: self.ui.get_net_interfaces_open(),
             services_open: self.ui.get_services_open(),
             processes_all: self.ui.get_processes_all(),
             process_sort: ui_to_config_sort(self.ui.get_process_sort()),
+            spark_span: view::ui_to_config_spark_span(self.ui.get_spark_span()),
+            spark_temps: self.ui.get_spark_temps(),
         }
     }
 
     fn remember_look(&self) {
         #[cfg(not(test))]
         config::remember_window_look(self.current_look());
+    }
+
+    fn remember_expanded_disks(&self) {
+        #[cfg(not(test))]
+        config::remember_expanded_disks(&self.expanded_disks.borrow());
     }
 
     /// Recomputes and applies the HUD strip's Win32 overlay style (opacity and
@@ -1424,13 +1536,62 @@ impl Open {
             crate::settings::live_changed(live);
         }
         if live {
-            // Catch up at once rather than waiting for the next reading.
-            self.take_readings();
+            // Re-seed from the shared 900-sample ring so multi-minute
+            // sparklines have no pause gap, falling back to a single sample if
+            // the shared ring is empty.
+            self.reseed_or_take_readings();
         } else {
             // Reset the 30 s background refresh timer so pausing gives a full
             // undisturbed window immediately.
             // SAFETY: a plain call on this thread's own live window.
             unsafe { SetTimer(self.shell.hwnd, PAUSED_TIMER, PAUSED_EVERY_MS, None) };
+        }
+    }
+
+    fn apply_spark_span(&self, span: ConfigSparkSpan) {
+        let ui_span = view::config_to_ui_spark_span(span);
+        if self.history.borrow().slots() == span.points() && self.ui.get_spark_span() == ui_span {
+            return;
+        }
+        self.ui.set_spark_span(ui_span);
+        self.history.borrow_mut().set_span(span);
+        view::sync_spark_state(&self.ui, &self.history.borrow());
+        view::redraw_sparklines(&self.ui);
+        self.remember_look();
+    }
+
+    fn apply_spark_temps(&self, temps: bool, notify_missing: bool) {
+        if temps && !self.ui.get_has_temp_history() {
+            if self.ui.get_spark_temps() {
+                self.ui.set_spark_temps(false);
+            }
+            if notify_missing {
+                self.show_toast("No temperature sensors available", false);
+            }
+            return;
+        }
+        if self.spark_temps.replace(temps) == temps && self.ui.get_spark_temps() == temps {
+            return;
+        }
+        self.ui.set_spark_temps(temps);
+        view::redraw_sparklines(&self.ui);
+        self.remember_look();
+    }
+
+    fn reseed_or_take_readings(&self) {
+        let readings = self.feed.readings.borrow().clone();
+        let seeded = self
+            .history
+            .borrow_mut()
+            .seed(&self.feed.history.tail(HISTORY_CAPACITY), &readings);
+        if seeded {
+            if self.shell.minimized() {
+                self.stale.set(true);
+            } else {
+                self.show_readings(&readings);
+            }
+        } else {
+            self.take_readings();
         }
     }
 
@@ -1465,7 +1626,9 @@ impl Open {
     /// back).
     fn take_readings(&self) {
         let readings = self.feed.readings.borrow().clone();
-        self.history.borrow_mut().remember(&readings);
+        self.history
+            .borrow_mut()
+            .remember_at(now_unix_ms(), &readings);
         if self.shell.minimized() {
             self.stale.set(true);
         } else {
@@ -1475,7 +1638,10 @@ impl Open {
 
     fn show_readings(&self, readings: &Snapshot) {
         self.stale.set(false);
-        view::show(&self.ui, readings);
+        let expanded = self.expanded_disks.borrow();
+        view::show_with_disks(&self.ui, readings, &expanded);
+        drop(expanded);
+        view::sync_spark_state(&self.ui, &self.history.borrow());
         view::redraw_sparklines(&self.ui);
         if !self.ui.get_hud() && self.feed.active_ws.load(Ordering::Acquire) != self.last_ws.get() {
             self.show_server_status();
@@ -1495,6 +1661,7 @@ impl Open {
         if self.checking.replace(true) {
             return;
         }
+        self.ui.set_services_checking(true);
         let probes = self.feed.probes.clone();
         let alerts = self.feed.alerts.clone();
         let report = self.report.clone();
@@ -1611,16 +1778,80 @@ impl Open {
             Ask::SaveLook => {
                 // Populate expandable drawers immediately on click even when
                 // readings are paused (static) or between 1 s ticks.
-                if self.ui.get_cpu_cores_open() || self.ui.get_net_interfaces_open() {
+                if self.ui.get_cpu_cores_open()
+                    || self.ui.get_gpu_adapters_open()
+                    || self.ui.get_net_interfaces_open()
+                {
                     let readings = self.feed.readings.borrow();
                     if self.ui.get_cpu_cores_open() {
                         view::show_cpu_cores(&self.ui, &readings);
+                    }
+                    if self.ui.get_gpu_adapters_open() {
+                        view::show_gpu_adapters(&self.ui, &readings);
                     }
                     if self.ui.get_net_interfaces_open() {
                         view::show_net_interfaces(&self.ui, &readings);
                     }
                 }
                 self.remember_look();
+            }
+            Ask::SelectGpu => {
+                if let Some(idx) = self.pending_gpu.take() {
+                    let readings = self.feed.readings.borrow().clone();
+                    let count = view::readable_gpus(&readings).len();
+                    if count == 0 {
+                        return;
+                    }
+                    let clamped = view::clamped_gpu_index(usize::from(idx), count) as u8;
+                    self.gpu_index.set(clamped);
+                    self.ui.set_gpu_selected(i32::from(clamped));
+                    self.history
+                        .borrow_mut()
+                        .set_selected_gpu(usize::from(clamped));
+                    view::show_gpu(&self.ui, &readings);
+                    view::sync_spark_state(&self.ui, &self.history.borrow());
+                    view::redraw_sparklines(&self.ui);
+                    self.remember_look();
+                }
+            }
+            Ask::SparkSpan => {
+                let span = self
+                    .pending_spark_span
+                    .take()
+                    .unwrap_or_else(|| view::ui_to_config_spark_span(self.ui.get_spark_span()));
+                self.apply_spark_span(span);
+            }
+            Ask::SparkTemps => {
+                self.apply_spark_temps(self.ui.get_spark_temps(), false);
+            }
+            Ask::ToggleSparkTemps => {
+                self.apply_spark_temps(!self.ui.get_spark_temps(), true);
+            }
+            Ask::ToggleDisk => {
+                let pending: Vec<String> =
+                    self.pending_disk_toggles.borrow_mut().drain(..).collect();
+                if !pending.is_empty() {
+                    {
+                        let mut expanded = self.expanded_disks.borrow_mut();
+                        for raw in pending {
+                            let key = raw.trim();
+                            if key.is_empty() {
+                                continue;
+                            }
+                            if let Some(pos) = expanded.iter().position(|k| k == key) {
+                                expanded.remove(pos);
+                            } else {
+                                expanded.push(key.to_string());
+                            }
+                        }
+                        *expanded = config::normalise_expanded_disks(&expanded);
+                    }
+                    let readings = self.feed.readings.borrow();
+                    let expanded = self.expanded_disks.borrow();
+                    view::show_disks(&self.ui, &readings, &expanded);
+                    drop(expanded);
+                    self.remember_expanded_disks();
+                }
             }
             Ask::EnterHud | Ask::LeaveHud => {
                 self.set_hud_mode(matches!(ask, Ask::EnterHud));
@@ -1786,6 +2017,7 @@ impl Open {
         let _guard = MenuOpenGuard(&self.menu_open);
 
         let look = self.current_look();
+        let has_temp_history = self.ui.get_has_temp_history();
         let browser_ready = can_open_browser(&self.feed.status.borrow());
         let ct_hotkey = crate::tray::active_click_through_hotkey();
         let pt = self.menu_at.take().unwrap_or_else(|| {
@@ -1799,8 +2031,16 @@ impl Open {
 
         // SAFETY: ``hwnd`` is this thread's live window and no ``RefCell``
         // borrow is held across ``TrackPopupMenu``.
-        let chosen =
-            unsafe { popup_chrome_menu(hwnd, pt, look, browser_ready, ct_hotkey.as_deref()) };
+        let chosen = unsafe {
+            popup_chrome_menu(
+                hwnd,
+                pt,
+                look,
+                has_temp_history,
+                browser_ready,
+                ct_hotkey.as_deref(),
+            )
+        };
         drop(_guard);
         // Re-check liveness: ``close`` or ``WM_ENDSESSION`` may have run inside
         // ``TrackPopupMenu``'s nested message loop.
@@ -1881,6 +2121,12 @@ impl Open {
             ChromeMenuCmd::SnapBottomLeft => self.snap_hud(SnapAnchor::BottomLeft),
             ChromeMenuCmd::SnapBottomCentre => self.snap_hud(SnapAnchor::BottomCentre),
             ChromeMenuCmd::SnapBottomRight => self.snap_hud(SnapAnchor::BottomRight),
+            ChromeMenuCmd::SparkSpan1m => self.apply_spark_span(ConfigSparkSpan::OneMinute),
+            ChromeMenuCmd::SparkSpan5m => self.apply_spark_span(ConfigSparkSpan::FiveMinutes),
+            ChromeMenuCmd::SparkSpan15m => self.apply_spark_span(ConfigSparkSpan::FifteenMinutes),
+            ChromeMenuCmd::ToggleSparkTemps => {
+                self.apply_spark_temps(!self.ui.get_spark_temps(), true);
+            }
             ChromeMenuCmd::ToggleLive => {
                 let next = !self.ui.get_live();
                 self.apply_live(next, true);
@@ -2345,6 +2591,7 @@ unsafe fn popup_chrome_menu(
     hwnd: HWND,
     pt: POINT,
     look: WindowLook,
+    has_temp_history: bool,
     browser_ready: bool,
     ct_hotkey: Option<&str>,
 ) -> Option<ChromeMenuCmd> {
@@ -2472,6 +2719,39 @@ unsafe fn popup_chrome_menu(
                 "Show battery",
             );
         });
+        if !look.hud {
+            add_submenu(menu, "Sparklines", &|sub| {
+                add(
+                    sub,
+                    check(look.spark_span == ConfigSparkSpan::OneMinute),
+                    ChromeMenuCmd::SparkSpan1m,
+                    "1 minute\t1",
+                );
+                add(
+                    sub,
+                    check(look.spark_span == ConfigSparkSpan::FiveMinutes),
+                    ChromeMenuCmd::SparkSpan5m,
+                    "5 minutes\t2",
+                );
+                add(
+                    sub,
+                    check(look.spark_span == ConfigSparkSpan::FifteenMinutes),
+                    ChromeMenuCmd::SparkSpan15m,
+                    "15 minutes\t3",
+                );
+                sep(sub);
+                add(
+                    sub,
+                    if has_temp_history {
+                        check(look.spark_temps)
+                    } else {
+                        MF_GRAYED
+                    },
+                    ChromeMenuCmd::ToggleSparkTemps,
+                    "Temperature curves\tM",
+                );
+            });
+        }
 
         sep(menu);
         // ``Space`` and ``R`` are compact-card shortcuts only; omit their key
@@ -2638,6 +2918,24 @@ unsafe extern "system" fn window_proc(
                     Shortcut::RecheckServices => {
                         PostMessageW(hwnd, WM_ASKED, Ask::RecheckServices as WPARAM, 0);
                     }
+                    Shortcut::SparkSpan1m => {
+                        open.pending_spark_span
+                            .set(Some(ConfigSparkSpan::OneMinute));
+                        PostMessageW(hwnd, WM_ASKED, Ask::SparkSpan as WPARAM, 0);
+                    }
+                    Shortcut::SparkSpan5m => {
+                        open.pending_spark_span
+                            .set(Some(ConfigSparkSpan::FiveMinutes));
+                        PostMessageW(hwnd, WM_ASKED, Ask::SparkSpan as WPARAM, 0);
+                    }
+                    Shortcut::SparkSpan15m => {
+                        open.pending_spark_span
+                            .set(Some(ConfigSparkSpan::FifteenMinutes));
+                        PostMessageW(hwnd, WM_ASKED, Ask::SparkSpan as WPARAM, 0);
+                    }
+                    Shortcut::ToggleSparkTemps => {
+                        PostMessageW(hwnd, WM_ASKED, Ask::ToggleSparkTemps as WPARAM, 0);
+                    }
                     Shortcut::ScrollLineUp => scroll(|ui| ui.invoke_scroll_by(-SCROLL_LINE_PX)),
                     Shortcut::ScrollLineDown => scroll(|ui| ui.invoke_scroll_by(SCROLL_LINE_PX)),
                     Shortcut::ScrollPageUp => scroll(|ui| ui.invoke_scroll_page(-1)),
@@ -2790,7 +3088,7 @@ unsafe extern "system" fn window_proc(
                     {
                         open.check_services()
                     }
-                    PAUSED_TIMER if !open.ui.get_live() => open.take_readings(),
+                    PAUSED_TIMER if !open.ui.get_live() => open.reseed_or_take_readings(),
                     TOAST_TIMER => {
                         KillTimer(hwnd, TOAST_TIMER);
                         open.clear_toast();
@@ -2813,6 +3111,7 @@ unsafe extern "system" fn window_proc(
             }
             WM_SERVICES => {
                 open.checking.set(false);
+                open.ui.set_services_checking(false);
                 while let Ok(found) = open.checked.try_recv() {
                     view::show_services(&open.ui, &found);
                 }
@@ -3011,6 +3310,11 @@ mod tests {
             Ask::CopyProcessInfo,
             Ask::LocateProcess,
             Ask::OpenTaskManager,
+            Ask::SelectGpu,
+            Ask::ToggleDisk,
+            Ask::SparkSpan,
+            Ask::SparkTemps,
+            Ask::ToggleSparkTemps,
         ] {
             assert_eq!(
                 Ask::from_wparam(ask as usize).map(|a| a as usize),
@@ -3154,6 +3458,10 @@ mod tests {
             ChromeMenuCmd::SnapBottomLeft,
             ChromeMenuCmd::SnapBottomCentre,
             ChromeMenuCmd::SnapBottomRight,
+            ChromeMenuCmd::SparkSpan1m,
+            ChromeMenuCmd::SparkSpan5m,
+            ChromeMenuCmd::SparkSpan15m,
+            ChromeMenuCmd::ToggleSparkTemps,
         ] {
             assert_eq!(ChromeMenuCmd::from_id(cmd as u32), Some(cmd));
         }
@@ -3422,6 +3730,56 @@ mod tests {
 
         // Spacebar pauses live updates (ignoring auto-repeat), ``active_ws``
         // still updates on readings, and a second Spacebar resumes live updates.
+        // Also verify ``1``/``2``/``3``/``M`` sparkline shortcuts live.
+        // SAFETY: messages to this thread's own window.
+        unsafe {
+            SendMessageW(hwnd, WM_KEYDOWN, super::shortcuts::VK_2 as WPARAM, 0);
+        }
+        assert!(
+            pump(
+                || super::open().expect("still open").current_look().spark_span
+                    == super::ConfigSparkSpan::FiveMinutes
+            ),
+            "key 2 did not switch sparklines to 5m"
+        );
+        // SAFETY: message to this thread's own window.
+        unsafe {
+            SendMessageW(hwnd, WM_KEYDOWN, super::shortcuts::VK_3 as WPARAM, 0);
+        }
+        assert!(
+            pump(
+                || super::open().expect("still open").current_look().spark_span
+                    == super::ConfigSparkSpan::FifteenMinutes
+            ),
+            "key 3 did not switch sparklines to 15m"
+        );
+        // SAFETY: message to this thread's own window.
+        unsafe {
+            SendMessageW(hwnd, WM_KEYDOWN, super::shortcuts::VK_1 as WPARAM, 0);
+        }
+        assert!(
+            pump(
+                || super::open().expect("still open").current_look().spark_span
+                    == super::ConfigSparkSpan::OneMinute
+            ),
+            "key 1 did not switch sparklines back to 1m"
+        );
+        // SAFETY: message to this thread's own window.
+        unsafe {
+            SendMessageW(hwnd, WM_KEYDOWN, super::shortcuts::VK_M as WPARAM, 0);
+        }
+        assert!(
+            pump(|| super::open().expect("still open").ui.get_spark_temps()),
+            "key M did not toggle temperature curves on"
+        );
+        // SAFETY: message to this thread's own window.
+        unsafe {
+            SendMessageW(hwnd, WM_KEYDOWN, super::shortcuts::VK_M as WPARAM, 0);
+        }
+        assert!(
+            pump(|| !super::open().expect("still open").ui.get_spark_temps()),
+            "second key M did not toggle temperature curves off"
+        );
         // SAFETY: message to this thread's own window.
         unsafe {
             SendMessageW(

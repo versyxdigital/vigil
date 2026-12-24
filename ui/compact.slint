@@ -14,6 +14,16 @@ import { Theme, Type, Icon, Meter, Tile, PanelTitle, WindowButton, BarBack } fro
 
 export enum ProcessSort { cpu, gpu, memory }
 
+export enum SparkSpan { one-minute, five-minutes, fifteen-minutes }
+
+export struct SparkCursor {
+    valid: bool,
+    x: length,
+    y: length,
+    has-y2: bool,
+    y2: length,
+}
+
 export global Host {
     callback minimize();
     callback close();
@@ -27,6 +37,8 @@ export global Host {
     callback copy-diagnostics();
     // Open a service's address in the browser.
     callback open-url(string);
+    // Invalidate the probe cache and run a fresh service-check sweep now.
+    callback recheck-services();
     callback set-live(bool);
     callback set-dark(bool);
     callback set-pinned(bool);
@@ -37,10 +49,15 @@ export global Host {
     // 30 or 120 minutes to mute alert notifications; 0 resumes immediately.
     callback snooze-alerts(int);
     callback set-cpu-cores-open(bool);
+    callback set-gpu-adapters-open(bool);
+    callback select-gpu(int);
+    callback toggle-disk-open(string);
     callback set-net-interfaces-open(bool);
     callback set-services-open(bool);
     callback set-processes-all(bool);
     callback set-process-sort(ProcessSort);
+    callback set-spark-span(SparkSpan);
+    callback set-spark-temps(bool);
     // Open the native read-only process action menu for the right-clicked row.
     callback process-context-menu(string, int);
     // Inline process inspection actions (strictly read-only).
@@ -50,20 +67,45 @@ export global Host {
 }
 
 // What is worked out in Rust rather than here. The sparklines
-// (src/compact/spark.rs), for the size each is drawn at: the line as an
-// outline, and the tint under it as a picture. `revision` changes with every reading, which is what has them
-// drawn again; `scale` is how many real pixels make one of these.
+// (src/compact/spark.rs), rendered into a single native-DPI bitmap per card
+// so hover crosshairs clip cleanly under Slint's ReusedBuffer software
+// renderer, plus hover cursor/readout lookup over the full undecimated
+// visible window. `revision` changes with every reading or span/mode change,
+// which is what has them drawn again; `scale` is how many real pixels make
+// one of these.
 export global Charts {
     in property <int> revision;
     in property <float> scale: 1;
-    pure callback line(/* series */ int, /* revision */ int, /* width */ length, /* height */ length) -> string;
-    pure callback tint(/* series */ int, /* revision */ int, /* width */ length, /* height */ length, /* scale */ float, color) -> image;
+    pure callback render(
+        /* series */ int,
+        /* series-2 */ int,
+        /* revision */ int,
+        /* width */ length,
+        /* height */ length,
+        /* scale */ float,
+        /* primary */ color,
+        /* secondary */ color,
+    ) -> image;
+    pure callback cursor(/* series */ int, /* series-2 */ int, /* revision */ int, /* width */ length, /* height */ length, /* ratio */ float) -> SparkCursor;
+    pure callback inspect(/* series */ int, /* series-2 */ int, /* revision */ int, /* ratio */ float) -> string;
 }
 
 // How many links or interactive text headings the pointer is over, so the
 // program can show the pointing hand on WM_SETCURSOR.
 global Pointer {
     in-out property <int> over-link;
+}
+
+// Active sparkline hover state, shared between the hovered Card's sparkline
+// box and CompactWindow's floating readout pill.
+global SparkHover {
+    in-out property <bool> active;
+    in-out property <int> series: -1;
+    in-out property <int> series-2: -1;
+    in-out property <float> ratio: 1.0;
+    in-out property <length> anchor-x: 0px;
+    in-out property <length> anchor-top: 0px;
+    in-out property <length> anchor-bottom: 0px;
 }
 
 // ─── A card ───────────────────────────────────────────────────────────
@@ -106,13 +148,34 @@ component Card inherits Rectangle {
     in property <int> series: -1;
     in property <int> series-2: -1;
     // Optional expandable drawer below the card's header row (CPU cores,
-    // network interfaces).
+    // GPU adapters, disk I/O, network interfaces).
     in property <bool> expandable;
     in property <bool> expanded;
     callback toggled();
+    property <bool> spark-hovered: false;
     changed expandable => {
         if !self.expandable {
             Pointer.over-link = 0;
+        }
+    }
+    changed has-spark => {
+        if !self.has-spark && self.spark-hovered {
+            self.spark-hovered = false;
+            SparkHover.active = false;
+            if self.expandable {
+                Pointer.over-link = 0;
+            }
+        }
+    }
+    changed series => {
+        if self.spark-hovered {
+            if self.has-spark {
+                SparkHover.series = self.series;
+                SparkHover.series-2 = self.series-2;
+            } else {
+                self.spark-hovered = false;
+                SparkHover.active = false;
+            }
         }
     }
 
@@ -137,7 +200,9 @@ component Card inherits Rectangle {
     border-radius: 9px;
     background: Theme.surface;
     border-width: 1px;
-    border-color: root.expandable && header-area.has-hover ? Theme.accent.with-alpha(0.35) : Theme.border;
+    border-color: root.expandable && (header-area.has-hover || root.spark-hovered)
+        ? Theme.accent.with-alpha(0.35) : Theme.border;
+    clip: true;
 
     VerticalLayout {
         padding: 0px;
@@ -271,32 +336,93 @@ component Card inherits Rectangle {
                 }
             }
 
-            if root.has-spark: Rectangle {
+            if root.has-spark: spark-box := Rectangle {
+                property <SparkCursor> cursor: spark-area.has-hover && SparkHover.active
+                    ? Charts.cursor(
+                        root.series,
+                        root.series-2,
+                        Charts.revision,
+                        self.width,
+                        self.height,
+                        clamp(spark-area.mouse-x / max(1px, self.width), 0.0, 1.0),
+                    )
+                    : { valid: false, x: 0px, y: 0px, has-y2: false, y2: 0px };
                 x: 46px + root.text-width + 9px;
                 y: 10px;
                 width: root.spark-width;
                 height: 26px;
-                // The second series is drawn first, so the first lies over it.
-                if root.series-2 >= 0: Path {
-                    viewbox-width: parent.width / 1px;
-                    viewbox-height: parent.height / 1px;
-                    commands: Charts.line(root.series-2, Charts.revision, parent.width, parent.height);
-                    stroke: Theme.comparison;
-                    stroke-width: 1px;
-                }
                 Image {
                     width: parent.width;
                     height: parent.height;
                     image-fit: fill;
-                    source: Charts.tint(root.series, Charts.revision, parent.width, parent.height, Charts.scale, Theme.accent);
-                    opacity: 0.45;
+                    source: Charts.render(
+                        root.series,
+                        root.series-2,
+                        Charts.revision,
+                        parent.width,
+                        parent.height,
+                        Charts.scale,
+                        Theme.accent,
+                        Theme.comparison,
+                    );
                 }
-                Path {
-                    viewbox-width: parent.width / 1px;
-                    viewbox-height: parent.height / 1px;
-                    commands: Charts.line(root.series, Charts.revision, parent.width, parent.height);
-                    stroke: Theme.accent;
-                    stroke-width: 1.5px;
+                if spark-area.has-hover && SparkHover.active && spark-box.cursor.valid: Rectangle {
+                    x: clamp(round(spark-box.cursor.x / 1px) * 1px, 0px, max(0px, parent.width - 1px));
+                    y: 0px;
+                    width: 1px;
+                    height: parent.height;
+                    background: Theme.text.with-alpha(0.35);
+                }
+                if spark-area.has-hover && SparkHover.active && spark-box.cursor.valid && spark-box.cursor.has-y2: Rectangle {
+                    x: clamp(round((spark-box.cursor.x - 2px) / 1px) * 1px, 0px, max(0px, parent.width - 4px));
+                    y: clamp(round((spark-box.cursor.y2 - 2px) / 1px) * 1px, 0px, max(0px, parent.height - 4px));
+                    width: 4px;
+                    height: 4px;
+                    border-radius: 2px;
+                    background: Theme.comparison;
+                }
+                if spark-area.has-hover && SparkHover.active && spark-box.cursor.valid: Rectangle {
+                    x: clamp(round((spark-box.cursor.x - 2px) / 1px) * 1px, 0px, max(0px, parent.width - 4px));
+                    y: clamp(round((spark-box.cursor.y - 2px) / 1px) * 1px, 0px, max(0px, parent.height - 4px));
+                    width: 4px;
+                    height: 4px;
+                    border-radius: 2px;
+                    background: Theme.accent;
+                }
+                spark-area := TouchArea {
+                    changed has-hover => {
+                        root.spark-hovered = self.has-hover;
+                        if root.expandable {
+                            Pointer.over-link = max(0, Pointer.over-link + (self.has-hover ? 1 : -1));
+                        }
+                        if self.has-hover {
+                            SparkHover.series = root.series;
+                            SparkHover.series-2 = root.series-2;
+                            SparkHover.ratio = clamp(self.mouse-x / max(1px, self.width), 0.0, 1.0);
+                            SparkHover.anchor-x = spark-box.absolute-position.x + self.mouse-x;
+                            SparkHover.anchor-top = spark-box.absolute-position.y;
+                            SparkHover.anchor-bottom = spark-box.absolute-position.y + spark-box.height;
+                            SparkHover.active = true;
+                        } else if SparkHover.series == root.series && SparkHover.series-2 == root.series-2 {
+                            SparkHover.active = false;
+                        }
+                    }
+                    moved => {
+                        if self.has-hover {
+                            SparkHover.series = root.series;
+                            SparkHover.series-2 = root.series-2;
+                            SparkHover.ratio = clamp(self.mouse-x / max(1px, self.width), 0.0, 1.0);
+                            SparkHover.anchor-x = spark-box.absolute-position.x + self.mouse-x;
+                            SparkHover.anchor-top = spark-box.absolute-position.y;
+                            SparkHover.anchor-bottom = spark-box.absolute-position.y + spark-box.height;
+                            SparkHover.active = true;
+                        }
+                    }
+                    clicked => {
+                        if root.expandable {
+                            root.toggled();
+                        }
+                    }
                 }
             }
 
@@ -357,12 +483,12 @@ component Card inherits Rectangle {
 
             if root.expandable: Icon {
                 x: parent.width - 10px - 8.5px;
-                y: (parent.height - 8.5px) / 2;
+                y: 19px;
                 width: 8.5px;
                 height: 8.5px;
                 glyph: root.expanded ? Icons.arrow-up : Icons.arrow-down;
                 size: 8.5px;
-                fill: header-area.has-hover ? Theme.accent : Theme.dim;
+                fill: (header-area.has-hover || root.spark-hovered) ? Theme.accent : Theme.dim;
             }
 
             if root.bar >= 0: Meter {
@@ -378,6 +504,158 @@ component Card inherits Rectangle {
     }
 }
 
+// ─── Sparkline history strip ──────────────────────────────────────────
+// Slim control strip between Platform and CPU for switching sparkline time
+// spans (1 m / 5 m / 15 m) and toggling Load vs Temperature curves.
+
+component TrendChip inherits Rectangle {
+    in property <string> label;
+    in property <bool> active;
+    callback chosen();
+
+    height: 18px;
+    width: chip-text.preferred-width + 12px;
+    border-radius: 4px;
+    background: root.active ? Theme.accent-muted
+        : chip-area.has-hover ? Theme.hover : transparent;
+    accessible-role: button;
+    accessible-label: root.label;
+
+    chip-area := TouchArea {
+        changed has-hover => {
+            Pointer.over-link = max(0, Pointer.over-link + (self.has-hover ? 1 : -1));
+        }
+        clicked => {
+            root.chosen();
+        }
+    }
+    chip-text := Text {
+        text: root.label;
+        font-family: Type.mono-semibold;
+        font-size: 9px;
+        color: root.active ? Theme.accent : chip-area.has-hover ? Theme.text : Theme.muted;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+component TrendBar inherits Rectangle {
+    in-out property <SparkSpan> span: SparkSpan.one-minute;
+    in-out property <bool> temps;
+    in property <bool> has-temps;
+    callback span-changed(SparkSpan);
+    callback temps-changed(bool);
+    changed has-temps => {
+        if !self.has-temps {
+            Pointer.over-link = 0;
+        }
+    }
+
+    height: 22px;
+
+    HorizontalLayout {
+        padding-left: 2px;
+        padding-right: 0px;
+        spacing: 6px;
+        Text {
+            text: "HISTORY";
+            font-family: Type.mono-semibold;
+            font-size: 9.5px;
+            letter-spacing: 1.0px;
+            color: Theme.dim;
+            vertical-alignment: center;
+        }
+        if root.has-temps && root.temps: Text {
+            text: "· °C";
+            font-family: Type.mono-semibold;
+            font-size: 9.5px;
+            color: Theme.accent;
+            vertical-alignment: center;
+        }
+        Rectangle {
+            horizontal-stretch: 1;
+        }
+        if root.has-temps: VerticalLayout {
+            alignment: center;
+            Rectangle {
+                height: 20px;
+                border-radius: 5px;
+                background: Theme.surface;
+                border-width: 1px;
+                border-color: Theme.border;
+                HorizontalLayout {
+                    padding: 1px;
+                    spacing: 1px;
+                    TrendChip {
+                        label: "Load";
+                        active: !root.temps;
+                        chosen => {
+                            if root.temps {
+                                root.temps = false;
+                                root.temps-changed(false);
+                            }
+                        }
+                    }
+                    TrendChip {
+                        label: "Temps";
+                        active: root.temps;
+                        chosen => {
+                            if !root.temps {
+                                root.temps = true;
+                                root.temps-changed(true);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                height: 20px;
+                border-radius: 5px;
+                background: Theme.surface;
+                border-width: 1px;
+                border-color: Theme.border;
+                HorizontalLayout {
+                    padding: 1px;
+                    spacing: 1px;
+                    TrendChip {
+                        label: "1m";
+                        active: root.span == SparkSpan.one-minute;
+                        chosen => {
+                            if root.span != SparkSpan.one-minute {
+                                root.span = SparkSpan.one-minute;
+                                root.span-changed(SparkSpan.one-minute);
+                            }
+                        }
+                    }
+                    TrendChip {
+                        label: "5m";
+                        active: root.span == SparkSpan.five-minutes;
+                        chosen => {
+                            if root.span != SparkSpan.five-minutes {
+                                root.span = SparkSpan.five-minutes;
+                                root.span-changed(SparkSpan.five-minutes);
+                            }
+                        }
+                    }
+                    TrendChip {
+                        label: "15m";
+                        active: root.span == SparkSpan.fifteen-minutes;
+                        chosen => {
+                            if root.span != SparkSpan.fifteen-minutes {
+                                root.span = SparkSpan.fifteen-minutes;
+                                root.span-changed(SparkSpan.fifteen-minutes);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 // ─── Per-core CPU & per-interface network rows ────────────────────────
 
 export struct CpuCoreRow {
@@ -385,6 +663,21 @@ export struct CpuCoreRow {
     value: string,
     share: float,
     band: ReadingBand,
+}
+
+export struct GpuAdapterRow {
+    index: int,
+    badge: string,
+    name: string,
+    value: string,
+    share: float,
+    band: ReadingBand,
+    vram: string,
+    temp: string,
+    temp-band: ReadingBand,
+    // Combined power draw and/or fan RPM (e.g. "145 W · 1420 RPM"), or empty.
+    extra: string,
+    selected: bool,
 }
 
 export struct NetInterfaceRow {
@@ -399,6 +692,8 @@ export struct NetInterfaceRow {
 // One card for each disk the machine has.
 
 export struct DiskRow {
+    // Stable mountpoint key (or "__primary__" for the unnamed fallback card).
+    key: string,
     // Which disk it is, "C: · Games", written after the card's title.
     // Empty for the one card of a machine whose disks aren't listed.
     name: string,
@@ -415,6 +710,16 @@ export struct DiskRow {
     // The sparkline of its reads and writes (see Charts), or none below
     // zero.
     series: int,
+    // Expandable I/O & filesystem detail drawer (populated only while expanded).
+    expandable: bool,
+    expanded: bool,
+    has-io: bool,
+    fstype: string,
+    read-rate: string,
+    write-rate: string,
+    iops: string,
+    await-ms: string,
+    queue-depth: string,
 }
 
 // ─── Active alerts & recent incidents ─────────────────────────────────
@@ -757,6 +1062,14 @@ export struct ServiceRow {
     status: int,
     // The HTTP status, "TCP" for TCP probes, or empty.
     code: string,
+    // TLS leaf expiry warning pill ("TLS 12d", "TLS expired"), or empty.
+    tls-label: string,
+    // 0 none, 1 warning (<= 14 d), 2 critical (<= 3 d or expired).
+    tls-level: int,
+    // Rolling uptime badge ("100%", "99.5%"), or empty.
+    uptime: string,
+    // 0 healthy (>= 99%), 1 warning (< 99%), 2 critical (< 90%).
+    uptime-level: int,
     // The latency in milliseconds, or what went wrong when offline.
     detail: string,
 }
@@ -766,106 +1079,180 @@ component Services inherits Rectangle {
     // 0 checking, 1 all well, 2 some slow, 3 some or all down.
     in property <int> overall;
     in property <string> overall-label;
+    in property <bool> checking;
     in-out property <bool> open;
     callback toggled(bool);
+    callback recheck();
+    changed checking => {
+        if self.checking {
+            Pointer.over-link = 0;
+        }
+    }
     property <color> pill: self.overall == 1 ? Theme.ok : self.overall == 2 ? Theme.warn : self.overall == 3 ? Theme.crit : Theme.muted;
+    property <bool> show-recheck-label: self.width >= 384px;
 
     border-radius: 9px;
     background: Theme.surface;
     border-width: 1px;
     border-color: Theme.border;
+    clip: true;
 
     VerticalLayout {
         padding: 1px;
         Rectangle {
             height: 32px;
-            head := TouchArea {
-                changed has-hover => {
-                    Pointer.over-link = max(0, Pointer.over-link + (self.has-hover ? 1 : -1));
-                }
-                clicked => {
-                    root.open = !root.open;
-                    root.toggled(root.open);
-                }
-            }
             HorizontalLayout {
                 padding-left: 10px;
                 padding-right: 10px;
-                spacing: 9px;
-                VerticalLayout {
-                    alignment: center;
-                    Tile {
-                        width: 20px;
-                        height: 20px;
-                        Icon {
-                            glyph: Icons.heart-pulse;
-                            size: 10px;
-                            fill: Theme.muted;
+                spacing: 6px;
+                head := TouchArea {
+                    horizontal-stretch: 1;
+                    min-width: 0;
+                    changed has-hover => {
+                        Pointer.over-link = max(0, Pointer.over-link + (self.has-hover ? 1 : -1));
+                    }
+                    clicked => {
+                        root.open = !root.open;
+                        root.toggled(root.open);
+                    }
+                    HorizontalLayout {
+                        spacing: 9px;
+                        VerticalLayout {
+                            alignment: center;
+                            Tile {
+                                width: 20px;
+                                height: 20px;
+                                Icon {
+                                    glyph: Icons.heart-pulse;
+                                    size: 10px;
+                                    fill: Theme.muted;
+                                }
+                            }
+                        }
+                        PanelTitle {
+                            text: "SERVICES";
+                        }
+                        Text {
+                            text: root.rows.length;
+                            font-family: Type.mono;
+                            font-size: 10px;
+                            color: Theme.muted;
+                            vertical-alignment: center;
+                        }
+                        Rectangle {
+                            horizontal-stretch: 1;
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: verdict.preferred-width;
+                                height: 18px;
+                                border-radius: 9px;
+                                background: root.pill.with-alpha(0.12);
+                                border-width: 1px;
+                                border-color: root.pill.with-alpha(0.3);
+                                verdict := HorizontalLayout {
+                                    padding-left: 7px;
+                                    padding-right: 7px;
+                                    spacing: 5px;
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Rectangle {
+                                            width: 6px;
+                                            height: 6px;
+                                            border-radius: 3px;
+                                            background: root.pill;
+                                        }
+                                    }
+                                    Text {
+                                        text: root.overall-label;
+                                        font-family: Type.mono;
+                                        font-weight: 700;
+                                        font-size: 9px;
+                                        letter-spacing: 0.9px;
+                                        color: root.pill;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
                         }
                     }
-                }
-                PanelTitle {
-                    text: "SERVICES";
-                }
-                Text {
-                    text: root.rows.length;
-                    font-family: Type.mono;
-                    font-size: 10px;
-                    color: Theme.muted;
-                    vertical-alignment: center;
-                }
-                Rectangle {
-                    horizontal-stretch: 1;
                 }
                 VerticalLayout {
                     alignment: center;
                     Rectangle {
-                        width: verdict.preferred-width;
+                        property <float> strength: root.checking ? 0.45 : 1.0;
                         height: 18px;
-                        border-radius: 9px;
-                        background: root.pill.with-alpha(0.12);
+                        width: root.show-recheck-label ? recheck-row.preferred-width : 20px;
+                        border-radius: 4px;
+                        background: root.checking ? transparent
+                            : recheck-btn.has-hover ? Theme.accent-muted
+                            : (Theme.dark ? #ffffff08 : #00000006);
                         border-width: 1px;
-                        border-color: root.pill.with-alpha(0.3);
-                        verdict := HorizontalLayout {
-                            padding-left: 7px;
-                            padding-right: 7px;
-                            spacing: 5px;
+                        border-color: !root.checking && recheck-btn.has-hover
+                            ? Theme.accent.with-alpha(0.45)
+                            : Theme.border.with-alpha(self.strength);
+                        accessible-role: button;
+                        accessible-label: root.checking ? "Rechecking services" : "Recheck services now";
+                        recheck-btn := TouchArea {
+                            enabled: !root.checking;
+                            changed has-hover => {
+                                Pointer.over-link = max(0, Pointer.over-link + (self.has-hover ? 1 : -1));
+                            }
+                            clicked => {
+                                root.recheck();
+                            }
+                        }
+                        recheck-row := HorizontalLayout {
+                            alignment: center;
+                            padding-left: root.show-recheck-label ? 6px : 0px;
+                            padding-right: root.show-recheck-label ? 6px : 0px;
+                            spacing: 4px;
                             VerticalLayout {
                                 alignment: center;
-                                Rectangle {
-                                    width: 6px;
-                                    height: 6px;
-                                    border-radius: 3px;
-                                    background: root.pill;
+                                Icon {
+                                    glyph: Icons.arrow-rotate-right;
+                                    size: 8.5px;
+                                    fill: (!root.checking && recheck-btn.has-hover ? Theme.accent : Theme.muted).with-alpha(root.checking ? 0.45 : 1.0);
                                 }
                             }
-                            Text {
-                                text: root.overall-label;
+                            if root.show-recheck-label: Text {
+                                text: root.checking ? "Checking" : "Recheck";
                                 font-family: Type.mono;
-                                font-weight: 700;
+                                font-weight: 600;
                                 font-size: 9px;
-                                letter-spacing: 0.9px;
-                                color: root.pill;
+                                color: (!root.checking && recheck-btn.has-hover ? Theme.accent : Theme.muted).with-alpha(root.checking ? 0.45 : 1.0);
                                 vertical-alignment: center;
                             }
                         }
                     }
                 }
-                VerticalLayout {
-                    alignment: center;
+                chevron-area := TouchArea {
+                    width: 14px;
+                    changed has-hover => {
+                        Pointer.over-link = max(0, Pointer.over-link + (self.has-hover ? 1 : -1));
+                    }
+                    clicked => {
+                        root.open = !root.open;
+                        root.toggled(root.open);
+                    }
                     Icon {
                         glyph: root.open ? Icons.arrow-up : Icons.arrow-down;
                         size: 9px;
-                        fill: head.has-hover ? Theme.muted : Theme.dim;
+                        fill: (head.has-hover || chevron-area.has-hover) ? Theme.muted : Theme.dim;
                     }
                 }
             }
         }
-        for row in root.rows: Rectangle {
-            property <bool> shown: root.open || row.status >= 2;
+        for row in root.rows: item := Rectangle {
+            property <bool> shown: root.open || row.status >= 2 || row.tls-level >= 1;
             property <color> dot: row.status == 1 ? Theme.ok : row.status == 2 ? Theme.warn : row.status == 3 ? Theme.crit : Theme.muted;
+            property <color> tls-tone: row.tls-level >= 2 ? Theme.crit : Theme.warn;
+            property <color> uptime-tone: row.uptime-level >= 2 ? Theme.crit
+                : row.uptime-level == 1 ? Theme.warn : Theme.muted;
             height: self.shown ? 22px : 0px;
             visible: self.shown;
+            clip: !self.shown;
             Rectangle {
                 y: 0;
                 height: 1px;
@@ -874,7 +1261,7 @@ component Services inherits Rectangle {
             HorizontalLayout {
                 padding-left: 10px;
                 padding-right: 10px;
-                spacing: 8px;
+                spacing: 6px;
                 VerticalLayout {
                     alignment: center;
                     Rectangle {
@@ -885,8 +1272,9 @@ component Services inherits Rectangle {
                     }
                 }
                 if row.clickable: link := TouchArea {
+                    enabled: item.shown;
                     horizontal-stretch: 1;
-                    min-width: 0;
+                    min-width: 52px;
                     changed has-hover => {
                         Pointer.over-link = max(0, Pointer.over-link + (self.has-hover ? 1 : -1));
                     }
@@ -906,7 +1294,7 @@ component Services inherits Rectangle {
                 }
                 if !row.clickable: Text {
                     horizontal-stretch: 1;
-                    min-width: 0;
+                    min-width: 52px;
                     text: row.name;
                     font-size: 11px;
                     font-weight: 600;
@@ -933,8 +1321,48 @@ component Services inherits Rectangle {
                         }
                     }
                 }
+                if row.tls-label != "": VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        height: 14px;
+                        border-radius: 4px;
+                        background: tls-tone.with-alpha(0.14);
+                        border-width: 1px;
+                        border-color: tls-tone.with-alpha(0.35);
+                        HorizontalLayout {
+                            padding-left: 5px;
+                            padding-right: 5px;
+                            Text {
+                                text: row.tls-label;
+                                font-family: Type.mono-semibold;
+                                font-size: 9px;
+                                color: tls-tone;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+                if row.uptime != "": VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        height: 14px;
+                        border-radius: 4px;
+                        background: Theme.track;
+                        HorizontalLayout {
+                            padding-left: 5px;
+                            padding-right: 5px;
+                            Text {
+                                text: row.uptime;
+                                font-family: Type.mono;
+                                font-size: 9px;
+                                color: uptime-tone;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
                 if row.status == 3: Text {
-                    max-width: root.width * 55%;
+                    max-width: min(root.width * 42%, 140px);
                     text: row.detail;
                     font-family: Type.mono;
                     font-size: 11px;
@@ -2274,6 +2702,9 @@ export component CompactWindow inherits Window {
     in-out property <bool> hud;
     changed hud => {
         Pointer.over-link = 0;
+        SparkHover.active = false;
+        SparkHover.series = -1;
+        SparkHover.series-2 = -1;
         if root.hud {
             root.scroll-max = 0px;
         }
@@ -2295,16 +2726,30 @@ export component CompactWindow inherits Window {
         }
     }
     in-out property <bool> cpu-cores-open;
+    in-out property <bool> gpu-adapters-open;
+    changed gpu-adapters-open => {
+        if !self.gpu-adapters-open {
+            Pointer.over-link = 0;
+        }
+    }
     in-out property <bool> net-interfaces-open;
     in-out property <bool> services-open;
     in-out property <bool> processes-all;
     in-out property <ProcessSort> process-sort: ProcessSort.cpu;
+    in-out property <SparkSpan> spark-span: SparkSpan.one-minute;
+    in-out property <bool> spark-temps;
+    in property <bool> has-temp-history;
+    in property <bool> cpu-has-temp-series;
+    in property <bool> gpu-has-temp-series;
     in-out property <string> selected-process;
     changed selected-process => {
         Pointer.over-link = 0;
     }
     in-out property <bool> alerts-open;
     in-out property <length> scroll-y: 0px;
+    changed scroll-y => {
+        SparkHover.active = false;
+    }
     // Maximum downward scroll distance kept in sync by the compact viewport so
     // keyboard navigation helpers clamp cleanly across layout and drawer changes.
     out property <length> scroll-max: 0px;
@@ -2312,12 +2757,14 @@ export component CompactWindow inherits Window {
 
     public function scroll-by(delta: length) {
         if !root.hud {
+            SparkHover.active = false;
             root.scroll-y = clamp(root.scroll-y - delta, -root.scroll-max, 0px);
         }
     }
 
     public function scroll-page(direction: int) {
         if !root.hud {
+            SparkHover.active = false;
             root.scroll-y = clamp(
                 root.scroll-y - direction * max(48px, root.scroll-viewport - 32px),
                 -root.scroll-max,
@@ -2328,6 +2775,7 @@ export component CompactWindow inherits Window {
 
     public function scroll-to-edge(bottom: bool) {
         if !root.hud {
+            SparkHover.active = false;
             root.scroll-y = bottom ? -root.scroll-max : 0px;
         }
     }
@@ -2378,11 +2826,20 @@ export component CompactWindow inherits Window {
     in property <string> cpu-temperature;
     in property <ReadingBand> cpu-temperature-band;
     in property <string> hud-cpu-temp;
+    in property <string> cpu-temp-source;
     in property <bool> cpu-has-cores;
     in property <[CpuCoreRow]> cpu-cores;
 
-    // The graphics card, on a machine that has one Vigil can read.
+    // The graphics card(s), on a machine that has at least one Vigil can read.
     in property <bool> gpu-shown;
+    in property <int> gpu-count;
+    changed gpu-count => {
+        if self.gpu-count <= 1 {
+            Pointer.over-link = 0;
+        }
+    }
+    in-out property <int> gpu-selected: 0;
+    in property <[GpuAdapterRow]> gpu-adapters;
     in property <string> gpu-value: "–";
     in property <float> gpu-share;
     in property <ReadingBand> gpu-band;
@@ -2398,7 +2855,12 @@ export component CompactWindow inherits Window {
     in property <ReadingBand> memory-band;
     // What is fitted: "DDR4 · Corsair".
     in property <string> memory-name;
+    // Populated / total SMBIOS DIMM slots: "2/4 slots", or empty.
+    in property <string> memory-slots;
     in property <string> memory-detail;
+    // Active swap utilisation suffix ("swap 1.4 GiB (18%)"), or empty.
+    in property <string> memory-swap;
+    in property <ReadingBand> memory-swap-band;
     in property <float> memory-share;
 
     in property <[DiskRow]> disks;
@@ -2422,6 +2884,7 @@ export component CompactWindow inherits Window {
     in property <[ServiceRow]> services;
     in property <int> services-overall;
     in property <string> services-label;
+    in property <bool> services-checking;
 
     in property <[ProcessRow]> processes-by-cpu;
     in property <[ProcessRow]> processes-by-gpu;
@@ -2447,11 +2910,14 @@ export component CompactWindow inherits Window {
     // pointer leaving it; this starts the count again.
     public function forget-pointer() {
         Pointer.over-link = 0;
+        SparkHover.active = false;
+        SparkHover.series = -1;
+        SparkHover.series-2 = -1;
     }
 
     title: "Vigil";
     preferred-width: 420px;
-    preferred-height: 580px;
+    preferred-height: 608px;
     min-width: root.hud ? 320px : 360px;
     min-height: root.hud ? 36px : 300px;
     background: Theme.page;
@@ -2624,6 +3090,17 @@ export component CompactWindow inherits Window {
                         aside-label: "UPTIME";
                         aside-value: root.uptime;
                     }
+                    TrendBar {
+                        span <=> root.spark-span;
+                        temps <=> root.spark-temps;
+                        has-temps: root.has-temp-history;
+                        span-changed(s) => {
+                            Host.set-spark-span(s);
+                        }
+                        temps-changed(t) => {
+                            Host.set-spark-temps(t);
+                        }
+                    }
                     Card {
                         title: "CPU";
                         name: root.cpu-name;
@@ -2636,60 +3113,94 @@ export component CompactWindow inherits Window {
                         sub-3: root.cpu-temperature;
                         sub-3-color: root.cpu-temperature-band == ReadingBand.critical ? Theme.crit
                             : root.cpu-temperature-band == ReadingBand.warning ? Theme.warn : Theme.ok;
-                        series: 0;
-                        expandable: root.cpu-has-cores;
+                        series: root.spark-temps && root.cpu-has-temp-series ? 6 : 0;
+                        expandable: root.cpu-has-cores || root.cpu-temp-source != "";
                         expanded: root.cpu-cores-open;
                         toggled => {
                             root.cpu-cores-open = !root.cpu-cores-open;
                             Host.set-cpu-cores-open(root.cpu-cores-open);
                         }
-                        if root.cpu-cores-open && root.cpu-cores.length > 0: Rectangle {
-                            property <int> cols: self.width >= 680px ? 8 : self.width >= 520px ? 6 : 4;
-                            property <int> rows: floor((root.cpu-cores.length + self.cols - 1) / self.cols);
-                            property <length> gap-x: 10px;
-                            property <length> gap-y: 6px;
-                            property <length> cell-h: 19px;
-                            property <length> cell-w: max(0px, (self.width - 22px - (self.cols - 1) * self.gap-x) / self.cols);
-                            height: 8px + self.rows * self.cell-h + max(0, self.rows - 1) * self.gap-y + 9px;
+                        if root.cpu-cores-open && (root.cpu-cores.length > 0 || root.cpu-temp-source != ""): VerticalLayout {
+                            padding: 0px;
+                            spacing: 0px;
                             Rectangle {
-                                x: 1px;
-                                y: 0;
-                                width: parent.width - 2px;
                                 height: 1px;
                                 background: Theme.hair;
                             }
-                            for core[idx] in root.cpu-cores: Rectangle {
-                                property <color> tone: core.band == ReadingBand.critical ? Theme.crit
-                                    : core.band == ReadingBand.warning ? Theme.warn : Theme.accent;
-                                x: 11px + mod(idx, parent.cols) * (parent.cell-w + parent.gap-x);
-                                y: 8px + floor(idx / parent.cols) * (parent.cell-h + parent.gap-y);
-                                width: parent.cell-w;
-                                height: parent.cell-h;
-                                Text {
-                                    x: 0;
-                                    y: 0;
-                                    text: core.label;
-                                    font-family: Type.mono;
-                                    font-size: 9.5px;
-                                    color: Theme.dim;
+                            if root.cpu-cores.length > 0: Rectangle {
+                                property <int> cols: self.width >= 680px ? 8 : self.width >= 520px ? 6 : 4;
+                                property <int> rows: floor((root.cpu-cores.length + self.cols - 1) / self.cols);
+                                property <length> gap-x: 10px;
+                                property <length> gap-y: 6px;
+                                property <length> cell-h: 19px;
+                                property <length> cell-w: max(0px, (self.width - 22px - (self.cols - 1) * self.gap-x) / self.cols);
+                                height: 8px + self.rows * self.cell-h + max(0, self.rows - 1) * self.gap-y + (root.cpu-temp-source != "" ? 6px : 9px);
+                                for core[idx] in root.cpu-cores: Rectangle {
+                                    property <color> tone: core.band == ReadingBand.critical ? Theme.crit
+                                        : core.band == ReadingBand.warning ? Theme.warn : Theme.accent;
+                                    x: 11px + mod(idx, parent.cols) * (parent.cell-w + parent.gap-x);
+                                    y: 8px + floor(idx / parent.cols) * (parent.cell-h + parent.gap-y);
+                                    width: parent.cell-w;
+                                    height: parent.cell-h;
+                                    Text {
+                                        x: 0;
+                                        y: 0;
+                                        text: core.label;
+                                        font-family: Type.mono;
+                                        font-size: 9.5px;
+                                        color: Theme.dim;
+                                    }
+                                    Text {
+                                        x: 0;
+                                        y: 0;
+                                        width: parent.width;
+                                        text: core.value;
+                                        font-family: Type.mono-semibold;
+                                        font-size: 9.5px;
+                                        color: core.band == ReadingBand.normal ? Theme.text : parent.tone;
+                                        horizontal-alignment: right;
+                                    }
+                                    Meter {
+                                        x: 0;
+                                        y: 14px;
+                                        width: parent.width;
+                                        height: 3px;
+                                        share: max(3.0, core.share);
+                                        tone: parent.tone;
+                                    }
                                 }
-                                Text {
-                                    x: 0;
+                            }
+                            if root.cpu-temp-source != "": Rectangle {
+                                height: 22px;
+                                if root.cpu-cores.length > 0: Rectangle {
                                     y: 0;
-                                    width: parent.width;
-                                    text: core.value;
-                                    font-family: Type.mono-semibold;
-                                    font-size: 9.5px;
-                                    color: core.band == ReadingBand.normal ? Theme.text : parent.tone;
-                                    horizontal-alignment: right;
+                                    x: 11px;
+                                    width: max(0px, parent.width - 22px);
+                                    height: 1px;
+                                    background: Theme.hair;
                                 }
-                                Meter {
-                                    x: 0;
-                                    y: 14px;
-                                    width: parent.width;
-                                    height: 3px;
-                                    share: max(3.0, core.share);
-                                    tone: parent.tone;
+                                HorizontalLayout {
+                                    padding-left: 11px;
+                                    padding-right: 11px;
+                                    spacing: 8px;
+                                    Text {
+                                        text: "Temp sensor";
+                                        font-family: Type.mono;
+                                        font-size: 9.5px;
+                                        color: Theme.dim;
+                                        vertical-alignment: center;
+                                    }
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        min-width: 0;
+                                        text: root.cpu-temp-source;
+                                        font-family: Type.mono-semibold;
+                                        font-size: 9.5px;
+                                        color: Theme.muted;
+                                        horizontal-alignment: right;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
                                 }
                             }
                         }
@@ -2697,6 +3208,8 @@ export component CompactWindow inherits Window {
                     if root.gpu-shown: Card {
                         title: "GPU";
                         name: root.gpu-name;
+                        name-tag: root.gpu-count > 1 ? "#" + root.gpu-selected : "";
+                        name-tag-color: Theme.accent;
                         glyph: Icons.gpu-card;
                         band: root.gpu-band;
                         value: root.gpu-value;
@@ -2706,16 +3219,146 @@ export component CompactWindow inherits Window {
                         sub-3: root.gpu-temperature;
                         sub-3-color: root.gpu-temperature-band == ReadingBand.critical ? Theme.crit
                             : root.gpu-temperature-band == ReadingBand.warning ? Theme.warn : Theme.ok;
-                        series: 5;
+                        series: root.spark-temps && root.gpu-has-temp-series ? 7 : 5;
+                        expandable: root.gpu-count > 1;
+                        expanded: root.gpu-adapters-open;
+                        toggled => {
+                            root.gpu-adapters-open = !root.gpu-adapters-open;
+                            Host.set-gpu-adapters-open(root.gpu-adapters-open);
+                        }
+                        if root.gpu-count > 1 && root.gpu-adapters-open && root.gpu-adapters.length > 0: VerticalLayout {
+                            padding-left: 1px;
+                            padding-right: 1px;
+                            padding-bottom: 2px;
+                            for adapter in root.gpu-adapters: Rectangle {
+                                property <color> row-tone: adapter.band == ReadingBand.critical ? Theme.crit
+                                    : adapter.band == ReadingBand.warning ? Theme.warn : Theme.accent;
+                                height: gpu-row-col.preferred-height;
+                                background: adapter.selected ? Theme.accent-muted.with-alpha(0.55)
+                                    : gpu-row-area.has-hover ? Theme.hover : transparent;
+                                gpu-row-area := TouchArea {
+                                    changed has-hover => {
+                                        Pointer.over-link = max(0, Pointer.over-link + (self.has-hover ? 1 : -1));
+                                    }
+                                    clicked => {
+                                        if root.gpu-selected != adapter.index {
+                                            root.gpu-selected = adapter.index;
+                                        }
+                                        Host.select-gpu(adapter.index);
+                                    }
+                                }
+                                Rectangle {
+                                    y: 0;
+                                    height: 1px;
+                                    background: Theme.hair;
+                                }
+                                if adapter.selected: Rectangle {
+                                    x: 0;
+                                    y: 4px;
+                                    width: 2px;
+                                    height: max(0px, parent.height - 8px);
+                                    border-radius: 1px;
+                                    background: Theme.accent;
+                                }
+                                gpu-row-col := VerticalLayout {
+                                    padding-left: 10px;
+                                    padding-right: 10px;
+                                    padding-top: 5px;
+                                    padding-bottom: 6px;
+                                    spacing: 3px;
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        VerticalLayout {
+                                            alignment: center;
+                                            Rectangle {
+                                                height: 14px;
+                                                border-radius: 3px;
+                                                background: adapter.selected ? Theme.accent.with-alpha(0.22) : Theme.track;
+                                                HorizontalLayout {
+                                                    padding-left: 5px;
+                                                    padding-right: 5px;
+                                                    Text {
+                                                        text: adapter.badge;
+                                                        font-family: Type.mono-semibold;
+                                                        font-size: 9px;
+                                                        color: adapter.selected ? Theme.accent : Theme.muted;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Text {
+                                            horizontal-stretch: 1;
+                                            min-width: 0;
+                                            text: adapter.name;
+                                            font-size: 10.5px;
+                                            font-weight: 600;
+                                            color: Theme.text;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                        Text {
+                                            text: adapter.value;
+                                            font-family: Type.mono-semibold;
+                                            font-size: 10.5px;
+                                            color: adapter.band == ReadingBand.normal ? Theme.text : row-tone;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        if adapter.vram != "": Text {
+                                            text: adapter.vram;
+                                            font-family: Type.mono;
+                                            font-size: 9.5px;
+                                            color: Theme.muted;
+                                            vertical-alignment: center;
+                                        }
+                                        if adapter.extra != "": Text {
+                                            horizontal-stretch: 1;
+                                            min-width: 0;
+                                            text: adapter.vram != "" ? "· " + adapter.extra : adapter.extra;
+                                            font-family: Type.mono;
+                                            font-size: 9.5px;
+                                            color: Theme.dim;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                        if adapter.extra == "": Rectangle {
+                                            horizontal-stretch: 1;
+                                        }
+                                        if adapter.temp != "": Text {
+                                            text: adapter.temp;
+                                            font-family: Type.mono;
+                                            font-size: 9.5px;
+                                            color: adapter.temp-band == ReadingBand.critical ? Theme.crit
+                                                : adapter.temp-band == ReadingBand.warning ? Theme.warn : Theme.ok;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                    Meter {
+                                        height: 2.5px;
+                                        share: max(2.0, adapter.share);
+                                        tone: row-tone;
+                                    }
+                                }
+                            }
+                        }
                     }
                     Card {
                         title: "MEMORY";
                         name: root.memory-name;
+                        name-tag: root.memory-slots;
+                        name-tag-color: Theme.dim;
                         glyph: Icons.memory;
                         band: root.memory-band;
                         value: root.memory-value;
                         unit: "%";
                         sub: root.memory-detail;
+                        sub-2: root.memory-swap != "" ? " · " : "";
+                        sub-3: root.memory-swap;
+                        sub-3-color: root.memory-swap-band == ReadingBand.critical ? Theme.crit
+                            : root.memory-swap-band == ReadingBand.warning ? Theme.warn : Theme.muted;
                         bar: root.memory-share;
                         series: 1;
                     }
@@ -2732,6 +3375,186 @@ export component CompactWindow inherits Window {
                         sub: disk.detail;
                         bar: disk.share;
                         series: disk.series;
+                        expandable: disk.expandable;
+                        expanded: disk.expanded;
+                        toggled => {
+                            Host.toggle-disk-open(disk.key);
+                        }
+                        if disk.expanded: Rectangle {
+                            height: disk-col.preferred-height;
+                            Rectangle {
+                                y: 0;
+                                height: 1px;
+                                background: Theme.hair;
+                            }
+                            disk-col := VerticalLayout {
+                                padding-left: 11px;
+                                padding-right: 11px;
+                                padding-top: 6px;
+                                padding-bottom: 7px;
+                                spacing: 4px;
+                                if disk.has-io: HorizontalLayout {
+                                    spacing: 6px;
+                                    HorizontalLayout {
+                                        spacing: 4px;
+                                        Text {
+                                            text: "R";
+                                            font-family: Type.mono-semibold;
+                                            font-size: 9px;
+                                            color: Theme.dim;
+                                            vertical-alignment: center;
+                                        }
+                                        Text {
+                                            text: disk.read-rate;
+                                            font-family: Type.mono;
+                                            font-size: 10px;
+                                            color: Theme.accent;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                    Text {
+                                        text: "·";
+                                        font-family: Type.mono;
+                                        font-size: 10px;
+                                        color: Theme.dim;
+                                        vertical-alignment: center;
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 4px;
+                                        Text {
+                                            text: "W";
+                                            font-family: Type.mono-semibold;
+                                            font-size: 9px;
+                                            color: Theme.dim;
+                                            vertical-alignment: center;
+                                        }
+                                        Text {
+                                            text: disk.write-rate;
+                                            font-family: Type.mono;
+                                            font-size: 10px;
+                                            color: Theme.comparison;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                    Rectangle {
+                                        horizontal-stretch: 1;
+                                    }
+                                    if disk.fstype != "": VerticalLayout {
+                                        alignment: center;
+                                        Rectangle {
+                                            height: 14px;
+                                            border-radius: 4px;
+                                            background: Theme.track;
+                                            HorizontalLayout {
+                                                padding-left: 5px;
+                                                padding-right: 5px;
+                                                Text {
+                                                    text: disk.fstype;
+                                                    font-family: Type.mono-semibold;
+                                                    font-size: 8.5px;
+                                                    letter-spacing: 0.5px;
+                                                    color: Theme.muted;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if disk.has-io: HorizontalLayout {
+                                    spacing: 10px;
+                                    HorizontalLayout {
+                                        spacing: 4px;
+                                        Text {
+                                            text: "IOPS";
+                                            font-family: Type.mono-semibold;
+                                            font-size: 8.5px;
+                                            letter-spacing: 0.6px;
+                                            color: Theme.dim;
+                                            vertical-alignment: center;
+                                        }
+                                        Text {
+                                            text: disk.iops;
+                                            font-family: Type.mono;
+                                            font-size: 9.5px;
+                                            color: Theme.soft;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                    if disk.await-ms != "": HorizontalLayout {
+                                        spacing: 4px;
+                                        Text {
+                                            text: "AWAIT";
+                                            font-family: Type.mono-semibold;
+                                            font-size: 8.5px;
+                                            letter-spacing: 0.6px;
+                                            color: Theme.dim;
+                                            vertical-alignment: center;
+                                        }
+                                        Text {
+                                            text: disk.await-ms;
+                                            font-family: Type.mono;
+                                            font-size: 9.5px;
+                                            color: Theme.soft;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                    if disk.queue-depth != "": HorizontalLayout {
+                                        spacing: 4px;
+                                        Text {
+                                            text: "QD";
+                                            font-family: Type.mono-semibold;
+                                            font-size: 8.5px;
+                                            letter-spacing: 0.6px;
+                                            color: Theme.dim;
+                                            vertical-alignment: center;
+                                        }
+                                        Text {
+                                            text: disk.queue-depth;
+                                            font-family: Type.mono;
+                                            font-size: 9.5px;
+                                            color: Theme.soft;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                    Rectangle {
+                                        horizontal-stretch: 1;
+                                    }
+                                }
+                                if !disk.has-io: HorizontalLayout {
+                                    spacing: 8px;
+                                    if disk.fstype != "": VerticalLayout {
+                                        alignment: center;
+                                        Rectangle {
+                                            height: 14px;
+                                            border-radius: 4px;
+                                            background: Theme.track;
+                                            HorizontalLayout {
+                                                padding-left: 5px;
+                                                padding-right: 5px;
+                                                Text {
+                                                    text: disk.fstype;
+                                                    font-family: Type.mono-semibold;
+                                                    font-size: 8.5px;
+                                                    letter-spacing: 0.5px;
+                                                    color: Theme.muted;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        min-width: 0;
+                                        text: "No per-volume I/O counters";
+                                        font-family: Type.mono;
+                                        font-size: 9.5px;
+                                        color: Theme.dim;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                }
+                            }
+                        }
                     }
                     Card {
                         title: "NETWORK";
@@ -2850,9 +3673,13 @@ export component CompactWindow inherits Window {
                         rows: root.services;
                         overall: root.services-overall;
                         overall-label: root.services-label;
+                        checking: root.services-checking;
                         open <=> root.services-open;
                         toggled(v) => {
                             Host.set-services-open(v);
+                        }
+                        recheck => {
+                            Host.recheck-services();
                         }
                     }
                     Processes {
@@ -2963,6 +3790,46 @@ export component CompactWindow inherits Window {
                 text: title-bar.hover-tip;
                 font-size: 10px;
                 font-weight: 500;
+                color: Theme.bar-text;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+
+        // Floating hover readout pill for sparklines (suppressed while HUD is
+        // active or a title-bar button tooltip is visible).
+        if title-bar.hover-tip == "" && SparkHover.active: spark-tip := Rectangle {
+            property <string> readout: Charts.inspect(
+                SparkHover.series,
+                SparkHover.series-2,
+                Charts.revision,
+                SparkHover.ratio,
+            );
+            property <length> above-y: SparkHover.anchor-top - 24px;
+            property <length> below-y: SparkHover.anchor-bottom + 4px;
+            visible: self.readout != "";
+            width: self.visible
+                ? round(min(max(0px, parent.width - 16px), spark-tip-label.preferred-width + 14px) / 1px) * 1px
+                : 0px;
+            height: 20px;
+            x: round(clamp(SparkHover.anchor-x - self.width / 2, 8px, max(8px, parent.width - self.width - 8px)) / 1px) * 1px;
+            y: round(clamp(
+                self.above-y >= 36px ? self.above-y : self.below-y,
+                34px,
+                max(34px, parent.height - self.height - 6px),
+            ) / 1px) * 1px;
+            border-radius: 5px;
+            background: Theme.bar;
+            border-width: 1px;
+            border-color: #3a3a46;
+            clip: true;
+            spark-tip-label := Text {
+                x: 7px;
+                width: max(0px, parent.width - 14px);
+                height: parent.height;
+                text: spark-tip.readout;
+                font-family: Type.mono;
+                font-size: 9.5px;
                 color: Theme.bar-text;
                 vertical-alignment: center;
                 overflow: elide;

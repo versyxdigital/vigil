@@ -12,7 +12,7 @@ use slint::{ComponentHandle, LogicalPosition, Model};
 use super::view::{self, History};
 use crate::native::save_preview;
 use crate::native::surface::{self, Frame, Surface};
-use crate::native::ui::{Charts, CompactWindow, Host, ProcessSort, Theme};
+use crate::native::ui::{Charts, CompactWindow, Host, ProcessSort, SparkSpan, Theme};
 use crate::server::probes::ProbeResult;
 use crate::snapshot::{DiskInfo, DiskIo, Gpu, GpuMemory, Process, ProcessCpu, Snapshot};
 
@@ -282,6 +282,7 @@ impl Shown {
         let snapshot = (self.readings)(second);
         self.history.borrow_mut().remember(&snapshot);
         view::show(&self.ui, &snapshot);
+        view::sync_spark_state(&self.ui, &self.history.borrow());
         view::redraw_sparklines(&self.ui);
     }
 
@@ -328,9 +329,11 @@ fn apart(a: [u8; 3], b: [u8; 3]) -> u8 {
     (0..3).map(|i| a[i].abs_diff(b[i])).max().unwrap_or(0)
 }
 
+/// Height of the ``TrendBar`` history strip (22 px) plus its column gap (6 px).
+const TREND_BAR: f32 = 22.0 + 6.0;
 /// Where the memory card's bar is on a machine with no graphics card:
-/// under the bar, the platform card and the processor's.
-const MEMORY_BAR_Y: f32 = 33.0 + 8.0 + 46.0 + 6.0 + 46.0 + 6.0 + 45.5;
+/// under the title bar, the platform card, the history strip, and the processor's.
+const MEMORY_BAR_Y: f32 = 33.0 + 8.0 + 46.0 + 6.0 + TREND_BAR + 46.0 + 6.0 + 45.5;
 /// How much further down everything is with the graphics card's card
 /// above it.
 const GPU_CARD: f32 = 46.0 + 6.0;
@@ -343,9 +346,9 @@ const RED: [u8; 3] = [0xf8, 0x71, 0x71];
 
 #[test]
 fn draws_the_dashboard_at_its_usual_size() {
-    let shown = Shown::new(420, 632, 1.0, true);
+    let shown = Shown::new(420, 660, 1.0, true);
     shown.save("compact-dark");
-    assert_eq!((shown.frame.width, shown.frame.height), (420, 632));
+    assert_eq!((shown.frame.width, shown.frame.height), (420, 660));
     assert_eq!(shown.at(60.0, 16.0), BAR);
     assert_eq!(shown.at(4.0, 300.0), PAGE_DARK);
     // The memory card's bar is violet where it is filled.
@@ -409,7 +412,7 @@ fn the_graphics_card_has_a_card_between_the_processor_and_memory() {
 
 #[test]
 fn a_machine_without_a_graphics_card_has_no_card_for_one() {
-    let shown = Shown::of(without_a_graphics_card, 420, 580, 1.0, true);
+    let shown = Shown::of(without_a_graphics_card, 420, 608, 1.0, true);
     shown.save("compact-no-gpu");
     // Memory follows the processor directly, as it always did.
     assert!(apart(shown.at(40.0, MEMORY_BAR_Y), VIOLET) < 40);
@@ -418,7 +421,7 @@ fn a_machine_without_a_graphics_card_has_no_card_for_one() {
 
 #[test]
 fn a_graphics_card_that_turns_up_gets_its_card_then() {
-    let mut shown = Shown::of(without_a_graphics_card, 420, 632, 1.0, true);
+    let mut shown = Shown::of(without_a_graphics_card, 420, 660, 1.0, true);
     assert!(apart(shown.at(40.0, MEMORY_BAR_Y), VIOLET) < 40);
     shown.readings = snapshot;
     shown.read(61);
@@ -428,7 +431,7 @@ fn a_graphics_card_that_turns_up_gets_its_card_then() {
 
 #[test]
 fn every_disk_has_a_card_of_its_own() {
-    let shown = Shown::of(with_more_disks, 420, 754, 1.0, true);
+    let shown = Shown::of(with_more_disks, 420, 782, 1.0, true);
     shown.save("compact-disks-dark");
     // Only the disk above its warning threshold uses amber.
     let first = MEMORY_BAR_Y + GPU_CARD + DISK_CARD;
@@ -445,7 +448,7 @@ fn every_disk_has_a_card_of_its_own() {
     // And no fourth.
     assert!(apart(shown.at(40.0, first + 3.0 * DISK_CARD), VIOLET) > 100);
 
-    Shown::of(with_more_disks, 420, 754, 1.0, false).save("compact-disks-light");
+    Shown::of(with_more_disks, 420, 782, 1.0, false).save("compact-disks-light");
 }
 
 #[test]
@@ -456,7 +459,7 @@ fn disk_colour_follows_its_configured_threshold() {
         reading.usage_thresholds.disk.critical = 50.0;
         reading
     }
-    let mut shown = Shown::new(420, 632, 1.0, true);
+    let mut shown = Shown::new(420, 660, 1.0, true);
     let first_disk_bar = MEMORY_BAR_Y + GPU_CARD + DISK_CARD;
     assert!(apart(shown.at(40.0, first_disk_bar), VIOLET) < 40);
     shown.readings = lower_disk_threshold;
@@ -467,7 +470,7 @@ fn disk_colour_follows_its_configured_threshold() {
 
 #[test]
 fn a_disk_that_is_plugged_in_gets_its_card_then() {
-    let mut shown = Shown::new(420, 754, 1.0, true);
+    let mut shown = Shown::new(420, 782, 1.0, true);
     let second_card = MEMORY_BAR_Y + GPU_CARD + 2.0 * DISK_CARD;
     assert!(apart(shown.at(320.0, second_card), AMBER) > 100);
     shown.readings = with_more_disks;
@@ -483,22 +486,22 @@ fn a_disk_that_is_plugged_in_gets_its_card_then() {
 
 #[test]
 fn draws_at_twice_the_size_on_a_dense_display() {
-    let shown = Shown::new(420, 580, 2.0, true);
+    let shown = Shown::new(420, 660, 2.0, true);
     shown.save("compact-dark-200");
-    assert_eq!((shown.frame.width, shown.frame.height), (840, 1160));
+    assert_eq!((shown.frame.width, shown.frame.height), (840, 1320));
 }
 
 #[test]
 fn draws_sharper_on_a_scaled_display() {
-    let shown = Shown::new(420, 580, 1.5, true);
+    let shown = Shown::new(420, 660, 1.5, true);
     shown.save("compact-dark-150");
-    assert_eq!((shown.frame.width, shown.frame.height), (630, 870));
+    assert_eq!((shown.frame.width, shown.frame.height), (630, 990));
     assert_eq!(shown.at(60.0, 16.0), BAR);
 }
 
 #[test]
 fn the_light_theme_is_light() {
-    let shown = Shown::new(420, 632, 1.0, false);
+    let shown = Shown::new(420, 660, 1.0, false);
     shown.save("compact-light");
     let page = shown.at(4.0, 300.0);
     assert_eq!(page, [0xf2, 0xf2, 0xf4]);
@@ -508,7 +511,7 @@ fn the_light_theme_is_light() {
 
 #[test]
 fn nothing_is_painted_until_something_changes() {
-    let mut shown = Shown::new(420, 580, 1.0, true);
+    let mut shown = Shown::new(420, 608, 1.0, true);
     assert!(!shown.paint());
     shown.read(61);
     assert!(shown.paint());
@@ -517,7 +520,7 @@ fn nothing_is_painted_until_something_changes() {
 
 #[test]
 fn a_failing_service_is_listed_without_being_asked() {
-    let mut shown = Shown::new(420, 640, 1.0, true);
+    let mut shown = Shown::new(420, 668, 1.0, true);
     let before = shown.frame.pixels.clone();
     view::show_services(&shown.ui, &probes(false));
     shown.paint();
@@ -527,20 +530,19 @@ fn a_failing_service_is_listed_without_being_asked() {
 
 #[test]
 fn pressing_view_all_lists_every_process() {
-    let mut shown = Shown::new(420, 752, 1.0, true);
+    let mut shown = Shown::new(420, 780, 1.0, true);
     // Five rows end where the panel does; the sixth would be under it.
-    let sixth_row_y =
-        33.0 + 8.0 + 5.0 * 52.0 + 2.0 * 9.0 + 46.0 + 6.0 + 34.0 + 6.0 + 34.0 + 22.0 + 5.5 * 22.0;
+    let sixth_row_y = PROCESS_ROWS_Y + 5.5 * 22.0;
     let below = shown.at(100.0, sixth_row_y + 30.0);
-    shown.click(380.0, sixth_row_y - 5.5 * 22.0 - 22.0 - 17.0);
+    shown.click(380.0, PROCESS_ROWS_Y - 22.0 - 17.0);
     shown.save("compact-all-processes");
     assert_ne!(below, shown.at(100.0, sixth_row_y + 30.0));
 }
 
-/// Where the process list's first row starts in a window 752 high, under
-/// the cards, the services and the list's own headings.
+/// Where the process list's first row starts in a window 780 high, under
+/// the cards, the history strip, the services and the list's own headings.
 const PROCESS_ROWS_Y: f32 =
-    33.0 + 8.0 + 5.0 * 52.0 + 2.0 * 9.0 + 46.0 + 6.0 + 34.0 + 6.0 + 34.0 + 22.0;
+    33.0 + 8.0 + TREND_BAR + 5.0 * 52.0 + 2.0 * 9.0 + 46.0 + 6.0 + 34.0 + 6.0 + 34.0 + 22.0;
 /// The middle of the CPU, GPU and memory headings over them.
 const CPU_HEADING: (f32, f32) = (253.0, PROCESS_ROWS_Y - 11.0);
 const GPU_HEADING: (f32, f32) = (305.0, PROCESS_ROWS_Y - 11.0);
@@ -552,7 +554,7 @@ const SECOND_ROW_BAR: (f32, f32) = (182.0, PROCESS_ROWS_Y + 22.0 + 11.0);
 
 #[test]
 fn pressing_the_gpu_heading_sorts_by_the_graphics_card() {
-    let mut shown = Shown::new(420, 752, 1.0, true);
+    let mut shown = Shown::new(420, 780, 1.0, true);
     let bar = SECOND_ROW_BAR;
     let green = shown.at(bar.0, bar.1);
     shown.click(GPU_HEADING.0, GPU_HEADING.1);
@@ -565,7 +567,7 @@ fn pressing_the_gpu_heading_sorts_by_the_graphics_card() {
 
 #[test]
 fn without_a_list_by_gpu_the_gpu_heading_is_only_words() {
-    let mut shown = Shown::of(without_a_list_by_gpu, 420, 752, 1.0, true);
+    let mut shown = Shown::of(without_a_list_by_gpu, 420, 780, 1.0, true);
     let bar = SECOND_ROW_BAR;
     let green = shown.at(bar.0, bar.1);
     shown.save("compact-processes-no-list-by-gpu");
@@ -618,7 +620,7 @@ fn stretches_across_a_wide_window() {
 
 #[test]
 fn pointer_over_interactive_headings_sets_hand_cursor_state() {
-    let mut shown = Shown::of(without_a_list_by_gpu, 420, 752, 1.0, true);
+    let mut shown = Shown::of(without_a_list_by_gpu, 420, 780, 1.0, true);
     assert!(!shown.ui.get_over_link());
     // A disabled GPU heading does not ask for the pointing hand.
     shown.point(GPU_HEADING.0, GPU_HEADING.1);
@@ -654,7 +656,7 @@ fn a_laptop_shows_its_battery_card_and_drive_temperatures() {
         s
     }
 
-    let shown = Shown::of(laptop, 420, 693, 1.0, true);
+    let shown = Shown::of(laptop, 420, 721, 1.0, true);
     shown.save("compact-laptop");
     assert!(shown.ui.get_battery_shown());
     assert_eq!(shown.ui.get_battery_value().as_str(), "78");
@@ -662,13 +664,8 @@ fn a_laptop_shows_its_battery_card_and_drive_temperatures() {
         shown.ui.get_battery_detail().as_str(),
         "On battery · 2h 30m"
     );
-    assert!(
-        shown
-            .ui
-            .get_memory_detail()
-            .as_str()
-            .contains("swap 1.4 GiB")
-    );
+    assert_eq!(shown.ui.get_memory_detail().as_str(), "15.1 / 31.9 GiB");
+    assert_eq!(shown.ui.get_memory_swap().as_str(), "swap 1.4 GiB (18%)");
     assert_eq!(
         shown
             .ui
@@ -852,7 +849,7 @@ fn hud_strip_shows_network_and_disk_together_without_overwriting() {
 fn expanded_services_and_processes_emit_host_callbacks_and_restore() {
     use crate::native::ui::Host;
 
-    let mut shown = Shown::new(420, 780, 1.0, true);
+    let mut shown = Shown::new(420, 808, 1.0, true);
     let services_saved = Rc::new(RefCell::new(Vec::new()));
     let processes_saved = Rc::new(RefCell::new(Vec::new()));
     let host = shown.ui.global::<Host>();
@@ -1018,7 +1015,7 @@ fn expandable_cpu_cores_and_network_interfaces_render_and_persist() {
     });
 
     // Hovering the CPU card asks for the hand cursor; clicking toggles open.
-    let cpu_y = 33.0 + 8.0 + 46.0 + 6.0 + 23.0;
+    let cpu_y = 33.0 + 8.0 + 46.0 + 6.0 + TREND_BAR + 23.0;
     shown.point(200.0, cpu_y);
     assert!(shown.ui.get_over_link());
     shown.click(200.0, cpu_y);
@@ -1732,7 +1729,7 @@ fn keyboard_scroll_helpers_and_draggable_scrollbar_navigate_and_clamp() {
     );
 
     // Clicking empty track near the bottom jumps directly towards the end.
-    let bottom_track = LogicalPosition::new(416.0, 340.0);
+    let bottom_track = LogicalPosition::new(416.0, 355.0);
     shown.surface.send(WindowEvent::PointerMoved {
         position: bottom_track,
     });
@@ -1883,7 +1880,7 @@ fn process_sort_persistence_row_expansion_and_safe_actions() {
         s
     }
 
-    let mut shown = Shown::of(grouped_snapshot, 420, 752, 1.0, true);
+    let mut shown = Shown::of(grouped_snapshot, 420, 780, 1.0, true);
     let sorts: Rc<RefCell<Vec<ProcessSort>>> = Rc::new(RefCell::new(Vec::new()));
     let menus: Rc<RefCell<Vec<(String, i32)>>> = Rc::new(RefCell::new(Vec::new()));
     let copies: Rc<RefCell<Vec<(String, i32)>>> = Rc::new(RefCell::new(Vec::new()));
@@ -2075,7 +2072,7 @@ fn process_sort_persistence_row_expansion_and_safe_actions() {
     assert_eq!(menus.borrow().last(), Some(&("chrome".to_string(), 0)));
 
     // Light theme preview with grouped process row expanded.
-    let mut light = Shown::of(grouped_snapshot, 420, 752, 1.0, false);
+    let mut light = Shown::of(grouped_snapshot, 420, 780, 1.0, false);
     light.click(100.0, PROCESS_ROWS_Y + 11.0);
     assert_eq!(light.ui.get_selected_process().as_str(), "chrome");
     light.save("compact-process-expanded-light");
@@ -2290,4 +2287,680 @@ fn hud_expanded_segments_micro_bars_and_alert_dot() {
         !shown.ui.get_over_link(),
         "resolving alert while pointer sits over dot must clear over-link"
     );
+}
+
+#[test]
+fn multi_gpu_drawer_switches_adapter_and_single_gpu_stays_unexpandable() {
+    fn dual_gpu(second: u32) -> Snapshot {
+        let mut s = snapshot(second);
+        let wave = f64::from(second % 12) / 12.0;
+        let dgpu = Gpu {
+            name: "NVIDIA GeForce RTX 4080".into(),
+            usage: 42.0 + 20.0 * (wave * std::f64::consts::PI).sin(),
+            temp: 64.0,
+            mem: GpuMemory {
+                total: 16.0,
+                used: 6.4,
+                free: 9.6,
+                percent: 40.0,
+            },
+            power_watts: Some(215.0),
+            fan_rpm: Some(1580),
+        };
+        let igpu = Gpu {
+            name: "Intel UHD Graphics 770".into(),
+            usage: 8.0 + 4.0 * wave,
+            temp: 44.0,
+            mem: GpuMemory {
+                total: 2.0,
+                used: 0.4,
+                free: 1.6,
+                percent: 20.0,
+            },
+            power_watts: None,
+            fan_rpm: None,
+        };
+        s.gpus = vec![dgpu.clone(), igpu];
+        s.gpu = Some(dgpu);
+        s
+    }
+
+    // Single-GPU snapshot keeps the GPU card non-expandable (no chevron, no drawer).
+    let single = Shown::new(420, 632, 1.0, true);
+    assert_eq!(single.ui.get_gpu_count(), 1);
+    assert_eq!(single.ui.get_gpu_adapters().row_count(), 0);
+
+    // Multi-GPU snapshot makes the GPU card expandable, populates adapters only
+    // when open, and lets clicks switch between #0 and #1.
+    let mut shown = Shown::of(dual_gpu, 420, 740, 1.0, true);
+    assert_eq!(shown.ui.get_gpu_count(), 2);
+    assert_eq!(shown.ui.get_gpu_selected(), 0);
+    assert_eq!(shown.ui.get_gpu_name().as_str(), "GeForce RTX 4080");
+    assert_eq!(shown.ui.get_gpu_adapters().row_count(), 0);
+
+    let opens = Rc::new(RefCell::new(Vec::new()));
+    let selects = Rc::new(RefCell::new(Vec::new()));
+    let ui_weak_open = shown.ui.as_weak();
+    let ui_weak_sel = shown.ui.as_weak();
+    let history_sel = shown.history.clone();
+    let host = shown.ui.global::<Host>();
+    host.on_set_gpu_adapters_open({
+        let opens = opens.clone();
+        move |v| {
+            opens.borrow_mut().push(v);
+            if v && let Some(ui) = ui_weak_open.upgrade() {
+                view::show_gpu_adapters(&ui, &dual_gpu(59));
+            }
+        }
+    });
+    host.on_select_gpu({
+        let selects = selects.clone();
+        move |idx| {
+            selects.borrow_mut().push(idx);
+            history_sel
+                .borrow_mut()
+                .set_selected_gpu(idx.max(0) as usize);
+            if let Some(ui) = ui_weak_sel.upgrade() {
+                view::show_gpu(&ui, &dual_gpu(59));
+                view::redraw_sparklines(&ui);
+            }
+        }
+    });
+
+    // GPU card header sits under Platform (46+6), TrendBar (22+6) and CPU (46+6).
+    let gpu_y = 33.0 + 8.0 + 46.0 + 6.0 + TREND_BAR + 46.0 + 6.0 + 23.0;
+    shown.point(200.0, gpu_y);
+    assert!(shown.ui.get_over_link());
+    shown.click(200.0, gpu_y);
+    assert!(shown.ui.get_gpu_adapters_open());
+    assert_eq!(*opens.borrow(), vec![true]);
+    assert_eq!(shown.ui.get_gpu_adapters().row_count(), 2);
+    assert!(shown.ui.get_gpu_adapters().row_data(0).unwrap().selected);
+    shown.save("compact-multi-gpu-dark");
+
+    // Click row #1 (second adapter in the drawer) to switch active GPU & sparkline.
+    let before_switch = shown.frame.pixels.clone();
+    shown.click(200.0, gpu_y + 23.0 + 44.0 + 20.0);
+    assert_eq!(*selects.borrow(), vec![1]);
+    assert_eq!(shown.ui.get_gpu_selected(), 1);
+    assert_eq!(shown.ui.get_gpu_name().as_str(), "UHD Graphics 770");
+    assert!(shown.ui.get_gpu_adapters().row_data(1).unwrap().selected);
+    assert_ne!(before_switch, shown.frame.pixels);
+
+    // Light preview of the expanded multi-GPU drawer.
+    shown.ui.global::<Theme>().set_dark(false);
+    shown.paint();
+    shown.save("compact-multi-gpu-light");
+    shown.ui.global::<Theme>().set_dark(true);
+    shown.paint();
+
+    // Collapsing resets over-link and hides the drawer cleanly.
+    shown.click(200.0, gpu_y);
+    assert!(!shown.ui.get_gpu_adapters_open());
+    assert!(!shown.ui.get_over_link());
+}
+
+#[test]
+fn expandable_disk_io_memory_slots_and_cpu_temp_source_render_cleanly() {
+    fn rich_telemetry(second: u32) -> Snapshot {
+        let mut s = with_more_disks(second);
+        s.cpu.per_core = vec![18.0, 42.0, 64.0, 29.0, 12.0, 81.0, 35.0, 15.0];
+        s.cpu.temp_source = Some("HWiNFO".into());
+        s.mem.kind = "DDR5".into();
+        s.mem.manufacturer = "G.Skill".into();
+        s.mem.speed_mts = Some(6000);
+        s.mem.slots_used = Some(2);
+        s.mem.slots_total = Some(4);
+        s.mem.swap_total = 16.0;
+        s.mem.swap_used = 13.6;
+        s.mem.swap_percent = 85.0;
+        if let Some(first) = s.disks.first_mut() {
+            first.temp = Some(41.0);
+            first.io = Some(DiskIo {
+                read_bytes_per_sec: 48 * 1024 * 1024,
+                write_bytes_per_sec: 12 * 1024 * 1024,
+                read_iops: 14_200,
+                write_iops: 640,
+                busy_percent: Some(46.0),
+                avg_await_ms: Some(1.4),
+                queue_depth: Some(6),
+            });
+        }
+        s
+    }
+
+    let mut shown = Shown::of(rich_telemetry, 420, 860, 1.0, true);
+    // Memory shows SMBIOS DIMM slots and warning-banded swap utilisation.
+    assert_eq!(shown.ui.get_memory_slots().as_str(), "2/4 slots");
+    assert_eq!(shown.ui.get_memory_swap().as_str(), "swap 13.6 GiB (85%)");
+    assert_eq!(
+        shown.ui.get_memory_swap_band(),
+        crate::native::ui::ReadingBand::Warning
+    );
+    assert_eq!(shown.ui.get_cpu_temp_source().as_str(), "HWiNFO");
+
+    // Collapsed Disk cards leave I/O drawer fields empty (zero collapsed overhead).
+    let d0 = shown.ui.get_disks().row_data(0).unwrap();
+    assert!(d0.expandable);
+    assert!(!d0.expanded);
+    assert_eq!(d0.read_rate.as_str(), "");
+
+    let toggled_keys = Rc::new(RefCell::new(Vec::<String>::new()));
+    let expanded_set = Rc::new(RefCell::new(Vec::<String>::new()));
+    let ui_weak = shown.ui.as_weak();
+    shown.ui.global::<Host>().on_toggle_disk_open({
+        let toggled_keys = toggled_keys.clone();
+        let expanded_set = expanded_set.clone();
+        move |key| {
+            let key = key.to_string();
+            toggled_keys.borrow_mut().push(key.clone());
+            {
+                let mut list = expanded_set.borrow_mut();
+                if let Some(pos) = list.iter().position(|k| k == &key) {
+                    list.remove(pos);
+                } else {
+                    list.push(key);
+                }
+            }
+            if let Some(ui) = ui_weak.upgrade() {
+                view::show_disks(&ui, &rich_telemetry(59), &expanded_set.borrow());
+            }
+        }
+    });
+
+    // Expand CPU drawer (shows cores + "Temp sensor · HWiNFO" footer) and click first Disk card.
+    let first_disk_y = MEMORY_BAR_Y + GPU_CARD + DISK_CARD - 22.0;
+    let before_disk = shown.frame.pixels.clone();
+    shown.click(200.0, first_disk_y);
+    assert_eq!(*toggled_keys.borrow(), vec!["C:\\".to_string()]);
+    let d0_open = shown.ui.get_disks().row_data(0).unwrap();
+    assert!(d0_open.expanded);
+    assert!(d0_open.has_io);
+    assert_eq!(d0_open.fstype.as_str(), "NTFS");
+    assert_eq!(d0_open.read_rate.as_str(), "48.00 MB/s");
+    assert_eq!(d0_open.write_rate.as_str(), "12.00 MB/s");
+    assert_eq!(d0_open.iops.as_str(), "14.2k R · 640 W");
+    assert_eq!(d0_open.await_ms.as_str(), "1.4 ms");
+    assert_eq!(d0_open.queue_depth.as_str(), "6");
+    assert_ne!(before_disk, shown.frame.pixels);
+
+    shown.ui.set_cpu_cores_open(true);
+    view::show_cpu_cores(&shown.ui, &rich_telemetry(59));
+    shown.paint();
+    shown.save("compact-disk-expanded-dark");
+
+    shown.ui.global::<Theme>().set_dark(false);
+    shown.paint();
+    shown.save("compact-disk-expanded-light");
+
+    // Re-feeding identical expanded state paints nothing (zero-repaint invariant).
+    view::show_with_disks(&shown.ui, &rich_telemetry(59), &expanded_set.borrow());
+    assert!(!shown.paint());
+}
+
+#[test]
+fn services_tls_badges_uptime_and_manual_recheck_button_work_cleanly() {
+    use std::cell::Cell;
+
+    let rich_probes = vec![
+        ProbeResult {
+            name: "versyx.digital".into(),
+            url: "https://versyx.digital/".into(),
+            ok: true,
+            status_code: Some(200),
+            latency_ms: 42,
+            error: None,
+            tls_expiry_days: Some(68), // healthy -> omitted
+            uptime_percent: Some(100.0),
+            history_ms: Vec::new(),
+        },
+        ProbeResult {
+            name: "auth.edcs.app".into(),
+            url: "https://auth.edcs.app/".into(),
+            ok: true,
+            status_code: Some(200),
+            latency_ms: 85,
+            error: None,
+            tls_expiry_days: Some(10), // <= 14 d warning -> auto-surfaces when collapsed
+            uptime_percent: Some(98.3),
+            history_ms: Vec::new(),
+        },
+        ProbeResult {
+            name: "legacy.example.com".into(),
+            url: "https://legacy.example.com/".into(),
+            ok: true,
+            status_code: Some(200),
+            latency_ms: 64,
+            error: None,
+            tls_expiry_days: Some(2), // <= 3 d critical
+            uptime_percent: Some(85.0),
+            history_ms: Vec::new(),
+        },
+        ProbeResult {
+            name: "db.internal".into(),
+            url: "tcp://10.0.0.10:5432".into(),
+            ok: false,
+            status_code: None,
+            latency_ms: 5000,
+            error: Some("connection timed out".into()),
+            tls_expiry_days: None,
+            uptime_percent: Some(62.5),
+            history_ms: Vec::new(),
+        },
+    ];
+
+    let mut shown = Shown::new(420, 808, 1.0, true);
+    let rechecks = Rc::new(Cell::new(0usize));
+    shown.ui.global::<Host>().on_recheck_services({
+        let rechecks = rechecks.clone();
+        move || rechecks.set(rechecks.get() + 1)
+    });
+
+    // Collapsed Services auto-surfaces expiring TLS rows + offline row while
+    // hiding the healthy 68-day cert row.
+    view::show_services(&shown.ui, &rich_probes);
+    shown.paint();
+    assert!(!shown.ui.get_services_open());
+    let r0 = shown.ui.get_services().row_data(0).unwrap();
+    assert_eq!(r0.tls_label.as_str(), "");
+    assert_eq!(r0.uptime.as_str(), "100%");
+    let r1 = shown.ui.get_services().row_data(1).unwrap();
+    assert_eq!(r1.tls_label.as_str(), "TLS 10d");
+    assert_eq!(r1.tls_level, 1);
+    assert_eq!(r1.uptime.as_str(), "98.3%");
+    assert_eq!(r1.uptime_level, 1);
+    let r2 = shown.ui.get_services().row_data(2).unwrap();
+    assert_eq!(r2.tls_label.as_str(), "TLS 2d");
+    assert_eq!(r2.tls_level, 2);
+    assert_eq!(r2.uptime.as_str(), "85.0%");
+    assert_eq!(r2.uptime_level, 2);
+    let r3 = shown.ui.get_services().row_data(3).unwrap();
+    assert_eq!(r3.code.as_str(), "TCP");
+    assert_eq!(r3.uptime.as_str(), "62.5%");
+
+    // Clicking the header Recheck pill triggers Host.recheck-services without
+    // toggling services-open. Services header y sits just above Processes.
+    let services_header_y = PROCESS_ROWS_Y - 22.0 - 34.0 - 6.0 - 17.0;
+    shown.click(358.0, services_header_y);
+    assert_eq!(rechecks.get(), 1);
+    assert!(!shown.ui.get_services_open());
+
+    // While services-checking is true, hovering/clicking the Recheck button is
+    // disabled and clears over-link cleanly.
+    shown.point(358.0, services_header_y);
+    assert!(shown.ui.get_over_link());
+    shown.ui.set_services_checking(true);
+    shown.paint();
+    assert!(!shown.ui.get_over_link());
+    shown.click(358.0, services_header_y);
+    assert_eq!(rechecks.get(), 1);
+    shown.ui.set_services_checking(false);
+
+    // Expand Services and save dark, light, and narrow 360 px previews.
+    shown.ui.set_services_open(true);
+    shown.paint();
+    shown.save("compact-services-badges-dark");
+
+    shown.ui.global::<Theme>().set_dark(false);
+    shown.paint();
+    shown.save("compact-services-badges-light");
+
+    let mut narrow = Shown::new(360, 768, 1.0, true);
+    narrow.ui.set_services_open(true);
+    view::show_services(&narrow.ui, &rich_probes);
+    narrow.paint();
+    narrow.save("compact-services-badges-narrow");
+}
+
+#[test]
+fn sparkline_span_selector_temps_toggle_and_sensor_fallbacks_work_cleanly() {
+    use crate::config::SparkSpan as ConfigSparkSpan;
+    use crate::history::{CAPACITY, HistoryStore};
+
+    fn thermal_wave(second: u32) -> Snapshot {
+        let mut s = snapshot(second);
+        let phase = f64::from(second) * 0.08;
+        s.cpu.usage = 15.0 + 40.0 * (phase * 0.5).sin().abs();
+        s.cpu.temp = 44.0 + 28.0 * (phase * 0.25).sin().abs();
+        if let Some(gpu) = s.gpu.as_mut() {
+            gpu.usage = 20.0 + 50.0 * (phase * 0.35).cos().abs();
+            gpu.temp = 48.0 + 26.0 * (phase * 0.2).cos().abs();
+        }
+        s
+    }
+
+    // Seed a full 900-sample (15 m) store so 1m / 5m / 15m each show distinct curves.
+    let store = HistoryStore::with_capacity(CAPACITY);
+    for sec in 0..CAPACITY as u32 {
+        let mut s = thermal_wave(sec);
+        // Distinct peak in the older 15 m range so switching spans alters scale & curve.
+        if sec == 200 {
+            s.cpu.usage = 96.0;
+        }
+        if sec == 720 {
+            s.cpu.usage = 78.0;
+        }
+        store.record_at(1_700_000_000_000 + u64::from(sec) * 1_000, &s);
+    }
+
+    let mut shown = Shown::of(thermal_wave, 420, 660, 1.0, true);
+    let latest = thermal_wave(CAPACITY as u32 - 1);
+    assert!(
+        shown
+            .history
+            .borrow_mut()
+            .seed(&store.tail(CAPACITY), &latest)
+    );
+    view::show(&shown.ui, &latest);
+    view::sync_spark_state(&shown.ui, &shown.history.borrow());
+    view::redraw_sparklines(&shown.ui);
+    shown.paint();
+
+    assert!(shown.ui.get_has_temp_history());
+    assert!(shown.ui.get_cpu_has_temp_series());
+    assert!(shown.ui.get_gpu_has_temp_series());
+    assert_eq!(shown.ui.get_spark_span(), SparkSpan::OneMinute);
+    assert!(!shown.ui.get_spark_temps());
+
+    let spans = Rc::new(RefCell::new(Vec::new()));
+    let temps_log = Rc::new(RefCell::new(Vec::new()));
+    let ui_weak_span = shown.ui.as_weak();
+    let history_span = shown.history.clone();
+    let host = shown.ui.global::<Host>();
+    host.on_set_spark_span({
+        let log = spans.clone();
+        move |s| {
+            log.borrow_mut().push(s);
+            history_span
+                .borrow_mut()
+                .set_span(view::ui_to_config_spark_span(s));
+            if let Some(ui) = ui_weak_span.upgrade() {
+                view::sync_spark_state(&ui, &history_span.borrow());
+                view::redraw_sparklines(&ui);
+            }
+        }
+    });
+    let ui_weak_temps = shown.ui.as_weak();
+    host.on_set_spark_temps({
+        let log = temps_log.clone();
+        move |t| {
+            log.borrow_mut().push(t);
+            if let Some(ui) = ui_weak_temps.upgrade() {
+                view::redraw_sparklines(&ui);
+            }
+        }
+    });
+
+    // TrendBar sits below Platform (33 + 8 + 46 + 6 = 93..115 px; mid y = 104).
+    // Right-most pill is [1m | 5m | 15m] ending at x = 412.
+    let bar_y = 33.0 + 8.0 + 46.0 + 6.0 + 11.0;
+    let frame_1m = shown.frame.pixels.clone();
+
+    // Click "15m" chip (rightmost chip near x = 396).
+    shown.click(396.0, bar_y);
+    assert_eq!(shown.ui.get_spark_span(), SparkSpan::FifteenMinutes);
+    assert_eq!(*spans.borrow(), vec![SparkSpan::FifteenMinutes]);
+    assert_eq!(
+        shown.history.borrow().slots(),
+        ConfigSparkSpan::FifteenMinutes.points()
+    );
+    assert_ne!(frame_1m, shown.frame.pixels);
+    shown.save("compact-spark-15m-dark");
+
+    // Click "5m" chip (middle chip near x = 368).
+    let frame_15m = shown.frame.pixels.clone();
+    shown.click(368.0, bar_y);
+    assert_eq!(shown.ui.get_spark_span(), SparkSpan::FiveMinutes);
+    assert_eq!(
+        *spans.borrow(),
+        vec![SparkSpan::FifteenMinutes, SparkSpan::FiveMinutes]
+    );
+    assert_ne!(frame_15m, shown.frame.pixels);
+
+    // Click "Temps" chip inside [Load | Temps] pill (just left of the span pill, near x = 304).
+    let frame_load = shown.frame.pixels.clone();
+    shown.click(304.0, bar_y);
+    assert!(shown.ui.get_spark_temps());
+    assert_eq!(*temps_log.borrow(), vec![true]);
+    assert_ne!(frame_load, shown.frame.pixels);
+    shown.save("compact-spark-temps-dark");
+
+    shown.ui.global::<Theme>().set_dark(false);
+    shown.paint();
+    shown.save("compact-spark-temps-light");
+    shown.ui.global::<Theme>().set_dark(true);
+    shown.paint();
+
+    // Single-sensor fallback: CPU has temps, GPU has no temp sensor -> Temps toggle
+    // stays available and GPU falls back cleanly to its Load curve instead of blank.
+    fn cpu_temp_only(second: u32) -> Snapshot {
+        let mut s = thermal_wave(second);
+        if let Some(gpu) = s.gpu.as_mut() {
+            gpu.temp = 0.0;
+        }
+        s
+    }
+    let mut partial = Shown::of(cpu_temp_only, 420, 660, 1.0, true);
+    assert!(partial.ui.get_has_temp_history());
+    assert!(partial.ui.get_cpu_has_temp_series());
+    assert!(!partial.ui.get_gpu_has_temp_series());
+    partial.ui.set_spark_temps(true);
+    partial.paint();
+    // GPU sparkline still paints violet pixels (Load fallback, never blank).
+    let gpu_spark_y0 = (33.0 + 8.0 + 46.0 + 6.0 + TREND_BAR + 46.0 + 6.0 + 10.0) as u32;
+    let has_gpu_line = (236..332).any(|x| {
+        (gpu_spark_y0..gpu_spark_y0 + 26)
+            .any(|y| apart(partial.at(x as f32, y as f32), VIOLET) < 55)
+    });
+    assert!(
+        has_gpu_line,
+        "GPU should fall back to Load sparkline when GPU has no temp sensor"
+    );
+
+    // No temperature sensors anywhere -> hides [Load | Temps] toggle and clears over-link.
+    fn no_temps(second: u32) -> Snapshot {
+        let mut s = snapshot(second);
+        s.cpu.temp = 0.0;
+        if let Some(gpu) = s.gpu.as_mut() {
+            gpu.temp = 0.0;
+        }
+        s
+    }
+    let no_sensor = Shown::of(no_temps, 420, 660, 1.0, true);
+    assert!(!no_sensor.ui.get_has_temp_history());
+    assert!(!no_sensor.ui.get_cpu_has_temp_series());
+    assert!(!no_sensor.ui.get_gpu_has_temp_series());
+}
+
+#[test]
+fn sparkline_hover_crosshair_floating_pill_and_clear_transitions_work_cleanly() {
+    let mut shown = Shown::new(420, 660, 1.0, true);
+    let baseline = shown.frame.pixels.clone();
+    // Zero idle repaints while unhovered.
+    assert!(!shown.paint());
+
+    // CPU sparkline sits inside the CPU card (y = 121..167, spark-box y = 131..157, x ~ 240..335).
+    let cpu_spark_y = 33.0 + 8.0 + 46.0 + 6.0 + TREND_BAR + 23.0;
+    let cpu_spark_x = 285.0;
+    shown.point(cpu_spark_x, cpu_spark_y);
+    assert_ne!(
+        shown.frame.pixels, baseline,
+        "hovering CPU sparkline should paint crosshair, dot, and readout pill"
+    );
+    // Floating pill renders above CPU sparkline (y = 131 - 24 = 107..127) inside 8 px outer margins.
+    let pill_painted = (107..127).any(|row| {
+        let start = row * 420;
+        shown.frame.pixels[start + 8..start + 412] != baseline[start + 8..start + 412]
+    });
+    assert!(
+        pill_painted,
+        "floating readout pill did not paint above CPU sparkline"
+    );
+    for row in 107..127 {
+        let start = row * 420;
+        assert_eq!(
+            shown.frame.pixels[start..start + 8],
+            baseline[start..start + 8],
+            "sparkline pill breached left 8 px margin on row {row}"
+        );
+        assert_eq!(
+            shown.frame.pixels[start + 412..start + 420],
+            baseline[start + 412..start + 420],
+            "sparkline pill breached right 8 px margin on row {row}"
+        );
+    }
+    shown.save("compact-spark-hover-dark");
+
+    // Verify Charts.cursor and Charts.inspect across CPU Load, CPU Temps, Disk, and Network (dual-dot).
+    let charts = shown.ui.global::<Charts>();
+    let rev = charts.get_revision();
+    let cpu_cur = charts.invoke_cursor(0, -1, rev, 96.0, 26.0, 0.5);
+    assert!(cpu_cur.valid && !cpu_cur.has_y2);
+    let cpu_readout = charts.invoke_inspect(0, -1, rev, 0.5);
+    assert!(
+        cpu_readout.as_str().starts_with("CPU ") && cpu_readout.as_str().contains("peak "),
+        "{cpu_readout}"
+    );
+    let cpu_temp_readout = charts.invoke_inspect(6, -1, rev, 0.5);
+    assert!(
+        cpu_temp_readout.as_str().contains(" °C ("),
+        "{cpu_temp_readout}"
+    );
+    let disk_readout = charts.invoke_inspect(100, -1, rev, 0.5);
+    assert!(
+        disk_readout.as_str().starts_with("C: ") && disk_readout.as_str().contains("peak "),
+        "{disk_readout}"
+    );
+    let net_cur = charts.invoke_cursor(4, 3, rev, 150.0, 26.0, 0.5);
+    assert!(
+        net_cur.valid && net_cur.has_y2,
+        "Network sparkline cursor should expose both RX and TX dots"
+    );
+    let net_readout = charts.invoke_inspect(4, 3, rev, 0.5);
+    assert!(
+        net_readout.as_str().contains("↓ ") && net_readout.as_str().contains("↑ "),
+        "{net_readout}"
+    );
+
+    // Light theme preview with sparkline hover active.
+    shown.ui.global::<Theme>().set_dark(false);
+    shown.paint();
+    shown.save("compact-spark-hover-light");
+    shown.ui.global::<Theme>().set_dark(true);
+    shown.paint();
+
+    // PointerExited clears crosshair and floating readout pill cleanly.
+    shown.surface.send(WindowEvent::PointerExited);
+    shown.paint();
+    let mut diff_count = 0usize;
+    let (mut min_x, mut max_x, mut min_y, mut max_y) = (usize::MAX, 0, usize::MAX, 0);
+    let (mut max_exit_diff, mut sample) = (0u8, String::new());
+    for (idx, (a, b)) in shown.frame.pixels.iter().zip(baseline.iter()).enumerate() {
+        let d = apart(a.rgb(), b.rgb());
+        if d > 2 {
+            diff_count += 1;
+            let (x, y) = (idx % 420, idx / 420);
+            min_x = min_x.min(x);
+            max_x = max_x.max(x);
+            min_y = min_y.min(y);
+            max_y = max_y.max(y);
+        }
+        if d > max_exit_diff {
+            max_exit_diff = d;
+            sample = format!(
+                "({},{}) got={:?} exp={:?}",
+                idx % 420,
+                idx / 420,
+                a.rgb(),
+                b.rgb()
+            );
+        }
+    }
+    assert!(
+        max_exit_diff <= 2,
+        "sparkline hover left {diff_count} stale px in x={min_x}..={max_x}, y={min_y}..={max_y} (max diff {max_exit_diff} at {sample})"
+    );
+
+    // ``forget_pointer()`` clears active sparkline hover state too.
+    shown.point(cpu_spark_x, cpu_spark_y);
+    assert_ne!(shown.frame.pixels, baseline);
+    shown.ui.invoke_forget_pointer();
+    shown.paint();
+    let max_forget_diff = shown
+        .frame
+        .pixels
+        .iter()
+        .zip(baseline.iter())
+        .map(|(a, b)| apart(a.rgb(), b.rgb()))
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_forget_diff <= 2,
+        "forget_pointer did not clear sparkline hover (max diff {max_forget_diff})"
+    );
+
+    // Scrolling clears active sparkline hover pill immediately.
+    let mut scrollable = Shown::new(420, 420, 1.0, true);
+    scrollable.point(cpu_spark_x, cpu_spark_y);
+    scrollable.ui.invoke_scroll_by(48.0);
+    scrollable.paint();
+    let scrolled_after_hover = scrollable.frame.pixels.clone();
+    scrollable.surface.send(WindowEvent::PointerExited);
+    scrollable.paint();
+    let scroll_diff = scrollable
+        .frame
+        .pixels
+        .iter()
+        .zip(scrolled_after_hover.iter())
+        .map(|(a, b)| apart(a.rgb(), b.rgb()))
+        .max()
+        .unwrap_or(0);
+    assert!(
+        scroll_diff <= 2,
+        "sparkline hover pill persisted after scroll (max diff {scroll_diff})"
+    );
+
+    // Entering HUD mode clears sparkline hover cleanly.
+    shown.point(cpu_spark_x, cpu_spark_y);
+    shown.ui.set_hud(true);
+    shown.paint();
+    shown.ui.set_hud(false);
+    shown.surface.send(WindowEvent::PointerExited);
+    shown.paint();
+    let max_hud_diff = shown
+        .frame
+        .pixels
+        .iter()
+        .zip(baseline.iter())
+        .map(|(a, b)| apart(a.rgb(), b.rgb()))
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_hud_diff <= 2,
+        "HUD round-trip left stale sparkline hover (max diff {max_hud_diff})"
+    );
+
+    // Narrow 360 px window keeps the hovered readout pill inside 8 px margins.
+    let mut narrow = Shown::new(360, 620, 1.0, true);
+    let narrow_baseline = narrow.frame.pixels.clone();
+    narrow.point(240.0, cpu_spark_y);
+    for row in 107..127 {
+        let start = row * 360;
+        assert_eq!(
+            narrow.frame.pixels[start..start + 8],
+            narrow_baseline[start..start + 8],
+            "narrow sparkline pill breached left margin on row {row}"
+        );
+        assert_eq!(
+            narrow.frame.pixels[start + 352..start + 360],
+            narrow_baseline[start + 352..start + 360],
+            "narrow sparkline pill breached right margin on row {row}"
+        );
+    }
+
+    // 150% HiDPI sparkline hover preview.
+    let mut hidpi = Shown::new(420, 660, 1.5, true);
+    hidpi.point(cpu_spark_x, cpu_spark_y);
+    hidpi.save("compact-spark-hover-150");
+    assert_eq!((hidpi.frame.width, hidpi.frame.height), (630, 990));
 }

@@ -395,20 +395,30 @@ In the tray, the log is written to the log file (see
 ### The Vigil window
 
 The window is a small monitor for a corner of the screen. It shows the
-platform (kernel and uptime), then CPU, GPU (on a machine with a
-graphics card Vigil can read), memory (including active swap), every disk
-(with drive temperature where reported), network, and battery (on laptops
-and UPS-backed hosts), each on one line with a sparkline of its last 60
-readings where applicable (a minute at the
-default interval; a disk's is its own reads and writes, and the history
-starts when the window opens). Then come the service checks: one line
-while all is well, with any that are slow (800 ms or more) or down listed
-under it. Press the line to list them all, or a check's name to open it
-in the browser. They are checked when the window opens and every 30
-seconds. Last are the busiest programs, five at first and up to ten with
-**View all**. Press a heading to sort them by CPU, GPU or memory; the
-GPU heading shows once Windows' counters say which programs use the
-card.
+platform (kernel and uptime), a slim **HISTORY** bar for switching sparkline
+spans (`1m` / `5m` / `15m`, or keys `1`–`3`) and toggling CPU/GPU curves
+between **Load** and **Temps** (`M`), then CPU (expandable into a per-core
+grid and active temperature sensor source), GPU (on a machine with a graphics
+card Vigil can read; multi-GPU hosts show an inline `#0`/`#1` switcher and
+expandable adapter drawer with per-adapter usage, VRAM, power draw, fan RPM
+and temperature), memory (including SMBIOS DIMM slot occupancy and
+threshold-banded active swap), every disk (with drive temperature where
+reported, expandable on click to show split read/write throughput, IOPS,
+mean latency, queue depth and filesystem type), network (expandable per
+adapter), and battery (on laptops and UPS-backed hosts). Each card's
+sparkline hydrates immediately from the collector's 15-minute (900-sample)
+in-memory history ring and supports hover inspection with a vertical
+crosshair, curve dot(s), and a floating `avg · peak` readout pill. Then come
+the service checks: one line while all is well, with a manual **Recheck**
+button in the header (or key `R`) to invalidate the probe cache and run a
+fresh sweep immediately, rolling uptime percentage badges, and expiring HTTPS
+certificate pills (`TLS Nd` / `TLS expired`; slow, offline, or expiring-TLS
+checks surface automatically even while collapsed). Press the line to list
+them all, or an HTTP(S) check's name to open it in the browser. They are
+checked when the window opens and every 30 seconds. Last are the busiest
+programs, five at first and up to ten with **View all**. Press a heading to
+sort them by CPU, GPU or memory; the GPU heading shows once Windows' counters
+say which programs use the card.
 
 Vigil draws this window itself. There is no browser in it: the layout is
 written in [Slint](https://slint.dev) and painted on the processor, only
@@ -725,6 +735,9 @@ Example:
   (including the HUD strip) was left, the Vigil window's theme, live/static
   choice, always-on-top pin, HUD mode, HUD overlay options (click-through,
   taskbar/`Alt+Tab` hiding, opacity, hover-to-brighten and segment toggles),
+  expanded drawer states (CPU cores, multi-GPU adapters, Disk I/O mountpoints,
+  network interfaces, Services, and Top Processes), active GPU adapter index,
+  sparkline time span and Load/Temps mode, process sort order,
   the opt-in tray meter and global hotkey preferences, and the port of
   the full dashboard's own listener. Deleting it resets them; a file Vigil
   can't read counts as empty.

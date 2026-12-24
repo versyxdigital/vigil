@@ -13,16 +13,16 @@ use slint::{
     ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel,
 };
 
-use super::spark::{self, HISTORY, Scale};
+use super::spark::{self, Scale};
 use crate::alerts::{AlertSeverity, EventsResponse, Incident, IncidentProcess};
-use crate::config::UsageBand;
-use crate::history::HistoryPoints;
+use crate::config::{SparkSpan as ConfigSparkSpan, UsageBand};
+use crate::history::{CAPACITY as HISTORY_CAPACITY, HistoryPoints};
 use crate::native::ui::{
-    Charts, CompactWindow, CpuCoreRow, DiskRow, IncidentRow, NetInterfaceRow, ProcessRow,
-    ReadingBand, ServiceRow,
+    Charts, CompactWindow, CpuCoreRow, DiskRow, GpuAdapterRow, IncidentRow, NetInterfaceRow,
+    ProcessRow, ReadingBand, ServiceRow, SparkCursor, SparkSpan as UiSparkSpan,
 };
 use crate::server::probes::ProbeResult;
-use crate::snapshot::{DiskInfo, Snapshot};
+use crate::snapshot::{DiskInfo, DiskIo, Gpu, Snapshot};
 use crate::supervisor::Status;
 use crate::updater::{UpdatePhase, UpdateSnapshot};
 
@@ -32,6 +32,50 @@ const SLOW_MS: u64 = 800;
 
 /// Maximum number of incidents displayed inside the compact alerts drawer.
 pub const COMPACT_INCIDENT_LIMIT: usize = 6;
+/// Stable expansion key for the unnamed fallback primary Disk card when a
+/// snapshot lists no individual partitions.
+pub const PRIMARY_DISK_KEY: &str = "__primary__";
+/// Swap utilisation warning and critical thresholds (matching ``alerts.rs``).
+const SWAP_WARN_PERCENT: f64 = 80.0;
+const SWAP_CRIT_PERCENT: f64 = 95.0;
+
+/// Every graphics card Vigil can read from ``snapshot``, primary first,
+/// falling back to ``snapshot.gpu`` for snapshots that populate only the
+/// primary slot.
+pub fn readable_gpus(snapshot: &Snapshot) -> Vec<&Gpu> {
+    if !snapshot.gpus.is_empty() {
+        snapshot.gpus.iter().collect()
+    } else {
+        snapshot.gpu.as_ref().into_iter().collect()
+    }
+}
+
+/// Active GPU index clamped safely inside ``0..gpus.len()``.
+pub fn clamped_gpu_index(requested: usize, count: usize) -> usize {
+    if count == 0 {
+        0
+    } else {
+        requested.min(count - 1)
+    }
+}
+
+/// Converts a persisted config ``SparkSpan`` to the Slint UI enum.
+pub fn config_to_ui_spark_span(span: ConfigSparkSpan) -> UiSparkSpan {
+    match span {
+        ConfigSparkSpan::OneMinute => UiSparkSpan::OneMinute,
+        ConfigSparkSpan::FiveMinutes => UiSparkSpan::FiveMinutes,
+        ConfigSparkSpan::FifteenMinutes => UiSparkSpan::FifteenMinutes,
+    }
+}
+
+/// Converts a Slint UI ``SparkSpan`` back to the config enum.
+pub fn ui_to_config_spark_span(span: UiSparkSpan) -> ConfigSparkSpan {
+    match span {
+        UiSparkSpan::OneMinute => ConfigSparkSpan::OneMinute,
+        UiSparkSpan::FiveMinutes => ConfigSparkSpan::FiveMinutes,
+        UiSparkSpan::FifteenMinutes => ConfigSparkSpan::FifteenMinutes,
+    }
+}
 
 /// The sparklines. ``ui/compact.slint`` knows each by a number (see
 /// ``Series::index``).
@@ -44,6 +88,10 @@ pub enum Series {
     Sent,
     Received,
     Gpu,
+    /// CPU package temperature in degrees Celsius (sparse series).
+    CpuTemp,
+    /// Active GPU temperature in degrees Celsius (sparse series).
+    GpuTemp,
     /// Reads and writes of one disk: the one on the Disk card this many
     /// down from the first.
     Disk(usize),
@@ -62,6 +110,8 @@ impl Series {
             Series::Sent => 3,
             Series::Received => 4,
             Series::Gpu => 5,
+            Series::CpuTemp => 6,
+            Series::GpuTemp => 7,
             Series::Disk(row) => FIRST_DISK + row as i32,
         }
     }
@@ -77,9 +127,15 @@ impl Series {
             Series::Sent,
             Series::Received,
             Series::Gpu,
+            Series::CpuTemp,
+            Series::GpuTemp,
         ]
         .into_iter()
         .find(|series| series.index() == index)
+    }
+
+    fn is_sparse(self) -> bool {
+        matches!(self, Series::CpuTemp | Series::GpuTemp)
     }
 }
 
@@ -178,48 +234,109 @@ pub fn show_update(ui: &CompactWindow, snapshot: &UpdateSnapshot) {
     ui.set_update_banner_ready(ready);
 }
 
-/// The last ``HISTORY`` readings, oldest first: a minute at the usual one
-/// a second.
+fn valid_temp(raw: f64) -> f64 {
+    if raw.is_finite() && raw > 0.0 {
+        raw
+    } else {
+        f64::NAN
+    }
+}
+
+/// Up to ``HISTORY_CAPACITY`` (900) readings, oldest first — up to 15 minutes
+/// at the default 1 s tick rate — sliced to the active ``1m`` / ``5m`` /
+/// ``15m`` span for drawing and hover inspection.
 #[derive(Default)]
 pub struct History {
+    ts_ms: Vec<u64>,
     cpu: Vec<f64>,
+    cpu_temp: Vec<f64>,
     memory: Vec<f64>,
     disk_io: Vec<f64>,
     sent: Vec<f64>,
     received: Vec<f64>,
     gpu: Vec<f64>,
+    gpu_temp: Vec<f64>,
+    /// Per-adapter ``(usage, temp)`` history for secondary GPUs (``gpus[1..]``).
+    extra_gpus: Vec<(Vec<f64>, Vec<f64>)>,
+    /// Number of readable GPUs in the most recent snapshot.
+    gpu_count: usize,
+    selected_gpu: usize,
+    span: ConfigSparkSpan,
     /// Each shown disk's own reads and writes, by its mount point, in
     /// the order of the Disk cards.
     disks: Vec<(String, Vec<f64>)>,
+    /// Monotonic synthetic clock (ms) used when ``remember`` is called without
+    /// a wall timestamp (such as in headless tests).
+    synthetic_ts_ms: u64,
 }
 
 impl History {
+    /// Selects which GPU index drives ``Series::Gpu`` and ``Series::GpuTemp``
+    /// (``0`` = primary).
+    pub fn set_selected_gpu(&mut self, index: usize) {
+        self.selected_gpu = index;
+    }
+
+    /// Selects the active sparkline time span (``1m`` / ``5m`` / ``15m``).
+    pub fn set_span(&mut self, span: ConfigSparkSpan) {
+        self.span = span;
+    }
+
+    /// Number of sample slots displayed in the active sparkline span.
+    pub fn slots(&self) -> usize {
+        self.span.points()
+    }
+
     /// Hydrate the sparkline series from the sampler's shared history ring
-    /// when the compact window opens. Returns ``true`` if at least one sample
-    /// was loaded.
+    /// when the compact window opens or resumes from pause. Returns ``true``
+    /// if at least one sample was loaded.
     pub fn seed(&mut self, points: &HistoryPoints, snapshot: &Snapshot) -> bool {
         if points.ts_ms.is_empty() {
             return false;
         }
+        let take_u64_ts = |src: &[u64]| -> Vec<u64> {
+            let skip = src.len().saturating_sub(HISTORY_CAPACITY);
+            src[skip..].to_vec()
+        };
         let take_f32 = |src: &[f32]| -> Vec<f64> {
-            let skip = src.len().saturating_sub(HISTORY);
+            let skip = src.len().saturating_sub(HISTORY_CAPACITY);
             src[skip..]
                 .iter()
                 .map(|&v| if v.is_finite() { f64::from(v) } else { 0.0 })
                 .collect()
         };
         let take_u64 = |src: &[u64]| -> Vec<f64> {
-            let skip = src.len().saturating_sub(HISTORY);
+            let skip = src.len().saturating_sub(HISTORY_CAPACITY);
             src[skip..].iter().map(|&v| v as f64).collect()
         };
+        let take_opt_f32 = |src: &[Option<f32>]| -> Vec<f64> {
+            let skip = src.len().saturating_sub(HISTORY_CAPACITY);
+            src[skip..]
+                .iter()
+                .map(|g| g.filter(|v| v.is_finite()).map_or(0.0, f64::from))
+                .collect()
+        };
+        let take_opt_temp = |src: &[Option<f32>]| -> Vec<f64> {
+            let skip = src.len().saturating_sub(HISTORY_CAPACITY);
+            src[skip..]
+                .iter()
+                .map(|t| {
+                    t.filter(|v| v.is_finite() && *v > 0.0)
+                        .map_or(f64::NAN, f64::from)
+                })
+                .collect()
+        };
 
+        self.ts_ms = take_u64_ts(&points.ts_ms);
+        self.synthetic_ts_ms = self.ts_ms.last().copied().unwrap_or(0);
         self.cpu = take_f32(&points.cpu);
+        self.cpu_temp = take_opt_temp(&points.cpu_temp);
         self.memory = take_f32(&points.mem_percent);
         let io_len = points
             .disk_read
             .len()
             .min(points.disk_write.len())
-            .min(HISTORY);
+            .min(HISTORY_CAPACITY);
         let read_tail = &points.disk_read[points.disk_read.len() - io_len..];
         let write_tail = &points.disk_write[points.disk_write.len() - io_len..];
         self.disk_io = read_tail
@@ -229,11 +346,14 @@ impl History {
             .collect();
         self.sent = take_u64(&points.tx);
         self.received = take_u64(&points.rx);
-        let gpu_skip = points.gpu.len().saturating_sub(HISTORY);
-        self.gpu = points.gpu[gpu_skip..]
+        self.gpu = take_opt_f32(&points.gpu);
+        self.gpu_temp = take_opt_temp(&points.gpu_temp);
+        self.extra_gpus = points
+            .extra_gpus
             .iter()
-            .map(|g| g.filter(|v| v.is_finite()).map_or(0.0, f64::from))
+            .map(|extra| (take_opt_f32(&extra.usage), take_opt_temp(&extra.temp)))
             .collect();
+        self.gpu_count = readable_gpus(snapshot).len();
 
         let shown = shown_disks(snapshot);
         self.disks = shown
@@ -250,27 +370,71 @@ impl History {
         true
     }
 
+    /// Appends one snapshot with a deterministic ``+1000 ms`` synthetic step
+    /// (for unit and headless preview tests).
+    #[cfg_attr(windows, allow(dead_code))]
     pub fn remember(&mut self, snapshot: &Snapshot) {
+        self.synthetic_ts_ms = self.synthetic_ts_ms.saturating_add(1_000);
+        self.remember_at(self.synthetic_ts_ms, snapshot);
+    }
+
+    /// Appends one snapshot stamped at ``ts_ms`` (Unix milliseconds) in O(1)
+    /// without locking the shared ``HistoryStore``.
+    pub fn remember_at(&mut self, ts_ms: u64, snapshot: &Snapshot) {
         let keep = |series: &mut Vec<f64>, value: f64| {
             series.push(if value.is_finite() { value } else { 0.0 });
-            if series.len() > HISTORY {
-                series.drain(..series.len() - HISTORY);
+            if series.len() > HISTORY_CAPACITY {
+                series.drain(..series.len() - HISTORY_CAPACITY);
             }
         };
+        let keep_sparse = |series: &mut Vec<f64>, value: f64| {
+            series.push(valid_temp(value));
+            if series.len() > HISTORY_CAPACITY {
+                series.drain(..series.len() - HISTORY_CAPACITY);
+            }
+        };
+
+        let ts = self
+            .ts_ms
+            .last()
+            .copied()
+            .map_or(ts_ms, |last| last.max(ts_ms));
+        self.ts_ms.push(ts);
+        if self.ts_ms.len() > HISTORY_CAPACITY {
+            self.ts_ms.drain(..self.ts_ms.len() - HISTORY_CAPACITY);
+        }
+        self.synthetic_ts_ms = self.synthetic_ts_ms.max(ts);
+
         keep(&mut self.cpu, snapshot.cpu.usage);
+        keep_sparse(&mut self.cpu_temp, snapshot.cpu.temp);
         keep(&mut self.memory, snapshot.mem.percent);
         keep(
             &mut self.disk_io,
-            (snapshot.disk_io.read_bytes_per_sec + snapshot.disk_io.write_bytes_per_sec) as f64,
+            snapshot
+                .disk_io
+                .read_bytes_per_sec
+                .saturating_add(snapshot.disk_io.write_bytes_per_sec) as f64,
         );
         keep(&mut self.sent, snapshot.network.tx_bytes_per_sec as f64);
         keep(&mut self.received, snapshot.network.rx_bytes_per_sec as f64);
-        // Nothing while there is no card, so one that turns up later
-        // starts its line from there.
-        keep(
-            &mut self.gpu,
-            snapshot.gpu.as_ref().map_or(0.0, |gpu| gpu.usage),
+
+        let gpus = readable_gpus(snapshot);
+        self.gpu_count = gpus.len();
+        keep(&mut self.gpu, gpus.first().map_or(0.0, |gpu| gpu.usage));
+        keep_sparse(
+            &mut self.gpu_temp,
+            gpus.first().map_or(f64::NAN, |gpu| gpu.temp),
         );
+        let extra_count = gpus.len().saturating_sub(1);
+        self.extra_gpus.truncate(extra_count);
+        for (idx, gpu) in gpus.iter().skip(1).enumerate() {
+            if idx >= self.extra_gpus.len() {
+                self.extra_gpus.push((Vec::new(), Vec::new()));
+            }
+            keep(&mut self.extra_gpus[idx].0, gpu.usage);
+            keep_sparse(&mut self.extra_gpus[idx].1, gpu.temp);
+        }
+
         // A disk keeps its line wherever its card moves to; one that is
         // taken away loses it, and starts again if it comes back.
         let shown = shown_disks(snapshot);
@@ -291,70 +455,259 @@ impl History {
         self.disks = disks;
     }
 
+    fn visible(values: &[f64], slots: usize) -> &[f64] {
+        &values[values.len().saturating_sub(slots)..]
+    }
+
+    fn has_valid_temp_curve(values: &[f64], slots: usize) -> bool {
+        Self::visible(values, slots)
+            .iter()
+            .filter(|v| v.is_finite() && **v > 0.0)
+            .take(2)
+            .count()
+            >= 2
+    }
+
+    /// Whether the CPU card has at least two valid temperature readings in
+    /// the active sparkline span.
+    pub fn has_cpu_temp_series(&self) -> bool {
+        Self::has_valid_temp_curve(&self.cpu_temp, self.slots())
+    }
+
+    /// Whether the currently selected GPU card has at least two valid
+    /// temperature readings in the active sparkline span.
+    pub fn has_gpu_temp_series(&self) -> bool {
+        self.gpu_count > 0 && Self::has_valid_temp_curve(self.active_gpu_temp(), self.slots())
+    }
+
+    fn active_gpu_usage(&self) -> &[f64] {
+        let idx = clamped_gpu_index(self.selected_gpu, self.gpu_count);
+        if idx == 0 {
+            &self.gpu
+        } else {
+            self.extra_gpus
+                .get(idx - 1)
+                .map_or(&[], |(usage, _)| usage.as_slice())
+        }
+    }
+
+    fn active_gpu_temp(&self) -> &[f64] {
+        let idx = clamped_gpu_index(self.selected_gpu, self.gpu_count);
+        if idx == 0 {
+            &self.gpu_temp
+        } else {
+            self.extra_gpus
+                .get(idx - 1)
+                .map_or(&[], |(_, temp)| temp.as_slice())
+        }
+    }
+
     fn of(&self, series: Series) -> &[f64] {
         match series {
             Series::Cpu => &self.cpu,
+            Series::CpuTemp => &self.cpu_temp,
             Series::Memory => &self.memory,
             Series::DiskIo => &self.disk_io,
             Series::Sent => &self.sent,
             Series::Received => &self.received,
-            Series::Gpu => &self.gpu,
+            Series::Gpu => self.active_gpu_usage(),
+            Series::GpuTemp => self.active_gpu_temp(),
             Series::Disk(row) => self.disks.get(row).map_or(&[], |(_, series)| series),
         }
     }
 
-    /// The top of the scale ``series`` is drawn against. Sent and
-    /// received share a box, so they share a scale.
+    #[cfg(test)]
+    fn visible_of(&self, series: Series) -> &[f64] {
+        Self::visible(self.of(series), self.slots())
+    }
+
+    /// The top of the scale ``series`` is drawn against over its currently
+    /// visible span. Sent and received share a box, so they share a scale.
     fn top(&self, series: Series) -> f64 {
+        let slots = self.slots();
         match series {
-            Series::Cpu => Scale::AtLeast(25.0).top(&[&self.cpu]),
-            Series::Gpu => Scale::AtLeast(25.0).top(&[&self.gpu]),
+            Series::Cpu => Scale::AtLeast(25.0).top(&[Self::visible(&self.cpu, slots)]),
+            Series::Gpu => {
+                Scale::AtLeast(25.0).top(&[Self::visible(self.active_gpu_usage(), slots)])
+            }
+            Series::CpuTemp => Scale::AtLeast(100.0).top(&[Self::visible(&self.cpu_temp, slots)]),
+            Series::GpuTemp => {
+                Scale::AtLeast(100.0).top(&[Self::visible(self.active_gpu_temp(), slots)])
+            }
             Series::Memory => Scale::Top(100.0).top(&[]),
             Series::DiskIo | Series::Disk(_) => {
-                Scale::AtLeast(1024.0 * 1024.0).top(&[self.of(series)])
+                Scale::AtLeast(1024.0 * 1024.0).top(&[Self::visible(self.of(series), slots)])
             }
-            Series::Sent | Series::Received => {
-                Scale::AtLeast(64.0 * 1024.0).top(&[&self.sent, &self.received])
+            Series::Sent | Series::Received => Scale::AtLeast(64.0 * 1024.0).top(&[
+                Self::visible(&self.sent, slots),
+                Self::visible(&self.received, slots),
+            ]),
+        }
+    }
+
+    /// Formats the floating hover readout pill for ``primary`` (and optional
+    /// companion ``secondary``) at normalised cursor ``ratio``.
+    fn format_inspection(&self, primary: Series, secondary: Option<Series>, ratio: f32) -> String {
+        let slots = self.slots();
+        let top = self.top(primary);
+        let Some(hit) = spark::inspect(
+            self.of(primary),
+            &self.ts_ms,
+            slots,
+            primary.is_sparse(),
+            top,
+            100.0,
+            26.0,
+            ratio,
+        ) else {
+            return String::new();
+        };
+        let age = spark::format_age(hit.age_ms);
+        let gpu_label = || {
+            if self.gpu_count > 1 {
+                format!(
+                    "GPU #{}",
+                    clamped_gpu_index(self.selected_gpu, self.gpu_count)
+                )
+            } else {
+                "GPU".to_string()
             }
+        };
+
+        match primary {
+            Series::Cpu => format!(
+                "CPU {:.1}% ({age}) · avg {:.1}% · peak {:.1}%",
+                hit.value, hit.avg, hit.peak
+            ),
+            Series::CpuTemp => format!(
+                "CPU {:.0} °C ({age}) · avg {:.0} · peak {:.0} °C",
+                hit.value, hit.avg, hit.peak
+            ),
+            Series::Gpu => format!(
+                "{} {:.1}% ({age}) · avg {:.1}% · peak {:.1}%",
+                gpu_label(),
+                hit.value,
+                hit.avg,
+                hit.peak
+            ),
+            Series::GpuTemp => format!(
+                "{} {:.0} °C ({age}) · avg {:.0} · peak {:.0} °C",
+                gpu_label(),
+                hit.value,
+                hit.avg,
+                hit.peak
+            ),
+            Series::Memory => format!(
+                "RAM {:.1}% ({age}) · avg {:.1}% · peak {:.1}%",
+                hit.value, hit.avg, hit.peak
+            ),
+            Series::DiskIo => format!("DISK {} ({age}) · peak {}", rate(hit.value), rate(hit.peak)),
+            Series::Disk(row) => {
+                let label = self
+                    .disks
+                    .get(row)
+                    .map(|(mp, _)| {
+                        let trimmed = mp.trim_end_matches('\\');
+                        if trimmed.is_empty() {
+                            mp.as_str()
+                        } else {
+                            trimmed
+                        }
+                    })
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("DISK");
+                format!(
+                    "{label} {} ({age}) · peak {}",
+                    rate(hit.value),
+                    rate(hit.peak)
+                )
+            }
+            Series::Received => {
+                let rx = rate(hit.value);
+                let peak_rx = rate(hit.peak);
+                if secondary == Some(Series::Sent)
+                    && let Some((tx_val, _)) = spark::sample_at(
+                        self.of(Series::Sent),
+                        slots,
+                        false,
+                        top,
+                        26.0,
+                        hit.sample_index,
+                    )
+                {
+                    format!("↓ {rx} ↑ {} ({age}) · peak ↓ {peak_rx}", rate(tx_val))
+                } else {
+                    format!("↓ {rx} ({age}) · peak ↓ {peak_rx}")
+                }
+            }
+            Series::Sent => format!("↑ {} ({age}) · peak ↑ {}", rate(hit.value), rate(hit.peak)),
         }
     }
 }
 
-/// Has the layout ask ``history`` for its sparklines: the line as an
-/// outline, and the tint under it as a small picture.
+/// Keeps the compact window's temperature-curve availability flags in sync
+/// with ``history`` without causing repaints when nothing changed.
+pub fn sync_spark_state(ui: &CompactWindow, history: &History) {
+    let cpu_temp = history.has_cpu_temp_series();
+    let gpu_temp = history.has_gpu_temp_series();
+    let any_temp = cpu_temp || gpu_temp;
+    if ui.get_cpu_has_temp_series() != cpu_temp {
+        ui.set_cpu_has_temp_series(cpu_temp);
+    }
+    if ui.get_gpu_has_temp_series() != gpu_temp {
+        ui.set_gpu_has_temp_series(gpu_temp);
+    }
+    if ui.get_has_temp_history() != any_temp {
+        ui.set_has_temp_history(any_temp);
+    }
+}
+
+/// Has the layout ask ``history`` for its sparklines: rendered into a single
+/// native-DPI bitmap per card, plus hover cursor and inspection readouts over
+/// the full undecimated visible window.
 pub fn draw_from(ui: &CompactWindow, history: &Rc<RefCell<History>>) {
     let charts = ui.global::<Charts>();
-    charts.on_line({
+    charts.on_render({
         let history = history.clone();
-        move |series, _revision, width, height| {
-            let Some(series) = Series::from_index(series) else {
-                return SharedString::new();
-            };
-            let history = history.borrow();
-            spark::line(history.of(series), history.top(series), width, height).into()
-        }
-    });
-    charts.on_tint({
-        let history = history.clone();
-        move |series, _revision, width, height, scale, color| {
-            // Painted at the display's real pixels, so it is as sharp as
-            // the line over it.
+        move |series, series_2, _revision, width, height, scale, primary_color, secondary_color| {
+            if !width.is_finite()
+                || !height.is_finite()
+                || !scale.is_finite()
+                || width <= 0.0
+                || height <= 0.0
+                || scale <= 0.0
+            {
+                return Image::default();
+            }
             let (width, height) = (
                 (width * scale).round() as u32,
                 (height * scale).round() as u32,
             );
-            let Some(series) = Series::from_index(series) else {
+            let Some(primary) = Series::from_index(series) else {
                 return Image::default();
             };
             let history = history.borrow();
-            let picture = spark::tint(
-                history.of(series),
-                history.top(series),
+            let secondary = Series::from_index(series_2).map(|s2| history.of(s2));
+            let picture = spark::render(&spark::RenderSpec {
+                primary: history.of(primary),
+                secondary,
+                slots: history.slots(),
+                sparse: primary.is_sparse(),
+                top: history.top(primary),
                 width,
                 height,
                 scale,
-                [color.red(), color.green(), color.blue()],
-            );
+                primary_rgb: [
+                    primary_color.red(),
+                    primary_color.green(),
+                    primary_color.blue(),
+                ],
+                secondary_rgb: [
+                    secondary_color.red(),
+                    secondary_color.green(),
+                    secondary_color.blue(),
+                ],
+            });
             if picture.is_empty() {
                 return Image::default();
             }
@@ -363,10 +716,70 @@ pub fn draw_from(ui: &CompactWindow, history: &Rc<RefCell<History>>) {
             ))
         }
     });
+    charts.on_cursor({
+        let history = history.clone();
+        move |series, series_2, _revision, width, height, ratio| {
+            let Some(primary) = Series::from_index(series) else {
+                return SparkCursor::default();
+            };
+            let history = history.borrow();
+            let slots = history.slots();
+            let top = history.top(primary);
+            let Some(hit) = spark::inspect(
+                history.of(primary),
+                &history.ts_ms,
+                slots,
+                primary.is_sparse(),
+                top,
+                width,
+                height,
+                ratio,
+            ) else {
+                return SparkCursor::default();
+            };
+            let secondary = Series::from_index(series_2).and_then(|s2| {
+                spark::sample_at(
+                    history.of(s2),
+                    slots,
+                    s2.is_sparse(),
+                    top,
+                    height,
+                    hit.sample_index,
+                )
+            });
+            SparkCursor {
+                valid: true,
+                x: hit.x,
+                y: hit.y,
+                has_y2: secondary.is_some(),
+                y2: secondary.map_or(0.0, |(_, y2)| y2),
+            }
+        }
+    });
+    charts.on_inspect({
+        let history = history.clone();
+        move |series, series_2, _revision, ratio| {
+            let Some(primary) = Series::from_index(series) else {
+                return SharedString::new();
+            };
+            let secondary = Series::from_index(series_2);
+            history
+                .borrow()
+                .format_inspection(primary, secondary, ratio)
+                .into()
+        }
+    });
 }
 
-/// Shows ``snapshot``'s readings.
+/// Shows ``snapshot``'s readings (with all Disk cards collapsed unless the
+/// caller passes expanded disk keys via ``show_with_disks``).
+#[cfg_attr(windows, allow(dead_code))]
 pub fn show(ui: &CompactWindow, snapshot: &Snapshot) {
+    show_with_disks(ui, snapshot, &[]);
+}
+
+/// Shows ``snapshot``'s readings along with any expanded Disk I/O drawers.
+pub fn show_with_disks(ui: &CompactWindow, snapshot: &Snapshot, expanded_disks: &[String]) {
     let distro = snapshot.platform.distro.trim();
     ui.set_platform_is_windows(distro.to_lowercase().contains("windows"));
     ui.set_platform_name(
@@ -402,43 +815,21 @@ pub fn show(ui: &CompactWindow, snapshot: &Snapshot) {
         ui.set_cpu_temperature(SharedString::new());
         ui.set_hud_cpu_temp(SharedString::new());
     }
+    let temp_source = snapshot
+        .cpu
+        .temp_source
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("");
+    if ui.get_cpu_temp_source().as_str() != temp_source {
+        ui.set_cpu_temp_source(temp_source.into());
+    }
     ui.set_cpu_has_cores(!snapshot.cpu.per_core.is_empty());
     if ui.get_cpu_cores_open() {
         show_cpu_cores(ui, snapshot);
     }
 
-    ui.set_gpu_shown(snapshot.gpu.is_some());
-    if let Some(gpu) = &snapshot.gpu {
-        let memory = Usage::of(gpu.mem.used, gpu.mem.total, gpu.mem.free);
-        ui.set_gpu_value(percent(gpu.usage).into());
-        ui.set_gpu_share(clamp_share(gpu.usage));
-        ui.set_gpu_band(reading_band(thresholds.gpu.band(gpu.usage)));
-        ui.set_gpu_name(gpu_model(&gpu.name).into());
-        let mut gpu_sub = format!("{} / {} {}", memory.used, memory.total, memory.unit);
-        if let Some(w) = gpu.power_watts.filter(|w| w.is_finite() && *w > 0.0) {
-            gpu_sub.push_str(&format!(" · {w:.0} W"));
-        } else if let Some(rpm) = gpu.fan_rpm.filter(|&r| r > 0) {
-            gpu_sub.push_str(&format!(" · {rpm} RPM"));
-        }
-        ui.set_gpu_detail(gpu_sub.into());
-        let vram_label = short_vram(gpu.mem.used, gpu.mem.total);
-        ui.set_hud_gpu_vram(vram_label.into());
-        let vram_pct = vram_percent(&gpu.mem);
-        ui.set_hud_gpu_vram_band(reading_band(thresholds.gpu.band(vram_pct)));
-        if gpu.temp > 0.0 && gpu.temp.is_finite() {
-            ui.set_gpu_temperature(format!("{:.0} °C", gpu.temp).into());
-            ui.set_hud_gpu_temp(format!("{:.0}°C", gpu.temp).into());
-            ui.set_gpu_temperature_band(reading_band(temp_thresholds.gpu.band(gpu.temp)));
-        } else {
-            ui.set_gpu_temperature(SharedString::new());
-            ui.set_hud_gpu_temp(SharedString::new());
-        }
-    } else {
-        ui.set_gpu_share(0.0);
-        ui.set_hud_gpu_temp(SharedString::new());
-        ui.set_hud_gpu_vram(SharedString::new());
-        ui.set_hud_gpu_vram_band(ReadingBand::Normal);
-    }
+    show_gpu(ui, snapshot);
 
     let memory = Usage::of(snapshot.mem.used, snapshot.mem.total, snapshot.mem.free);
     ui.set_memory_value(percent(snapshot.mem.percent).into());
@@ -451,13 +842,22 @@ pub fn show(ui: &CompactWindow, snapshot: &Snapshot) {
         )
         .into(),
     );
+    let slots = memory_slots(snapshot.mem.slots_used, snapshot.mem.slots_total);
+    if ui.get_memory_slots().as_str() != slots {
+        ui.set_memory_slots(slots.into());
+    }
     ui.set_memory_share(clamp_share(snapshot.mem.percent));
-    let mem_detail = memory_detail(&memory, snapshot.mem.swap_total, snapshot.mem.swap_used);
+    let (mem_detail, mem_swap, mem_swap_band) = memory_detail_and_swap(
+        &memory,
+        snapshot.mem.swap_total,
+        snapshot.mem.swap_used,
+        snapshot.mem.swap_percent,
+    );
     ui.set_memory_detail(mem_detail.into());
+    ui.set_memory_swap(mem_swap.into());
+    ui.set_memory_swap_band(mem_swap_band);
 
-    show_rows(&ui.get_disks(), disk_rows(snapshot), |rows| {
-        ui.set_disks(rows)
-    });
+    show_disks(ui, snapshot, expanded_disks);
 
     ui.set_network_down(format!("↓ {}", rate(snapshot.network.rx_bytes_per_sec as f64)).into());
     ui.set_network_up(format!("↑ {}", rate(snapshot.network.tx_bytes_per_sec as f64)).into());
@@ -524,6 +924,150 @@ pub fn show(ui: &CompactWindow, snapshot: &Snapshot) {
 pub fn show_cpu_cores(ui: &CompactWindow, snapshot: &Snapshot) {
     let rows = cpu_core_rows(snapshot);
     show_rows(&ui.get_cpu_cores(), rows, |rows| ui.set_cpu_cores(rows));
+}
+
+/// Shows the active graphics card headline (for both the compact GPU card and
+/// HUD strip) and, when expanded with multiple GPUs, the per-adapter drawer.
+pub fn show_gpu(ui: &CompactWindow, snapshot: &Snapshot) {
+    let gpus = readable_gpus(snapshot);
+    let count = gpus.len();
+    ui.set_gpu_shown(count > 0);
+    if ui.get_gpu_count() != count as i32 {
+        ui.set_gpu_count(count as i32);
+    }
+    let requested = ui.get_gpu_selected().max(0) as usize;
+    let active_idx = clamped_gpu_index(requested, count);
+    // Keep the displayed index clamped whenever GPUs are present, without
+    // clobbering a persisted selection during an empty startup tick.
+    if count > 0 && ui.get_gpu_selected() != active_idx as i32 {
+        ui.set_gpu_selected(active_idx as i32);
+    }
+
+    let thresholds = &snapshot.usage_thresholds;
+    let temp_thresholds = &snapshot.temp_thresholds;
+    if let Some(gpu) = gpus.get(active_idx) {
+        let memory = Usage::of(gpu.mem.used, gpu.mem.total, gpu.mem.free);
+        ui.set_gpu_value(percent(gpu.usage).into());
+        ui.set_gpu_share(clamp_share(gpu.usage));
+        ui.set_gpu_band(reading_band(thresholds.gpu.band(gpu.usage)));
+        ui.set_gpu_name(gpu_model(&gpu.name).into());
+        let mut gpu_sub = format!("{} / {} {}", memory.used, memory.total, memory.unit);
+        if let Some(w) = gpu.power_watts.filter(|w| w.is_finite() && *w > 0.0) {
+            gpu_sub.push_str(&format!(" · {w:.0} W"));
+        } else if let Some(rpm) = gpu.fan_rpm.filter(|&r| r > 0) {
+            gpu_sub.push_str(&format!(" · {rpm} RPM"));
+        }
+        ui.set_gpu_detail(gpu_sub.into());
+        let vram_label = short_vram(gpu.mem.used, gpu.mem.total);
+        ui.set_hud_gpu_vram(vram_label.into());
+        let vram_pct = vram_percent(&gpu.mem);
+        ui.set_hud_gpu_vram_band(reading_band(thresholds.gpu.band(vram_pct)));
+        if gpu.temp > 0.0 && gpu.temp.is_finite() {
+            ui.set_gpu_temperature(format!("{:.0} °C", gpu.temp).into());
+            ui.set_hud_gpu_temp(format!("{:.0}°C", gpu.temp).into());
+            ui.set_gpu_temperature_band(reading_band(temp_thresholds.gpu.band(gpu.temp)));
+        } else {
+            ui.set_gpu_temperature(SharedString::new());
+            ui.set_hud_gpu_temp(SharedString::new());
+        }
+    } else {
+        ui.set_gpu_share(0.0);
+        ui.set_hud_gpu_temp(SharedString::new());
+        ui.set_hud_gpu_vram(SharedString::new());
+        ui.set_hud_gpu_vram_band(ReadingBand::Normal);
+    }
+
+    if count > 1 && ui.get_gpu_adapters_open() {
+        show_gpu_adapters(ui, snapshot);
+    } else if ui.get_gpu_adapters().row_count() > 0 {
+        ui.set_gpu_adapters(ModelRc::new(VecModel::default()));
+        ui.invoke_forget_pointer();
+    }
+}
+
+/// Shows every readable graphics adapter inside the GPU card drawer. Called
+/// only when expanded with multiple GPUs so single-GPU and collapsed ticks
+/// stay free.
+pub fn show_gpu_adapters(ui: &CompactWindow, snapshot: &Snapshot) {
+    let gpus = readable_gpus(snapshot);
+    if gpus.len() <= 1 {
+        if ui.get_gpu_adapters().row_count() > 0 {
+            ui.set_gpu_adapters(ModelRc::new(VecModel::default()));
+            ui.invoke_forget_pointer();
+        }
+        return;
+    }
+    let active_idx = clamped_gpu_index(ui.get_gpu_selected().max(0) as usize, gpus.len());
+    let rows = gpu_adapter_rows(&gpus, active_idx, snapshot);
+    let rebuilt = show_rows(&ui.get_gpu_adapters(), rows, |rows| {
+        ui.set_gpu_adapters(rows)
+    });
+    if rebuilt {
+        ui.invoke_forget_pointer();
+    }
+}
+
+/// Shows the Disk cards, populating expanded I/O and filesystem details only
+/// for mountpoints in ``expanded_disks``.
+pub fn show_disks(ui: &CompactWindow, snapshot: &Snapshot, expanded_disks: &[String]) {
+    let rebuilt = show_rows(
+        &ui.get_disks(),
+        disk_rows(snapshot, expanded_disks),
+        |rows| ui.set_disks(rows),
+    );
+    if rebuilt {
+        ui.invoke_forget_pointer();
+    }
+}
+
+fn gpu_adapter_rows(gpus: &[&Gpu], selected: usize, snapshot: &Snapshot) -> Vec<GpuAdapterRow> {
+    let usage_t = &snapshot.usage_thresholds.gpu;
+    let temp_t = &snapshot.temp_thresholds.gpu;
+    gpus.iter()
+        .enumerate()
+        .map(|(idx, gpu)| {
+            let vram = if gpu.mem.total.is_finite() && gpu.mem.total > 0.0 {
+                let mem = Usage::of(gpu.mem.used, gpu.mem.total, gpu.mem.free);
+                format!("{} / {} {}", mem.used, mem.total, mem.unit)
+            } else {
+                String::new()
+            };
+            let (temp, temp_band) = if gpu.temp > 0.0 && gpu.temp.is_finite() {
+                (
+                    format!("{:.0} °C", gpu.temp),
+                    reading_band(temp_t.band(gpu.temp)),
+                )
+            } else {
+                (String::new(), ReadingBand::Normal)
+            };
+            GpuAdapterRow {
+                index: idx as i32,
+                badge: format!("#{idx}").into(),
+                name: or_dash(gpu_model(&gpu.name)).into(),
+                value: format!("{}%", percent(gpu.usage)).into(),
+                share: clamp_share(gpu.usage),
+                band: reading_band(usage_t.band(gpu.usage)),
+                vram: vram.into(),
+                temp: temp.into(),
+                temp_band,
+                extra: gpu_power_and_fan(gpu.power_watts, gpu.fan_rpm).into(),
+                selected: idx == selected,
+            }
+        })
+        .collect()
+}
+
+/// Formats both GPU power draw and fan speed when reported (e.g.
+/// ``"145 W · 1420 RPM"``), omitting unavailable sensors cleanly.
+fn gpu_power_and_fan(power_watts: Option<f64>, fan_rpm: Option<u32>) -> String {
+    let mut parts = Vec::with_capacity(2);
+    if let Some(w) = power_watts.filter(|w| w.is_finite() && *w > 0.0) {
+        parts.push(format!("{w:.0} W"));
+    }
+    if let Some(rpm) = fan_rpm.filter(|&r| r > 0) {
+        parts.push(format!("{rpm} RPM"));
+    }
+    parts.join(" · ")
 }
 
 /// Shows per-adapter network rates, link speeds, and non-zero drop/error badges
@@ -685,87 +1229,175 @@ fn disk_name(disk: &DiskInfo) -> String {
     }
 }
 
+/// Formats an IOPS counter concisely (exact integers below 10k, ``12.4k``
+/// above) so expanded Disk I/O drawers stay crisp at 360 px.
+fn format_iops(iops: u64) -> String {
+    if iops >= 10_000 {
+        format!("{:.1}k", iops as f64 / 1_000.0)
+    } else {
+        iops.to_string()
+    }
+}
+
+/// Formats mean I/O completion latency (``"<0.1 ms"``, ``"1.4 ms"``,
+/// ``"120 ms"``), returning empty when missing or non-positive.
+fn format_await_ms(ms: Option<f64>) -> String {
+    let Some(ms) = ms.filter(|v| v.is_finite() && *v > 0.0) else {
+        return String::new();
+    };
+    if ms < 0.05 {
+        "<0.1 ms".into()
+    } else if ms < 100.0 {
+        format!("{ms:.1} ms")
+    } else {
+        format!("{ms:.0} ms")
+    }
+}
+
 /// The Disk cards: one for each shown disk, or one for the primary disk
-/// alone from a collector that lists none.
-fn disk_rows(snapshot: &Snapshot) -> Vec<DiskRow> {
-    let row = |name: String,
-               used,
-               total,
-               free,
-               share: f64,
-               io: Option<f64>,
-               busy: Option<f64>,
-               temp: Option<f64>,
-               series: Series| {
-        let usage = Usage::of(used, total, free);
+/// alone from a collector that lists none. Expanded I/O and filesystem fields
+/// are formatted only for keys present in ``expanded_disks``.
+fn disk_rows(snapshot: &Snapshot, expanded_disks: &[String]) -> Vec<DiskRow> {
+    struct DiskRowInput<'a> {
+        key: &'a str,
+        name: String,
+        fstype: &'a str,
+        used: f64,
+        total: f64,
+        free: f64,
+        share: f64,
+        io: Option<&'a DiskIo>,
+        temp: Option<f64>,
+        series: Series,
+    }
+    let row = |input: DiskRowInput<'_>| {
+        let usage = Usage::of(input.used, input.total, input.free);
+        let throughput = input
+            .io
+            .map(|io| io.read_bytes_per_sec.saturating_add(io.write_bytes_per_sec) as f64);
         let mut detail = format!("{} / {} {}", usage.used, usage.total, usage.unit);
-        if let Some(io) = io {
+        if let Some(io_rate) = throughput {
             detail.push_str(" · ");
-            detail.push_str(&rate(io));
+            detail.push_str(&rate(io_rate));
         }
-        if let Some(b) = busy.filter(|b| b.is_finite() && *b >= 5.0) {
+        if let Some(b) = input
+            .io
+            .and_then(|io| io.busy_percent)
+            .filter(|b| b.is_finite() && *b >= 5.0)
+        {
             detail.push_str(&format!(" · {b:.0}% busy"));
         }
-        let (temp_text, temp_band) = match temp.filter(|t| t.is_finite() && *t > 0.0) {
+        let (temp_text, temp_band) = match input.temp.filter(|t| t.is_finite() && *t > 0.0) {
             Some(c) => (
                 format!("{c:.0} °C"),
                 reading_band(snapshot.temp_thresholds.disk.band(c)),
             ),
             None => (String::new(), ReadingBand::Normal),
         };
+        let fstype_clean = input.fstype.trim();
+        let expandable = input.io.is_some() || !fstype_clean.is_empty();
+        let expanded = expandable && expanded_disks.iter().any(|k| k == input.key);
+        let (has_io, fstype, read_rate, write_rate, iops, await_ms, queue_depth) = if expanded {
+            let fs = fstype_clean.to_ascii_uppercase();
+            if let Some(io) = input.io {
+                (
+                    true,
+                    fs,
+                    rate(io.read_bytes_per_sec as f64),
+                    rate(io.write_bytes_per_sec as f64),
+                    format!(
+                        "{} R · {} W",
+                        format_iops(io.read_iops),
+                        format_iops(io.write_iops)
+                    ),
+                    format_await_ms(io.avg_await_ms),
+                    io.queue_depth.map(|qd| qd.to_string()).unwrap_or_default(),
+                )
+            } else {
+                (
+                    false,
+                    fs,
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                )
+            }
+        } else {
+            (
+                false,
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+            )
+        };
         DiskRow {
-            name: name.into(),
-            value: percent(share).into(),
+            key: input.key.into(),
+            name: input.name.into(),
+            value: percent(input.share).into(),
             detail: detail.into(),
             temp: temp_text.into(),
             temp_band,
-            share: share as f32,
-            band: reading_band(snapshot.usage_thresholds.disk.band(share)),
-            // Nothing to draw for a disk whose reads and writes aren't
-            // known.
-            series: if io.is_some() { series.index() } else { -1 },
+            share: clamp_share(input.share),
+            band: reading_band(snapshot.usage_thresholds.disk.band(input.share)),
+            // Nothing to draw for a disk whose reads and writes aren't known.
+            series: if throughput.is_some() {
+                input.series.index()
+            } else {
+                -1
+            },
+            expandable,
+            expanded,
+            has_io,
+            fstype: fstype.into(),
+            read_rate: read_rate.into(),
+            write_rate: write_rate.into(),
+            iops: iops.into(),
+            await_ms: await_ms.into(),
+            queue_depth: queue_depth.into(),
         }
     };
     let shown = shown_disks(snapshot);
     if shown.is_empty() {
         let disk = &snapshot.disk;
-        let io = snapshot.disk_io.read_bytes_per_sec + snapshot.disk_io.write_bytes_per_sec;
-        return vec![row(
-            String::new(),
-            disk.used,
-            disk.total,
-            disk.free,
-            disk.percent,
-            Some(io as f64),
-            snapshot.disk_io.busy_percent,
-            None,
-            Series::DiskIo,
-        )];
+        return vec![row(DiskRowInput {
+            key: PRIMARY_DISK_KEY,
+            name: String::new(),
+            fstype: "",
+            used: disk.used,
+            total: disk.total,
+            free: disk.free,
+            share: disk.percent,
+            io: Some(&snapshot.disk_io),
+            temp: None,
+            series: Series::DiskIo,
+        })];
     }
     shown
         .iter()
         .enumerate()
         .map(|(index, disk)| {
-            let busy = disk
-                .io
-                .as_ref()
-                .and_then(|io| io.busy_percent)
-                .or(if shown.len() == 1 {
-                    snapshot.disk_io.busy_percent
-                } else {
-                    None
-                });
-            row(
-                disk_name(disk),
-                disk.used,
-                disk.total,
-                disk.free,
-                disk.percent,
-                disk_throughput(disk, &shown, snapshot),
-                busy,
-                disk.temp,
-                Series::Disk(index),
-            )
+            let io = disk.io.as_ref().or(if shown.len() == 1 {
+                Some(&snapshot.disk_io)
+            } else {
+                None
+            });
+            row(DiskRowInput {
+                key: disk.mountpoint.as_str(),
+                name: disk_name(disk),
+                fstype: disk.fstype.as_str(),
+                used: disk.used,
+                total: disk.total,
+                free: disk.free,
+                share: disk.percent,
+                io,
+                temp: disk.temp,
+                series: Series::Disk(index),
+            })
         })
         .collect()
 }
@@ -1094,6 +1726,51 @@ mod status {
     pub const OFFLINE: i32 = 3;
 }
 
+/// TLS leaf expiry thresholds mirrored from ``alerts.rs`` and ``ServiceStatus.vue``.
+const TLS_WARN_DAYS: i64 = 14;
+const TLS_CRIT_DAYS: i64 = 3;
+
+/// Formats a compact TLS certificate expiry warning pill (``"TLS 12d"``,
+/// ``"TLS 2d"``, or ``"TLS expired"``) and severity level (``0`` hidden,
+/// ``1`` warning, ``2`` critical). Healthy certs (> 14 d) stay hidden so
+/// narrow 360 px rows stay uncluttered.
+fn format_tls_badge(days: Option<i64>) -> (String, i32) {
+    match days {
+        Some(d) if d < 0 => ("TLS expired".into(), 2),
+        Some(d) if d <= TLS_CRIT_DAYS => (format!("TLS {d}d"), 2),
+        Some(d) if d <= TLS_WARN_DAYS => (format!("TLS {d}d"), 1),
+        _ => (String::new(), 0),
+    }
+}
+
+/// Formats a compact rolling uptime badge (``"100%"``, ``"99.5%"``, ``"0%"``)
+/// and severity level (``0`` >= 99%, ``1`` < 99%, ``2`` < 90%). Rounds to one
+/// decimal place before banding so the displayed percentage and colour always
+/// agree.
+fn format_uptime_badge(uptime_percent: Option<f64>) -> (String, i32) {
+    let Some(pct) = uptime_percent
+        .filter(|v| v.is_finite())
+        .map(|v| (v.clamp(0.0, 100.0) * 10.0).round() / 10.0)
+    else {
+        return (String::new(), 0);
+    };
+    let label = if pct >= 100.0 {
+        "100%".into()
+    } else if pct <= 0.0 {
+        "0%".into()
+    } else {
+        format!("{pct:.1}%")
+    };
+    let level = if pct < 90.0 {
+        2
+    } else if pct < 99.0 {
+        1
+    } else {
+        0
+    };
+    (label, level)
+}
+
 fn service_row(probe: &ProbeResult) -> ServiceRow {
     let status = if !probe.ok {
         status::OFFLINE
@@ -1115,12 +1792,18 @@ fn service_row(probe: &ProbeResult) -> ServiceRow {
         None if crate::config::parse_tcp_target(&probe.url).is_some() => "TCP".to_string(),
         None => String::new(),
     };
+    let (tls_label, tls_level) = format_tls_badge(probe.tls_expiry_days);
+    let (uptime, uptime_level) = format_uptime_badge(probe.uptime_percent);
     ServiceRow {
         name: probe.name.as_str().into(),
         url: probe.url.as_str().into(),
         clickable: crate::config::is_web_address(&probe.url),
         status,
         code: code.into(),
+        tls_label: tls_label.into(),
+        tls_level,
+        uptime: uptime.into(),
+        uptime_level,
         detail: detail.into(),
     }
 }
@@ -1453,24 +2136,54 @@ fn reading_band(band: UsageBand) -> ReadingBand {
     }
 }
 
-/// Memory subtitle: swaps ``X free`` for ``swap Y GiB`` while swap is active
-/// so the line stays unclipped alongside the sparkline at 420 px.
-fn memory_detail(memory: &Usage, swap_total: f64, swap_used: f64) -> String {
-    if swap_total.is_finite() && swap_total > 0.0 && swap_used.is_finite() && swap_used >= 0.05 {
-        let (swap_val, swap_unit) = size(swap_used, Unit::GiB);
-        format!(
-            "{} / {} {} · swap {swap_val:.1} {}",
-            memory.used,
-            memory.total,
-            memory.unit,
-            swap_unit.name()
-        )
-    } else {
+/// Formats SMBIOS DIMM slot occupancy (``"2/4 slots"``) when both populated
+/// and total counts are non-zero.
+fn memory_slots(slots_used: Option<u32>, slots_total: Option<u32>) -> String {
+    match (slots_used, slots_total) {
+        (Some(used), Some(total)) if used > 0 && total > 0 => format!("{used}/{total} slots"),
+        _ => String::new(),
+    }
+}
+
+/// Memory subtitle split into primary RAM usage and an optional threshold-banded
+/// swap suffix (``"swap 1.4 GiB (18%)"``) while swap is actively used so the
+/// line stays unclipped alongside the sparkline at 420 px.
+fn memory_detail_and_swap(
+    memory: &Usage,
+    swap_total: f64,
+    swap_used: f64,
+    swap_percent: f64,
+) -> (String, String, ReadingBand) {
+    if swap_total.is_finite() && swap_total > 0.0 && swap_used.is_finite() && swap_used >= 0.0 {
+        let pct = if swap_percent.is_finite() {
+            swap_percent.clamp(0.0, 100.0)
+        } else {
+            (swap_used / swap_total * 100.0).clamp(0.0, 100.0)
+        };
+        if swap_used >= 0.05 || pct >= 1.0 {
+            let (swap_val, swap_unit) = size(swap_used, Unit::GiB);
+            let band = if pct >= SWAP_CRIT_PERCENT {
+                ReadingBand::Critical
+            } else if pct >= SWAP_WARN_PERCENT {
+                ReadingBand::Warning
+            } else {
+                ReadingBand::Normal
+            };
+            return (
+                format!("{} / {} {}", memory.used, memory.total, memory.unit),
+                format!("swap {swap_val:.1} {} ({pct:.0}%)", swap_unit.name()),
+                band,
+            );
+        }
+    }
+    (
         format!(
             "{} / {} {} · {} free",
             memory.used, memory.total, memory.unit, memory.free
-        )
-    }
+        ),
+        String::new(),
+        ReadingBand::Normal,
+    )
 }
 
 fn battery_percent(raw: f64) -> Option<f64> {
@@ -1862,7 +2575,7 @@ mod tests {
 
     /// What the cards say: each one's name, detail and series.
     fn said(snapshot: &Snapshot) -> Vec<(String, String, i32)> {
-        disk_rows(snapshot)
+        disk_rows(snapshot, &[])
             .iter()
             .map(|row| (row.name.to_string(), row.detail.to_string(), row.series))
             .collect()
@@ -1886,8 +2599,8 @@ mod tests {
                 ("E: · Backup".into(), "465.8 / 931.5 GiB".into(), -1),
             ]
         );
-        assert_eq!(disk_rows(&snapshot)[1].value, "50.0");
-        assert_eq!(disk_rows(&snapshot)[1].share, 50.0);
+        assert_eq!(disk_rows(&snapshot, &[])[1].value, "50.0");
+        assert_eq!(disk_rows(&snapshot, &[])[1].share, 50.0);
         assert_eq!(disk_cards(&snapshot), 3);
     }
 
@@ -1926,7 +2639,7 @@ mod tests {
                 Series::DiskIo.index()
             )]
         );
-        assert_eq!(disk_rows(&snapshot)[0].value, "84.2");
+        assert_eq!(disk_rows(&snapshot, &[])[0].value, "84.2");
         assert_eq!(disk_cards(&snapshot), 1);
     }
 
@@ -1975,7 +2688,9 @@ mod tests {
             Some(Series::Disk(2))
         );
         assert_eq!(Series::from_index(5), Some(Series::Gpu));
-        assert_eq!(Series::from_index(6), None);
+        assert_eq!(Series::from_index(6), Some(Series::CpuTemp));
+        assert_eq!(Series::from_index(7), Some(Series::GpuTemp));
+        assert_eq!(Series::from_index(8), None);
     }
 
     fn probe(ok: bool, latency_ms: u64) -> ProbeResult {
@@ -1994,6 +2709,8 @@ mod tests {
 
     #[test]
     fn services_are_online_slow_or_offline() {
+        use super::{format_tls_badge, format_uptime_badge};
+
         assert_eq!(service_row(&probe(true, 12)).status, status::ONLINE);
         assert_eq!(service_row(&probe(true, 12)).detail, "12");
         assert_eq!(service_row(&probe(true, 800)).status, status::SLOW);
@@ -2001,6 +2718,30 @@ mod tests {
         assert_eq!(down.status, status::OFFLINE);
         assert_eq!(down.detail, "no response");
         assert_eq!(down.code, "");
+
+        // TLS expiry badge thresholds match alerts.rs (<= 14 d warn, <= 3 d crit).
+        assert_eq!(format_tls_badge(None), ("".into(), 0));
+        assert_eq!(format_tls_badge(Some(60)), ("".into(), 0));
+        assert_eq!(format_tls_badge(Some(15)), ("".into(), 0));
+        assert_eq!(format_tls_badge(Some(14)), ("TLS 14d".into(), 1));
+        assert_eq!(format_tls_badge(Some(4)), ("TLS 4d".into(), 1));
+        assert_eq!(format_tls_badge(Some(3)), ("TLS 3d".into(), 2));
+        assert_eq!(format_tls_badge(Some(0)), ("TLS 0d".into(), 2));
+        assert_eq!(format_tls_badge(Some(-1)), ("TLS expired".into(), 2));
+        assert_eq!(format_tls_badge(Some(-10)), ("TLS expired".into(), 2));
+
+        // Uptime percentage formatting and severity banding.
+        assert_eq!(format_uptime_badge(None), ("".into(), 0));
+        assert_eq!(format_uptime_badge(Some(f64::NAN)), ("".into(), 0));
+        assert_eq!(format_uptime_badge(Some(100.0)), ("100%".into(), 0));
+        assert_eq!(format_uptime_badge(Some(99.96)), ("100%".into(), 0));
+        assert_eq!(format_uptime_badge(Some(99.0)), ("99.0%".into(), 0));
+        assert_eq!(format_uptime_badge(Some(98.96)), ("99.0%".into(), 0));
+        assert_eq!(format_uptime_badge(Some(98.9)), ("98.9%".into(), 1));
+        assert_eq!(format_uptime_badge(Some(90.0)), ("90.0%".into(), 1));
+        assert_eq!(format_uptime_badge(Some(89.96)), ("90.0%".into(), 1));
+        assert_eq!(format_uptime_badge(Some(89.9)), ("89.9%".into(), 2));
+        assert_eq!(format_uptime_badge(Some(0.0)), ("0%".into(), 2));
     }
 
     #[test]
@@ -2023,19 +2764,47 @@ mod tests {
     }
 
     #[test]
-    fn history_keeps_one_minute() {
+    fn history_keeps_up_to_fifteen_minutes_and_slices_by_span() {
+        use crate::config::SparkSpan;
+
         let mut history = History::default();
         let mut snapshot = Snapshot::default();
-        for second in 0..75 {
-            snapshot.cpu.usage = f64::from(second);
+        for second in 0..950 {
+            snapshot.cpu.usage = f64::from(second % 100);
             history.remember(&snapshot);
         }
-        assert_eq!(history.of(Series::Cpu).len(), 60);
-        assert_eq!(history.of(Series::Cpu)[0], 15.0);
-        assert_eq!(history.of(Series::Cpu)[59], 74.0);
-        // The CPU's scale follows the tallest reading; memory's is fixed.
-        assert_eq!(history.top(Series::Cpu), 74.0 * 1.15);
+        // Full backing caps at 900 samples (15 minutes).
+        assert_eq!(history.of(Series::Cpu).len(), 900);
+        assert_eq!(history.of(Series::Cpu)[0], 50.0);
+        assert_eq!(history.of(Series::Cpu)[899], 49.0);
+
+        // Default 1m span shows only the trailing 60 readings.
+        assert_eq!(history.visible_of(Series::Cpu).len(), 60);
+        assert_eq!(history.visible_of(Series::Cpu)[0], 90.0);
+        assert_eq!(history.visible_of(Series::Cpu)[59], 49.0);
+        assert_eq!(history.top(Series::Cpu), 99.0 * 1.15);
         assert_eq!(history.top(Series::Memory), 100.0);
+
+        // Switching to 5m and 15m exposes 300 and 900 samples immediately.
+        history.set_span(SparkSpan::FiveMinutes);
+        assert_eq!(history.visible_of(Series::Cpu).len(), 300);
+        history.set_span(SparkSpan::FifteenMinutes);
+        assert_eq!(history.visible_of(Series::Cpu).len(), 900);
+
+        // Scale follows the active span's visible window rather than older spikes.
+        let mut quiet = History::default();
+        let mut s = Snapshot::default();
+        s.cpu.usage = 90.0;
+        quiet.remember(&s);
+        s.cpu.usage = 10.0;
+        for _ in 0..60 {
+            quiet.remember(&s);
+        }
+        // In 1m view, the 90% spike is outside the last 60 ticks so floor 25% applies.
+        assert_eq!(quiet.top(Series::Cpu), 25.0);
+        // Switching to 5m brings the 90% spike into view and raises the scale.
+        quiet.set_span(SparkSpan::FiveMinutes);
+        assert_eq!(quiet.top(Series::Cpu), 90.0 * 1.15);
     }
 
     #[test]
@@ -2085,9 +2854,21 @@ mod tests {
     }
 
     #[test]
-    fn history_seeds_from_shared_ring_and_caps_at_one_minute() {
-        use super::HISTORY;
-        let store = crate::history::HistoryStore::with_capacity(90);
+    fn history_seeds_from_shared_ring_up_to_fifteen_minutes_and_formats_hover_readouts() {
+        use super::{HISTORY_CAPACITY, config_to_ui_spark_span, ui_to_config_spark_span};
+        use crate::config::SparkSpan;
+        use crate::native::ui::SparkSpan as UiSparkSpan;
+
+        for (cfg, ui) in [
+            (SparkSpan::OneMinute, UiSparkSpan::OneMinute),
+            (SparkSpan::FiveMinutes, UiSparkSpan::FiveMinutes),
+            (SparkSpan::FifteenMinutes, UiSparkSpan::FifteenMinutes),
+        ] {
+            assert_eq!(config_to_ui_spark_span(cfg), ui);
+            assert_eq!(ui_to_config_spark_span(ui), cfg);
+        }
+
+        let store = crate::history::HistoryStore::with_capacity(HISTORY_CAPACITY);
         let mut snapshot = Snapshot::default();
         snapshot.disks.push(DiskInfo {
             device: "C:\\".into(),
@@ -2102,31 +2883,92 @@ mod tests {
             }),
             ..DiskInfo::default()
         });
-        for i in 1..=75u64 {
-            snapshot.cpu.usage = i as f64;
+        snapshot.gpus = vec![
+            Gpu {
+                name: "NVIDIA RTX 4080".into(),
+                usage: 50.0,
+                temp: 64.0,
+                ..Gpu::default()
+            },
+            Gpu {
+                name: "Intel UHD".into(),
+                usage: 10.0,
+                temp: 44.0,
+                ..Gpu::default()
+            },
+        ];
+        snapshot.gpu = snapshot.gpus.first().cloned();
+        for i in 1..=350u64 {
+            snapshot.cpu.usage = (i % 100) as f64;
+            snapshot.cpu.temp = 45.0 + (i % 20) as f64;
             snapshot.mem.percent = 40.0;
-            snapshot.network.rx_bytes_per_sec = i * 100;
-            snapshot.network.tx_bytes_per_sec = i * 50;
+            snapshot.network.rx_bytes_per_sec = i * 1000;
+            snapshot.network.tx_bytes_per_sec = i * 500;
+            snapshot.gpus[0].usage = 50.0;
+            snapshot.gpus[0].temp = 64.0;
+            snapshot.gpus[1].usage = 12.0;
+            snapshot.gpus[1].temp = 0.0; // secondary GPU has no temp sensor
+            snapshot.gpu = snapshot.gpus.first().cloned();
             store.record_at(i * 1000, &snapshot);
         }
 
         let mut history = History::default();
-        assert!(history.seed(&store.tail(HISTORY), &snapshot));
-        assert_eq!(history.of(Series::Cpu).len(), HISTORY);
-        assert_eq!(history.of(Series::Cpu)[0], 16.0);
-        assert_eq!(history.of(Series::Cpu)[HISTORY - 1], 75.0);
-        assert_eq!(history.of(Series::Disk(0)).len(), HISTORY);
-        assert_eq!(history.of(Series::Disk(0))[0], 1500.0);
+        assert!(history.seed(&store.tail(HISTORY_CAPACITY), &snapshot));
+        assert_eq!(history.of(Series::Cpu).len(), 350);
+        assert_eq!(history.visible_of(Series::Cpu).len(), 60);
+        assert_eq!(history.of(Series::Disk(0)).len(), 350);
+        assert!(history.has_cpu_temp_series());
+        assert!(history.has_gpu_temp_series());
+        assert_eq!(history.top(Series::CpuTemp), 100.0);
+        assert_eq!(history.top(Series::GpuTemp), 100.0);
 
+        // Switching to secondary GPU #1 (which has no temp sensor) keeps CPU
+        // temp series available while GPU temp series falls back cleanly.
+        history.set_selected_gpu(1);
+        assert!(!history.has_gpu_temp_series());
+        let gpu1_tip = history.format_inspection(Series::Gpu, None, 1.0);
+        assert!(gpu1_tip.starts_with("GPU #1 12.0% (now)"), "{gpu1_tip}");
+
+        history.set_selected_gpu(0);
+        let cpu_tip = history.format_inspection(Series::Cpu, None, 1.0);
+        assert!(cpu_tip.starts_with("CPU 50.0% (now) · avg "), "{cpu_tip}");
+        let cpu_temp_tip = history.format_inspection(Series::CpuTemp, None, 1.0);
+        assert!(
+            cpu_temp_tip.starts_with("CPU 55 °C (now) · avg ") && cpu_temp_tip.ends_with(" °C"),
+            "{cpu_temp_tip}"
+        );
+        let gpu_temp_tip = history.format_inspection(Series::GpuTemp, None, 1.0);
+        assert!(
+            gpu_temp_tip.starts_with("GPU #0 64 °C (now)"),
+            "{gpu_temp_tip}"
+        );
+        let mem_tip = history.format_inspection(Series::Memory, None, 1.0);
+        assert_eq!(mem_tip, "RAM 40.0% (now) · avg 40.0% · peak 40.0%");
+        let disk_tip = history.format_inspection(Series::Disk(0), None, 1.0);
+        assert!(
+            disk_tip.starts_with("C: 1.5 KB/s (now) · peak "),
+            "{disk_tip}"
+        );
+        let net_tip = history.format_inspection(Series::Received, Some(Series::Sent), 1.0);
+        assert!(
+            net_tip.contains("↓ ") && net_tip.contains("↑ ") && net_tip.contains("· peak ↓ "),
+            "{net_tip}"
+        );
+
+        // Empty store returns false on seed and formats empty inspection strings.
         let empty = crate::history::HistoryStore::default();
         let mut fresh = History::default();
-        assert!(!fresh.seed(&empty.tail(HISTORY), &snapshot));
+        assert!(!fresh.seed(&empty.tail(HISTORY_CAPACITY), &snapshot));
+        assert!(!fresh.has_cpu_temp_series());
+        assert!(!fresh.has_gpu_temp_series());
+        assert_eq!(fresh.format_inspection(Series::Cpu, None, 0.5), "");
     }
 
     #[test]
     fn battery_drive_temp_and_swap_helpers_handle_bands_and_non_finite_values() {
         use super::{
-            battery_band, battery_detail, battery_percent, format_mins, memory_detail, reading_band,
+            battery_band, battery_detail, battery_percent, format_mins, memory_detail_and_swap,
+            memory_slots, reading_band,
         };
         use crate::config::TempThresholds;
         use crate::native::ui::ReadingBand;
@@ -2193,17 +3035,214 @@ mod tests {
 
         let usage = Usage::of(14.2, 31.9, 17.7);
         assert_eq!(
-            memory_detail(&usage, 0.0, 0.0),
-            "14.2 / 31.9 GiB · 17.7 free"
+            memory_detail_and_swap(&usage, 0.0, 0.0, 0.0),
+            (
+                "14.2 / 31.9 GiB · 17.7 free".into(),
+                String::new(),
+                ReadingBand::Normal
+            )
         );
         assert_eq!(
-            memory_detail(&usage, 8.0, 1.4),
-            "14.2 / 31.9 GiB · swap 1.4 GiB"
+            memory_detail_and_swap(&usage, 8.0, 1.4, 17.5),
+            (
+                "14.2 / 31.9 GiB".into(),
+                "swap 1.4 GiB (18%)".into(),
+                ReadingBand::Normal
+            )
         );
         assert_eq!(
-            memory_detail(&usage, f64::NAN, f64::INFINITY),
-            "14.2 / 31.9 GiB · 17.7 free"
+            memory_detail_and_swap(&usage, 8.0, 6.8, 85.0),
+            (
+                "14.2 / 31.9 GiB".into(),
+                "swap 6.8 GiB (85%)".into(),
+                ReadingBand::Warning
+            )
         );
+        assert_eq!(
+            memory_detail_and_swap(&usage, 8.0, 7.8, 97.5),
+            (
+                "14.2 / 31.9 GiB".into(),
+                "swap 7.8 GiB (98%)".into(),
+                ReadingBand::Critical
+            )
+        );
+        assert_eq!(
+            memory_detail_and_swap(&usage, f64::NAN, f64::INFINITY, f64::NAN),
+            (
+                "14.2 / 31.9 GiB · 17.7 free".into(),
+                String::new(),
+                ReadingBand::Normal
+            )
+        );
+        assert_eq!(memory_slots(Some(2), Some(4)), "2/4 slots");
+        assert_eq!(memory_slots(Some(0), Some(4)), "");
+        assert_eq!(memory_slots(Some(2), Some(0)), "");
+        assert_eq!(memory_slots(None, Some(4)), "");
+    }
+
+    #[test]
+    fn multi_gpu_rows_and_expanded_disk_io_format_cleanly() {
+        use super::{
+            PRIMARY_DISK_KEY, clamped_gpu_index, disk_rows, format_await_ms, format_iops,
+            gpu_adapter_rows, gpu_power_and_fan, readable_gpus,
+        };
+        use crate::native::ui::ReadingBand;
+        use crate::snapshot::GpuMemory;
+
+        assert_eq!(format_iops(0), "0");
+        assert_eq!(format_iops(9_999), "9999");
+        assert_eq!(format_iops(12_400), "12.4k");
+
+        assert_eq!(format_await_ms(None), "");
+        assert_eq!(format_await_ms(Some(0.0)), "");
+        assert_eq!(format_await_ms(Some(f64::NAN)), "");
+        assert_eq!(format_await_ms(Some(0.02)), "<0.1 ms");
+        assert_eq!(format_await_ms(Some(1.35)), "1.4 ms");
+        assert_eq!(format_await_ms(Some(124.6)), "125 ms");
+
+        assert_eq!(
+            gpu_power_and_fan(Some(145.4), Some(1420)),
+            "145 W · 1420 RPM"
+        );
+        assert_eq!(gpu_power_and_fan(Some(75.0), None), "75 W");
+        assert_eq!(gpu_power_and_fan(None, Some(1200)), "1200 RPM");
+        assert_eq!(gpu_power_and_fan(Some(0.0), Some(0)), "");
+
+        assert_eq!(clamped_gpu_index(3, 2), 1);
+        assert_eq!(clamped_gpu_index(1, 0), 0);
+
+        let mut snap = Snapshot::default();
+        snap.gpus = vec![
+            Gpu {
+                name: "NVIDIA GeForce RTX 4080".into(),
+                usage: 88.0,
+                temp: 74.0,
+                mem: GpuMemory {
+                    total: 16.0,
+                    used: 6.4,
+                    free: 9.6,
+                    percent: 40.0,
+                },
+                power_watts: Some(220.0),
+                fan_rpm: Some(1650),
+            },
+            Gpu {
+                name: "Intel UHD Graphics 770".into(),
+                usage: 12.5,
+                temp: 0.0,
+                mem: GpuMemory {
+                    total: 0.5,
+                    used: 0.1,
+                    free: 0.4,
+                    percent: 20.0,
+                },
+                power_watts: None,
+                fan_rpm: None,
+            },
+        ];
+        snap.gpu = snap.gpus.first().cloned();
+        let gpus = readable_gpus(&snap);
+        assert_eq!(gpus.len(), 2);
+        let rows = gpu_adapter_rows(&gpus, 1, &snap);
+        assert_eq!(rows[0].badge.as_str(), "#0");
+        assert_eq!(rows[0].name.as_str(), "GeForce RTX 4080");
+        assert_eq!(rows[0].value.as_str(), "88.0%");
+        assert_eq!(rows[0].band, ReadingBand::Warning);
+        assert_eq!(rows[0].vram.as_str(), "6.4 / 16.0 GiB");
+        assert_eq!(rows[0].temp.as_str(), "74 °C");
+        assert_eq!(rows[0].extra.as_str(), "220 W · 1650 RPM");
+        assert!(!rows[0].selected);
+        assert_eq!(rows[1].badge.as_str(), "#1");
+        assert_eq!(rows[1].name.as_str(), "UHD Graphics 770");
+        assert_eq!(rows[1].temp.as_str(), "");
+        assert_eq!(rows[1].extra.as_str(), "");
+        assert!(rows[1].selected);
+
+        // Zero-VRAM adapters omit the VRAM label cleanly rather than printing "0.0 / 0.0 MiB".
+        snap.gpus[1].mem = GpuMemory::default();
+        let zero_vram_rows = gpu_adapter_rows(&readable_gpus(&snap), 0, &snap);
+        assert_eq!(zero_vram_rows[1].vram.as_str(), "");
+
+        // Multi-GPU sparkline switches cleanly between #0 and #1, and clamps
+        // out-of-range indices to the last available GPU (matching ``show_gpu``).
+        let mut history = History::default();
+        history.remember(&snap);
+        history.remember(&snap);
+        assert_eq!(history.of(Series::Gpu), [88.0, 88.0]);
+        history.set_selected_gpu(1);
+        assert_eq!(history.of(Series::Gpu), [12.5, 12.5]);
+        history.set_selected_gpu(5);
+        assert_eq!(history.of(Series::Gpu), [12.5, 12.5]);
+        // When secondary GPU is unplugged, ``gpu_count`` drops to 1 and falls back to #0.
+        snap.gpus.truncate(1);
+        history.remember(&snap);
+        assert_eq!(history.of(Series::Gpu), [88.0, 88.0, 88.0]);
+
+        // Expanded Disk I/O drawer formats split R/W, IOPS, await, queue depth, and fstype
+        // only for expanded keys, leaving collapsed rows blank.
+        snap.disks = vec![
+            DiskInfo {
+                device: "C:\\".into(),
+                mountpoint: "C:\\".into(),
+                label: "Windows".into(),
+                fstype: "ntfs".into(),
+                total: 500.0,
+                used: 250.0,
+                free: 250.0,
+                percent: 50.0,
+                io: Some(DiskIo {
+                    read_bytes_per_sec: 2 * 1024 * 1024,
+                    write_bytes_per_sec: 512 * 1024,
+                    read_iops: 12_400,
+                    write_iops: 85,
+                    busy_percent: Some(32.0),
+                    avg_await_ms: Some(1.8),
+                    queue_depth: Some(4),
+                }),
+                temp: Some(41.0),
+            },
+            DiskInfo {
+                device: "E:\\".into(),
+                mountpoint: "E:\\".into(),
+                label: "USB".into(),
+                fstype: "exFAT".into(),
+                total: 128.0,
+                used: 32.0,
+                free: 96.0,
+                percent: 25.0,
+                io: None,
+                temp: None,
+            },
+        ];
+        let collapsed = disk_rows(&snap, &[]);
+        assert!(collapsed[0].expandable);
+        assert!(!collapsed[0].expanded);
+        assert_eq!(collapsed[0].read_rate.as_str(), "");
+        assert_eq!(collapsed[0].fstype.as_str(), "");
+
+        let expanded = disk_rows(&snap, &["C:\\".into(), "E:\\".into()]);
+        assert!(expanded[0].expanded);
+        assert!(expanded[0].has_io);
+        assert_eq!(expanded[0].fstype.as_str(), "NTFS");
+        assert_eq!(expanded[0].read_rate.as_str(), "2.00 MB/s");
+        assert_eq!(expanded[0].write_rate.as_str(), "512.0 KB/s");
+        assert_eq!(expanded[0].iops.as_str(), "12.4k R · 85 W");
+        assert_eq!(expanded[0].await_ms.as_str(), "1.8 ms");
+        assert_eq!(expanded[0].queue_depth.as_str(), "4");
+
+        assert!(expanded[1].expanded);
+        assert!(!expanded[1].has_io);
+        assert_eq!(expanded[1].fstype.as_str(), "EXFAT");
+
+        // Fallback single-disk mode uses PRIMARY_DISK_KEY cleanly.
+        snap.disks.clear();
+        snap.disk.total = 250.0;
+        snap.disk_io.read_bytes_per_sec = 1024;
+        let fallback = disk_rows(&snap, &[PRIMARY_DISK_KEY.into()]);
+        assert_eq!(fallback[0].key.as_str(), PRIMARY_DISK_KEY);
+        assert!(fallback[0].expanded);
+        assert!(fallback[0].has_io);
+        assert_eq!(fallback[0].read_rate.as_str(), "1.0 KB/s");
     }
 
     #[test]

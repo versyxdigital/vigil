@@ -968,6 +968,72 @@ impl ProcessSort {
     }
 }
 
+/// Selected time span for the compact window's sparklines (backed by the
+/// shared 900-sample ``HistoryStore``).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum SparkSpan {
+    #[default]
+    OneMinute,
+    FiveMinutes,
+    FifteenMinutes,
+}
+
+#[allow(dead_code)]
+impl SparkSpan {
+    /// Serialised token stored in ``window.json`` (empty string for default
+    /// ``OneMinute`` so untouched configs omit the field).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SparkSpan::OneMinute => "",
+            SparkSpan::FiveMinutes => "5m",
+            SparkSpan::FifteenMinutes => "15m",
+        }
+    }
+
+    /// Parses a ``window.json`` token case-insensitively, falling back to
+    /// ``SparkSpan::OneMinute`` for empty, legacy, or unknown values.
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "5m" => SparkSpan::FiveMinutes,
+            "15m" => SparkSpan::FifteenMinutes,
+            _ => SparkSpan::OneMinute,
+        }
+    }
+
+    /// Number of samples represented by this span at the default 1 s tick rate.
+    pub const fn points(self) -> usize {
+        match self {
+            SparkSpan::OneMinute => 60,
+            SparkSpan::FiveMinutes => 300,
+            SparkSpan::FifteenMinutes => 900,
+        }
+    }
+}
+
+/// Upper bound on persisted expanded disk mountpoint keys in ``window.json``
+/// so hand-edited files or transient mounts cannot grow unboundedly.
+#[allow(dead_code)]
+pub const MAX_EXPANDED_DISKS: usize = 32;
+
+/// Trims, deduplicates (preserving order), drops empty entries, and caps a
+/// list of expanded disk mountpoint keys for ``window.json``.
+#[allow(dead_code)]
+pub fn normalise_expanded_disks(keys: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in keys {
+        let key = raw.trim();
+        if key.is_empty() || out.iter().any(|existing: &String| existing == key) {
+            continue;
+        }
+        out.push(key.to_string());
+        if out.len() >= MAX_EXPANDED_DISKS {
+            break;
+        }
+    }
+    out
+}
+
 /// Supported bounds and default for configurable horizontal HUD strip opacity
 /// (in percent). Hand-edited ``window.json`` values outside this range are
 /// clamped on load and save so the overlay never becomes invisible.
@@ -1019,8 +1085,10 @@ impl Default for HudPrefs {
 /// How the compact window was left: its theme, whether it was following the
 /// readings live, whether it stays above other windows, whether it is
 /// collapsed to the horizontal HUD strip, its HUD overlay and segment options,
-/// whether its expandable panels (CPU cores, network interfaces, Services, and
-/// Top Processes) were open, and which column Top Processes is sorted by.
+/// whether its expandable panels (CPU cores, GPU adapters, network interfaces,
+/// Services, and Top Processes) were open, which GPU adapter is selected, its
+/// sparkline span and temperature mode, and which column Top Processes is
+/// sorted by.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(dead_code)]
 pub struct WindowLook {
@@ -1038,10 +1106,14 @@ pub struct WindowLook {
     pub hud_show_disk: bool,
     pub hud_show_battery: bool,
     pub cpu_cores_open: bool,
+    pub gpu_adapters_open: bool,
+    pub gpu_index: u8,
     pub net_interfaces_open: bool,
     pub services_open: bool,
     pub processes_all: bool,
     pub process_sort: ProcessSort,
+    pub spark_span: SparkSpan,
+    pub spark_temps: bool,
 }
 
 impl Default for WindowLook {
@@ -1062,10 +1134,14 @@ impl Default for WindowLook {
             hud_show_disk: hud.show_disk,
             hud_show_battery: hud.show_battery,
             cpu_cores_open: false,
+            gpu_adapters_open: false,
+            gpu_index: 0,
             net_interfaces_open: false,
             services_open: false,
             processes_all: false,
             process_sort: ProcessSort::Cpu,
+            spark_span: SparkSpan::OneMinute,
+            spark_temps: false,
         }
     }
 }
@@ -1202,13 +1278,28 @@ struct WindowState {
     #[serde(default, skip_serializing_if = "is_false")]
     cpu_cores_open: bool,
     #[serde(default, skip_serializing_if = "is_false")]
+    gpu_adapters_open: bool,
+    /// Selected GPU adapter index when multiple cards are present (omitted when 0).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_gpu_index"
+    )]
+    gpu_index: Option<u8>,
+    #[serde(default, skip_serializing_if = "is_false")]
     net_interfaces_open: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    disks_open: Vec<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     services_open: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     processes_all: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     process_sort: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    spark_span: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    spark_temps: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     tray_meter: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -1236,6 +1327,16 @@ where
 {
     let raw = Option::<i64>::deserialize(deserializer)?;
     Ok(raw.map(|v| clamp_hud_opacity(v.clamp(0, 255) as u8)))
+}
+
+/// Deserialises ``gpu_index`` leniently so a hand-edited negative or oversized
+/// integer clamps cleanly inside ``0..=255`` without discarding ``window.json``.
+fn deserialize_gpu_index<'de, D>(deserializer: D) -> Result<Option<u8>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<i64>::deserialize(deserializer)?;
+    Ok(raw.map(|v| v.clamp(0, 255) as u8).filter(|&idx| idx > 0))
 }
 
 /// What ``window.json`` holds, or nothing remembered if it is missing or
@@ -1332,10 +1433,14 @@ fn window_look_from(state: &WindowState) -> WindowLook {
         hud_show_disk: state.hud_show_disk,
         hud_show_battery: state.hud_show_battery,
         cpu_cores_open: state.cpu_cores_open,
+        gpu_adapters_open: state.gpu_adapters_open,
+        gpu_index: state.gpu_index.unwrap_or(0),
         net_interfaces_open: state.net_interfaces_open,
         services_open: state.services_open,
         processes_all: state.processes_all,
         process_sort: ProcessSort::from_str_lossy(&state.process_sort),
+        spark_span: SparkSpan::from_str_lossy(&state.spark_span),
+        spark_temps: state.spark_temps,
     }
 }
 
@@ -1344,8 +1449,10 @@ fn window_look_from(state: &WindowState) -> WindowLook {
 #[allow(dead_code)]
 fn apply_window_look(state: &mut WindowState, look: WindowLook) -> bool {
     let sort_token = look.process_sort.as_str();
+    let span_token = look.spark_span.as_str();
     let opacity = clamp_hud_opacity(look.hud_opacity);
     let stored_opacity = (opacity != DEFAULT_HUD_OPACITY).then_some(opacity);
+    let stored_gpu_index = (look.gpu_index > 0).then_some(look.gpu_index);
     if state.light == look.dark
         || state.paused == look.live
         || state.always_on_top != look.always_on_top
@@ -1360,10 +1467,14 @@ fn apply_window_look(state: &mut WindowState, look: WindowLook) -> bool {
         || state.hud_show_disk != look.hud_show_disk
         || state.hud_show_battery != look.hud_show_battery
         || state.cpu_cores_open != look.cpu_cores_open
+        || state.gpu_adapters_open != look.gpu_adapters_open
+        || state.gpu_index != stored_gpu_index
         || state.net_interfaces_open != look.net_interfaces_open
         || state.services_open != look.services_open
         || state.processes_all != look.processes_all
         || state.process_sort != sort_token
+        || state.spark_span != span_token
+        || state.spark_temps != look.spark_temps
     {
         state.light = !look.dark;
         state.paused = !look.live;
@@ -1379,10 +1490,14 @@ fn apply_window_look(state: &mut WindowState, look: WindowLook) -> bool {
         state.hud_show_disk = look.hud_show_disk;
         state.hud_show_battery = look.hud_show_battery;
         state.cpu_cores_open = look.cpu_cores_open;
+        state.gpu_adapters_open = look.gpu_adapters_open;
+        state.gpu_index = stored_gpu_index;
         state.net_interfaces_open = look.net_interfaces_open;
         state.services_open = look.services_open;
         state.processes_all = look.processes_all;
         state.process_sort = sort_token.to_string();
+        state.spark_span = span_token.to_string();
+        state.spark_temps = look.spark_temps;
         true
     } else {
         false
@@ -1390,12 +1505,38 @@ fn apply_window_look(state: &mut WindowState, look: WindowLook) -> bool {
 }
 
 /// Remembers the theme, live state, always-on-top pin, HUD mode, HUD overlay
-/// and segment options, compact panel expansion state, and Top Processes sort
-/// order.
+/// and segment options, compact panel expansion state, GPU selection,
+/// sparkline span/mode, and Top Processes sort order.
 #[allow(dead_code)]
 pub fn remember_window_look(look: WindowLook) {
     let mut state = window_state();
     if apply_window_look(&mut state, look) {
+        remember_window_state(&state);
+    }
+}
+
+/// Mountpoint keys of compact Disk cards that were left expanded in ``window.json``.
+#[allow(dead_code)]
+pub fn expanded_disks() -> Vec<String> {
+    normalise_expanded_disks(&window_state().disks_open)
+}
+
+#[allow(dead_code)]
+fn apply_expanded_disks(state: &mut WindowState, keys: &[String]) -> bool {
+    let normalised = normalise_expanded_disks(keys);
+    if state.disks_open != normalised {
+        state.disks_open = normalised;
+        true
+    } else {
+        false
+    }
+}
+
+/// Persists the list of expanded compact Disk card mountpoint keys in ``window.json``.
+#[allow(dead_code)]
+pub fn remember_expanded_disks(keys: &[String]) {
+    let mut state = window_state();
+    if apply_expanded_disks(&mut state, keys) {
         remember_window_state(&state);
     }
 }
@@ -2168,5 +2309,87 @@ mod tests {
             }
         ));
         assert_eq!(back.hud_opacity, None);
+    }
+
+    #[test]
+    fn telemetry_parity_and_sparkline_prefs_omit_defaults_clamp_and_round_trip() {
+        use super::{
+            MAX_EXPANDED_DISKS, SparkSpan, WindowLook, apply_expanded_disks, apply_window_look,
+            normalise_expanded_disks, parse_window_state, window_look_from,
+        };
+
+        assert_eq!(SparkSpan::OneMinute.as_str(), "");
+        assert_eq!(SparkSpan::FiveMinutes.as_str(), "5m");
+        assert_eq!(SparkSpan::FifteenMinutes.as_str(), "15m");
+        assert_eq!(SparkSpan::OneMinute.points(), 60);
+        assert_eq!(SparkSpan::FiveMinutes.points(), 300);
+        assert_eq!(SparkSpan::FifteenMinutes.points(), 900);
+
+        assert_eq!(SparkSpan::from_str_lossy(""), SparkSpan::OneMinute);
+        assert_eq!(SparkSpan::from_str_lossy("1m"), SparkSpan::OneMinute);
+        assert_eq!(SparkSpan::from_str_lossy("  5M "), SparkSpan::FiveMinutes);
+        assert_eq!(SparkSpan::from_str_lossy("15m"), SparkSpan::FifteenMinutes);
+        assert_eq!(SparkSpan::from_str_lossy("30m"), SparkSpan::OneMinute);
+
+        // Default WindowState emits none of the Milestone 8 keys.
+        let mut state = WindowState::default();
+        assert!(!apply_window_look(&mut state, WindowLook::default()));
+        let default_json = serde_json::to_string(&state).unwrap();
+        for omitted in [
+            "gpu_adapters_open",
+            "gpu_index",
+            "disks_open",
+            "spark_span",
+            "spark_temps",
+        ] {
+            assert!(
+                !default_json.contains(omitted),
+                "default JSON unexpectedly contained {omitted}: {default_json}"
+            );
+        }
+
+        // Custom Milestone 8 preferences round-trip cleanly.
+        let custom = WindowLook {
+            gpu_adapters_open: true,
+            gpu_index: 2,
+            spark_span: SparkSpan::FifteenMinutes,
+            spark_temps: true,
+            ..WindowLook::default()
+        };
+        assert!(apply_window_look(&mut state, custom));
+        assert!(!apply_window_look(&mut state, custom));
+        assert!(apply_expanded_disks(
+            &mut state,
+            &["  C:\\  ".into(), "".into(), "D:\\".into(), "C:\\".into(),]
+        ));
+        assert!(!apply_expanded_disks(
+            &mut state,
+            &["C:\\".into(), "D:\\".into()]
+        ));
+
+        let encoded = serde_json::to_string(&state).unwrap();
+        let decoded = parse_window_state(&encoded).unwrap();
+        let look = window_look_from(&decoded);
+        assert!(look.gpu_adapters_open);
+        assert_eq!(look.gpu_index, 2);
+        assert_eq!(look.spark_span, SparkSpan::FifteenMinutes);
+        assert!(look.spark_temps);
+        assert_eq!(decoded.disks_open, vec!["C:\\", "D:\\"]);
+
+        // Hand-edited out-of-range gpu_index values clamp without breaking window.json.
+        let neg = parse_window_state(r#"{"port":4712,"gpu_index":-3}"#).unwrap();
+        assert_eq!(neg.port, 4712);
+        assert_eq!(window_look_from(&neg).gpu_index, 0);
+        let zero = parse_window_state(r#"{"port":4712,"gpu_index":0}"#).unwrap();
+        assert_eq!(zero.gpu_index, None);
+        let huge = parse_window_state(r#"{"port":4712,"gpu_index":999}"#).unwrap();
+        assert_eq!(window_look_from(&huge).gpu_index, 255);
+
+        // Disk expansion list caps cleanly at MAX_EXPANDED_DISKS.
+        let many: Vec<String> = (0..50).map(|i| format!("/mnt/d{i}")).collect();
+        let capped = normalise_expanded_disks(&many);
+        assert_eq!(capped.len(), MAX_EXPANDED_DISKS);
+        assert_eq!(capped[0], "/mnt/d0");
+        assert_eq!(capped[MAX_EXPANDED_DISKS - 1], "/mnt/d31");
     }
 }

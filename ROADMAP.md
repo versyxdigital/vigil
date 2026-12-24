@@ -2,7 +2,7 @@
 
 This document tracks prioritised features, compact desktop ergonomics, HUD strip
 upgrades, telemetry parity, and platform improvements for **Vigil** (current
-release: **v1.7.0**).
+release: **v1.8.0**).
 
 > **For contributors & AI coding agents:** Consult this roadmap before planning
 > or scoping new feature work, work through prioritised milestones in order
@@ -100,37 +100,37 @@ Vigil ships as one self-contained Rust binary organised across three surfaces:
 
 ---
 
-## 7. Floating HUD Strip & Overlay Polish *(In Progress on `develop`)*
+## 7. Floating HUD Strip & Overlay Polish *(Shipped in v1.8.0)*
 
-- `[~]` **Hide HUD from Taskbar & `Alt+Tab` (`WS_EX_TOOLWINDOW`)**
+- `[x]` **Hide HUD from Taskbar & `Alt+Tab` (`WS_EX_TOOLWINDOW`)** *(v1.8.0)*
   - **Target layers:** `collector-core`, `native-desktop`
   - **Scope:** Added opt-in *"Hide from taskbar & Alt+Tab"* (`hud_hide_taskbar`) persisted in `window.json`, applying `WS_EX_TOOLWINDOW` (and clearing `WS_EX_APPWINDOW`) strictly in HUD mode with a single hidden swap on mode changes so a pinned HUD strip stays off the taskbar and `Alt+Tab` while remaining visible across Windows 10/11 virtual desktops.
-- `[~]` **Configurable HUD Opacity & Quick Click-Through Override**
+- `[x]` **Configurable HUD Opacity & Quick Click-Through Override** *(v1.8.0)*
   - **Target layers:** `collector-core`, `native-desktop`
   - **Scope:** Replaced fixed 88% translucency with a continuous `60%–100%` HUD opacity slider in Settings (live-previewed on drag) and preset menu (`hud_opacity`), optional hover-to-brighten (`hud_hover_brighten`) across both `HTCAPTION` and `HTCLIENT`, a zero-hook momentary `Ctrl+Shift` hover override (latching through drags, capture and popup menus), and a dedicated global hotkey (`click_through_hotkey`) to toggle click-through from any app.
-- `[~]` **Magnetic Monitor-Edge & Corner Snapping**
+- `[x]` **Magnetic Monitor-Edge & Corner Snapping** *(v1.8.0)*
   - **Target layers:** `native-desktop`
   - **Scope:** Added pure cross-platform snapping geometry (`src/native/snap.rs`) wired into `WM_MOVING` in `frame.rs` using `DWMWA_EXTENDED_FRAME_BOUNDS` visible insets so both the HUD strip and compact window gently snap flush to any monitor's work-area edges, corners, and top/bottom horizontal centre during drag (bypassed when holding `Shift` alone), paired with six quick *Snap to* (`Top-Left` through `Bottom-Right`) actions in the HUD context menu.
-- `[~]` **Expanded HUD Segments & Peripheral Micro-Bars**
+- `[x]` **Expanded HUD Segments & Peripheral Micro-Bars** *(v1.8.0)*
   - **Target layers:** `collector-core`, `native-desktop`
   - **Scope:** Added optional **GPU VRAM** (`hud_show_vram`) and **Battery %** with charging bolt glyph (`hud_show_battery`), an auto-hiding clickable **Alert / Degraded Service dot** fed live by `AlertEngine` and `ProbeRunner::subscribe_revision()` (`WM_PROBES_REV`), and subtle 2 px coloured utilisation underline bars (`HudMetric`) beneath CPU, GPU, and RAM at zero extra horizontal width.
 
 ---
 
-## 8. Deep Telemetry Parity & Interactive Sparklines *(Planned)*
+## 8. Deep Telemetry Parity & Interactive Sparklines *(In Progress on `develop`)*
 
-- `[ ]` **Multi-GPU Switcher & Expandable Adapter Drawer**
+- `[~]` **Multi-GPU Switcher & Expandable Adapter Drawer**
   - **Target layers:** `collector-core`, `native-desktop`
-  - **Scope:** Surface all readable cards in `Snapshot.gpus` inside the compact GPU card via an inline `#0/#1` switcher or expandable adapter drawer (matching CPU cores and Network interfaces) showing per-adapter usage, VRAM, temperature, power draw, and fan RPM.
-- `[ ]` **Service Checks: TLS Expiry Badges, Uptime % & Manual Recheck**
+  - **Scope:** Surfaced all readable adapters in `Snapshot.gpus` inside the compact GPU card via an inline `#N` active-adapter tag and expandable adapter drawer (persisted via `gpu_index` and `gpu_adapters_open` in `window.json`) showing per-adapter usage, VRAM, temperature, power draw, fan RPM, and meter, backed by internal `#[serde(skip)]` secondary-GPU rings in `HistoryStore` so clicking any adapter switches the headline GPU card, HUD GPU/VRAM readout, and GPU sparkline immediately.
+- `[~]` **Service Checks: TLS Expiry Badges, Uptime % & Manual Recheck**
   - **Target layers:** `collector-core`, `native-desktop`
-  - **Scope:** Render `tls_expiry_days` warning pills (`TLS Nd`) and rolling `uptime_percent` badges already produced by `ProbeRunner` inside the compact Services card, and add a manual **Recheck now** button in the header to invalidate the probe cache and run a fresh sweep immediately.
-- `[ ]` **Expandable Disk I/O, Memory Slots & CPU Sensor Source Details**
+  - **Scope:** Added HTTPS leaf certificate expiry warning pills (`TLS Nd` warning ≤ 14 d, critical ≤ 3 d, or `TLS expired`, auto-surfacing expiring rows even when collapsed) and rolling `uptime_percent` badges (`>= 99%` normal, `< 99%` amber, `< 90%` red) to compact Services rows, plus a manual **Recheck** button in the Services header (`Host.recheck-services`, icon-only below 384 px and disabled while checking) that invalidates the probe cache and runs a fresh sweep immediately.
+- `[~]` **Expandable Disk I/O, Memory Slots & CPU Sensor Source Details**
   - **Target layers:** `collector-core`, `native-desktop`
-  - **Scope:** Make Disk cards expandable on click to display split Read/Write throughput, IOPS, `avg_await_ms`, `queue_depth`, and filesystem type; show SMBIOS DIMM slot counts (`slots_used`/`slots_total`) and swap utilisation cleanly on Memory; and surface active `cpu.temp_source` inside the expanded CPU drawer.
-- `[ ]` **Interactive Sparklines (`1m` / `5m` / `15m`, Temps Mode & Hover Readouts)**
+  - **Scope:** Made Disk cards expandable on click (persisted via `disks_open` in `window.json`) to show split Read/Write throughput, IOPS, `avg_await_ms`, `queue_depth`, and uppercase filesystem badge; surfaced SMBIOS DIMM slot occupancy (`slots_used`/`slots_total`) and 80%/95% threshold-banded active swap utilisation on Memory; and displayed the active `cpu.temp_source` inside the expanded CPU drawer.
+- `[~]` **Interactive Sparklines (`1m` / `5m` / `15m`, Temps Mode & Hover Readouts)**
   - **Target layers:** `collector-core`, `native-desktop`
-  - **Scope:** Feed compact sparklines from the shared 900-sample `HistoryStore` with selectable `1m` / `5m` / `15m` spans, allow switching CPU and GPU sparklines between utilisation and temperature history (`cpu_temp` / `gpu_temp`), and display a `avg · peak` or cursor-value readout on sparkline hover.
+  - **Scope:** Upgraded compact sparklines to hydrate from the full 900-sample (15 m) `HistoryStore` with a slim `TrendBar` (`1m` / `5m` / `15m` spans via `spark_span` or keys `1`–`3`, conditional `Load` / `Temps` toggle via `spark_temps` or key `M` with per-card graceful fallback, and a `Sparklines ▸` chrome context submenu), min/max bucket decimation, native-DPI composited bitmap rendering (`Charts.render`), and undecimated hover inspection (`Charts.cursor` + `Charts.inspect`) showing a 1 px crosshair, curve dot(s), and pixel-snapped floating `avg · peak` readout pill.
 
 ---
 

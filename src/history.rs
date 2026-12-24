@@ -14,6 +14,18 @@ use crate::snapshot::Snapshot;
 
 /// Default ring capacity: 15 minutes at the default 1 s tick interval.
 pub const CAPACITY: usize = 900;
+/// Maximum number of secondary GPUs (beyond index 0) tracked internally for
+/// the native compact window's multi-GPU sparkline switcher.
+const MAX_EXTRA_GPUS: usize = 7;
+
+/// Usage and temperature history for one secondary graphics card, kept
+/// strictly internal to the collector process (omitted from ``GET /history``).
+#[derive(Clone, Debug, Default, PartialEq)]
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub struct GpuHistoryPoints {
+    pub usage: Vec<Option<f32>>,
+    pub temp: Vec<Option<f32>>,
+}
 
 /// Columnar telemetry history returned by ``GET /history`` and used to seed
 /// the native compact window's sparklines on open.
@@ -34,6 +46,12 @@ pub struct HistoryPoints {
     pub tx: Vec<u64>,
     /// Per-mount throughput (read + write bytes/sec), newest last.
     pub disks: BTreeMap<String, Vec<u64>>,
+    /// Per-adapter usage and temperature history for secondary GPUs
+    /// (``Snapshot.gpus[1..]``), kept in memory for the compact GPU switcher
+    /// without altering the ``GET /history`` JSON schema.
+    #[serde(skip)]
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    pub extra_gpus: Vec<GpuHistoryPoints>,
 }
 
 /// Wire payload for ``GET /history``.
@@ -44,6 +62,20 @@ pub struct HistoryResponse {
     pub now_ms: u64,
     pub interval_ms: u64,
     pub points: HistoryPoints,
+}
+
+struct GpuHistoryRing {
+    usage: VecDeque<Option<f32>>,
+    temp: VecDeque<Option<f32>>,
+}
+
+impl GpuHistoryRing {
+    fn new(initial_cap: usize) -> Self {
+        Self {
+            usage: VecDeque::with_capacity(initial_cap),
+            temp: VecDeque::with_capacity(initial_cap),
+        }
+    }
 }
 
 struct HistoryRing {
@@ -62,6 +94,7 @@ struct HistoryRing {
     rx: VecDeque<u64>,
     tx: VecDeque<u64>,
     disks: BTreeMap<String, VecDeque<u64>>,
+    extra_gpus: Vec<GpuHistoryRing>,
 }
 
 impl HistoryRing {
@@ -83,24 +116,32 @@ impl HistoryRing {
             rx: VecDeque::with_capacity(capacity),
             tx: VecDeque::with_capacity(capacity),
             disks: BTreeMap::new(),
+            extra_gpus: Vec::new(),
         }
     }
 
     fn push(&mut self, ts_ms: u64, snap: &Snapshot) {
         let cap = self.capacity;
+        let primary_gpu = snap.gpu.as_ref().or_else(|| snap.gpus.first());
         push_capped(&mut self.ts_ms, ts_ms, cap);
         push_capped(&mut self.cpu, finite_f32(snap.cpu.usage), cap);
         push_capped(&mut self.cpu_temp, positive_temp_f32(snap.cpu.temp), cap);
-        push_capped(
-            &mut self.gpu,
-            snap.gpu.as_ref().map(|g| finite_f32(g.usage)),
-            cap,
-        );
+        push_capped(&mut self.gpu, primary_gpu.map(|g| finite_f32(g.usage)), cap);
         push_capped(
             &mut self.gpu_temp,
-            snap.gpu.as_ref().and_then(|g| positive_temp_f32(g.temp)),
+            primary_gpu.and_then(|g| positive_temp_f32(g.temp)),
             cap,
         );
+        let extra_count = snap.gpus.len().saturating_sub(1).min(MAX_EXTRA_GPUS);
+        self.extra_gpus.truncate(extra_count);
+        for (idx, gpu) in snap.gpus.iter().skip(1).take(extra_count).enumerate() {
+            if idx >= self.extra_gpus.len() {
+                self.extra_gpus.push(GpuHistoryRing::new(cap.min(64)));
+            }
+            let ring = &mut self.extra_gpus[idx];
+            push_capped(&mut ring.usage, Some(finite_f32(gpu.usage)), cap);
+            push_capped(&mut ring.temp, positive_temp_f32(gpu.temp), cap);
+        }
         push_capped(&mut self.mem_percent, finite_f32(snap.mem.percent), cap);
         push_capped(&mut self.mem_used, finite_f32(snap.mem.used), cap);
         push_capped(&mut self.disk_read, snap.disk_io.read_bytes_per_sec, cap);
@@ -174,6 +215,14 @@ impl HistoryRing {
                 .disks
                 .iter()
                 .map(|(mount, series)| (mount.clone(), tail_vec(series, take)))
+                .collect(),
+            extra_gpus: self
+                .extra_gpus
+                .iter()
+                .map(|ring| GpuHistoryPoints {
+                    usage: tail_vec(&ring.usage, take),
+                    temp: tail_vec(&ring.temp, take),
+                })
                 .collect(),
         }
     }
@@ -404,5 +453,63 @@ mod tests {
         assert_eq!(points.cpu, vec![0.0, 1.0]);
         // Idle 0 B/s tick stays aligned with busy tick on single-disk fallback.
         assert_eq!(points.disks.get("/"), Some(&vec![0, 150]));
+    }
+
+    #[test]
+    fn secondary_gpu_history_tracks_prunes_and_stays_off_wire_json() {
+        let store = HistoryStore::with_capacity(4);
+        let gpu = |name: &str, usage: f64, temp: f64| Gpu {
+            name: name.into(),
+            usage,
+            temp,
+            mem: GpuMemory::default(),
+            ..Gpu::default()
+        };
+
+        // Single-GPU ticks allocate zero extra_gpus slots.
+        let mut single = sample(1, true, &[]);
+        single.gpus = vec![gpu("RTX 4080", 40.0, 62.0)];
+        single.gpu = single.gpus.first().cloned();
+        store.record_at(1000, &single);
+        assert!(store.tail(10).extra_gpus.is_empty());
+
+        // Multi-GPU ticks record secondary usage & temp up to ring capacity.
+        for i in 2..=6u64 {
+            let mut dual = sample(i, false, &[]);
+            dual.gpus = vec![
+                gpu("RTX 4080", i as f64 * 10.0, 60.0 + i as f64),
+                gpu("Intel UHD", i as f64 * 3.0, if i == 3 { 0.0 } else { 42.0 }),
+            ];
+            dual.gpu = dual.gpus.first().cloned();
+            store.record_at(i * 1000, &dual);
+        }
+
+        let points = store.tail(10);
+        assert_eq!(
+            points.gpu,
+            vec![Some(30.0), Some(40.0), Some(50.0), Some(60.0)]
+        );
+        assert_eq!(points.extra_gpus.len(), 1);
+        assert_eq!(
+            points.extra_gpus[0].usage,
+            vec![Some(9.0), Some(12.0), Some(15.0), Some(18.0)]
+        );
+        assert_eq!(
+            points.extra_gpus[0].temp,
+            vec![None, Some(42.0), Some(42.0), Some(42.0)]
+        );
+
+        // ``GET /history`` wire payload omits ``extra_gpus`` completely.
+        let wire = serde_json::to_value(store.response(10, 1000)).unwrap();
+        assert!(
+            !wire["points"]
+                .as_object()
+                .unwrap()
+                .contains_key("extra_gpus")
+        );
+
+        // Removing the secondary GPU prunes ``extra_gpus`` cleanly.
+        store.record_at(7000, &single);
+        assert!(store.tail(10).extra_gpus.is_empty());
     }
 }
