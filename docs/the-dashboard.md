@@ -84,7 +84,7 @@ talks to whichever listener served it and has no API URL settings.
 |---|---|---|---|
 | `app.name` | `VITE_APP_NAME` | `Vigil` | Navbar eyebrow, the footer's "Powered by" link, the tab title suffix (`Host Overview \| Vigil`) |
 | `app.title` | `VITE_APP_TITLE` | `System Monitor` | Navbar title |
-| `app.version` | `VITE_APP_VERSION` (set by `build.rs` to the crate version), else `APP_VERSION` in `version.ts` | `1.9.0` | Footer pill `v…` |
+| `app.version` | `VITE_APP_VERSION` (set by `build.rs` to the crate version), else `APP_VERSION` in `version.ts` | `1.10.0` | Footer pill `v…` |
 | `app.deployment` | `VITE_DEPLOY_REGION`, `VITE_DEPLOY_INSTANCE` | empty | One navbar chip `REGION · INSTANCE` (upper-cased, hidden in the compact layout), and a footer pill each |
 | `api.connectionType` | `VITE_CONNECTION_TYPE` | `websocket` | The mode of a browser's first visit to that origin only (see [Stores](#stores)) |
 | `api.urls` | origin | — | `http`, `worker` (`/worker`), `websocket` (`ws(s)://…/connect`) |
@@ -93,7 +93,7 @@ talks to whichever listener served it and has no API URL settings.
 
 In the full dashboard's window the navbar's brand is the logo alone
 (`PageHeader` is left out), so neither name nor title appears there.
-Under `npm run dev` the footer shows `1.9.0` unless `VITE_APP_VERSION` is
+Under `npm run dev` the footer shows `1.10.0` unless `VITE_APP_VERSION` is
 set.
 
 ## Routing
