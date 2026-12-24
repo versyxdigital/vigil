@@ -27,11 +27,12 @@ Update the corresponding docs in the same commit as code changes:
 
 | Changed code area | Docs to review & update |
 |---|---|
-| `src/metrics/*`, `src/sampler.rs`, `src/snapshot.rs` | `docs/the-sampler.md`, `docs/ARCHITECTURE.md`, `README.md` (API & Platform notes) |
-| `src/main.rs`, `src/supervisor.rs`, `src/server/*`, `src/config.rs`, `src/log.rs` | `docs/ARCHITECTURE.md`, `docs/how-it-flows.md`, `docs/runtime-semantics.md`, `README.md` (Configuration, HTTP/WS API) |
-| `src/tray.rs`, `src/frame.rs`, `src/window.rs`, `src/native/*`, `src/compact/*`, `src/settings/*`, `ui/*` | `docs/ARCHITECTURE.md` (Window / Compact / Settings sections), `docs/how-it-flows.md`, `docs/runtime-semantics.md`, `README.md` (System tray / Vigil window), `web/BRANDING.md` |
+| `src/metrics/*`, `src/sampler.rs`, `src/snapshot.rs`, `src/history.rs` | `docs/the-sampler.md`, `docs/ARCHITECTURE.md`, `README.md` (API & Platform notes) |
+| `src/main.rs`, `src/supervisor.rs`, `src/server/*`, `src/config.rs`, `src/log.rs`, `src/alerts.rs`, `src/updater.rs`, `src/diagnostics.rs`, `src/systemd.rs` | `docs/ARCHITECTURE.md`, `docs/how-it-flows.md`, `docs/runtime-semantics.md`, `README.md` (Configuration, HTTP/WS API) |
+| `src/tray.rs`, `src/desktop.rs`, `src/frame.rs`, `src/window.rs`, `src/native/*`, `src/compact/*`, `src/settings/*`, `ui/*` | `docs/ARCHITECTURE.md` (Window / Compact / Settings sections), `docs/how-it-flows.md`, `docs/runtime-semantics.md`, `README.md` (System tray / Vigil window), `web/BRANDING.md` |
 | `web/src/*`, `web/e2e/*`, `web/vite.config.ts` | `docs/the-dashboard.md`, `web/README.md`, `web/BRANDING.md` |
 | `build.rs`, `Cargo.toml`, `.github/workflows/*.yml`, `.github/scripts/*`, `systemd/*` | `README.md` (Building / Development / Running), `docs/ARCHITECTURE.md` |
+| Roadmap milestones & core invariants | `ROADMAP.md` (item checkboxes & release versions) and matching `.agents/skills/vigil-*/SKILL.md` if an invariant or trap changed |
 
 ## 3. Release Version & Asset Alignment
 
