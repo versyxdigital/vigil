@@ -14,12 +14,19 @@ pub const VK_END: u32 = 0x23;
 pub const VK_HOME: u32 = 0x24;
 pub const VK_UP: u32 = 0x26;
 pub const VK_DOWN: u32 = 0x28;
+pub const VK_1: u32 = 0x31;
+pub const VK_2: u32 = 0x32;
+pub const VK_3: u32 = 0x33;
 pub const VK_C: u32 = 0x43;
 pub const VK_F: u32 = 0x46;
 pub const VK_H: u32 = 0x48;
+pub const VK_M: u32 = 0x4D;
 pub const VK_P: u32 = 0x50;
 pub const VK_R: u32 = 0x52;
 pub const VK_T: u32 = 0x54;
+pub const VK_NUMPAD1: u32 = 0x61;
+pub const VK_NUMPAD2: u32 = 0x62;
+pub const VK_NUMPAD3: u32 = 0x63;
 pub const VK_OEM_COMMA: u32 = 0xBC;
 
 /// Modifier keys held at the moment a key press arrives.
@@ -59,6 +66,10 @@ pub enum Shortcut {
     OpenSettings,
     CopyDiagnostics,
     RecheckServices,
+    SparkSpan1m,
+    SparkSpan5m,
+    SparkSpan15m,
+    ToggleSparkTemps,
     ScrollLineUp,
     ScrollLineDown,
     ScrollPageUp,
@@ -104,6 +115,10 @@ pub fn resolve(vk: u32, mods: Modifiers, repeated: bool, hud: bool) -> Option<Sh
         VK_F => Some(Shortcut::OpenFull),
         VK_SPACE if !hud => Some(Shortcut::ToggleLive),
         VK_R if !hud => Some(Shortcut::RecheckServices),
+        VK_1 | VK_NUMPAD1 if !hud => Some(Shortcut::SparkSpan1m),
+        VK_2 | VK_NUMPAD2 if !hud => Some(Shortcut::SparkSpan5m),
+        VK_3 | VK_NUMPAD3 if !hud => Some(Shortcut::SparkSpan15m),
+        VK_M if !hud => Some(Shortcut::ToggleSparkTemps),
         VK_HOME if !hud => Some(Shortcut::ScrollTop),
         VK_END if !hud => Some(Shortcut::ScrollBottom),
         _ => None,
@@ -134,6 +149,13 @@ mod tests {
             (VK_OEM_COMMA, ctrl, Shortcut::OpenSettings),
             (VK_C, ctrl_shift, Shortcut::CopyDiagnostics),
             (VK_R, none, Shortcut::RecheckServices),
+            (VK_1, none, Shortcut::SparkSpan1m),
+            (VK_NUMPAD1, none, Shortcut::SparkSpan1m),
+            (VK_2, none, Shortcut::SparkSpan5m),
+            (VK_NUMPAD2, none, Shortcut::SparkSpan5m),
+            (VK_3, none, Shortcut::SparkSpan15m),
+            (VK_NUMPAD3, none, Shortcut::SparkSpan15m),
+            (VK_M, none, Shortcut::ToggleSparkTemps),
             (VK_UP, none, Shortcut::ScrollLineUp),
             (VK_DOWN, none, Shortcut::ScrollLineDown),
             (VK_PRIOR, none, Shortcut::ScrollPageUp),
@@ -174,7 +196,8 @@ mod tests {
         );
 
         for vk in [
-            VK_SPACE, VK_R, VK_UP, VK_DOWN, VK_PRIOR, VK_NEXT, VK_HOME, VK_END,
+            VK_SPACE, VK_R, VK_1, VK_2, VK_3, VK_NUMPAD1, VK_NUMPAD2, VK_NUMPAD3, VK_M, VK_UP,
+            VK_DOWN, VK_PRIOR, VK_NEXT, VK_HOME, VK_END,
         ] {
             assert_eq!(resolve(vk, none, false, true), None);
         }
@@ -208,6 +231,13 @@ mod tests {
             (VK_T, none),
             (VK_F, none),
             (VK_R, none),
+            (VK_1, none),
+            (VK_2, none),
+            (VK_3, none),
+            (VK_NUMPAD1, none),
+            (VK_NUMPAD2, none),
+            (VK_NUMPAD3, none),
+            (VK_M, none),
             (VK_HOME, none),
             (VK_END, none),
             (VK_OEM_COMMA, ctrl),
@@ -277,8 +307,9 @@ mod tests {
         assert_eq!(resolve(VK_C, ctrl_shift_alt, false, false), None);
         assert_eq!(resolve(VK_C, ctrl_shift_win, false, false), None);
 
-        // Windows system chords (Ctrl/Alt/Shift + Esc or Space) pass through.
-        for vk in [VK_ESCAPE, VK_SPACE] {
+        // Windows system chords (Ctrl/Alt/Shift + Esc or Space) pass through,
+        // and modified sparkline keys (Ctrl+1, Shift+M, Alt+2, Win+3) do too.
+        for vk in [VK_ESCAPE, VK_SPACE, VK_1, VK_2, VK_3, VK_M] {
             for m in [ctrl, shift, alt, win] {
                 assert_eq!(resolve(vk, m, false, false), None);
             }
