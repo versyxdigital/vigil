@@ -231,16 +231,21 @@ pub fn collect_top(sys: &System, users: &Users, gpu: &GpuByProcess) -> Vec<Proce
 
     final_entries
         .into_iter()
-        .map(|(name, agg)| Process {
+        .map(|(name, agg)| {
             // Lowest pid in the group: usually the parent of a forking
             // server, and stable from scan to scan (HashMap order isn't).
-            pid: agg.pids.iter().min().copied().unwrap_or(0),
-            name,
-            username: agg.usernames.into_iter().collect::<Vec<_>>().join(", "),
-            mem: round2(agg.mem_mb),
-            cpu: round2(agg.cpu_pct),
-            gpu: group_gpu(gpu, agg.gpu_pct),
-            count: (agg.pids.len() > 1).then_some(agg.pids.len() as u32),
+            let pid = agg.pids.iter().min().copied().unwrap_or(0);
+            let member_pids = select_member_pids(pid, &agg.pids);
+            Process {
+                pid,
+                name,
+                username: agg.usernames.into_iter().collect::<Vec<_>>().join(", "),
+                mem: round2(agg.mem_mb),
+                cpu: round2(agg.cpu_pct),
+                gpu: group_gpu(gpu, agg.gpu_pct),
+                count: (agg.pids.len() > 1).then_some(agg.pids.len() as u32),
+                member_pids,
+            }
         })
         .collect()
 }
@@ -330,18 +335,22 @@ pub fn collect_top_cpu(sys: &System, users: &Users, gpu: &GpuByProcess) -> Vec<P
 
     entries
         .into_iter()
-        .map(|(name, agg)| ProcessCpu {
-            pid: agg.pid,
-            name,
-            username: agg.usernames.into_iter().collect::<Vec<_>>().join(", "),
-            cpu: round2(agg.cpu_pct),
-            gpu: group_gpu(gpu, agg.members.gpu_pct),
-            mem: round2(if pss {
-                group_pss_mb(sys, &agg.members)
-            } else {
-                agg.members.mem_mb
-            }),
-            count: (agg.members.pids.len() > 1).then_some(agg.members.pids.len() as u32),
+        .map(|(name, agg)| {
+            let member_pids = select_member_pids(agg.pid, &agg.members.pids);
+            ProcessCpu {
+                pid: agg.pid,
+                name,
+                username: agg.usernames.into_iter().collect::<Vec<_>>().join(", "),
+                cpu: round2(agg.cpu_pct),
+                gpu: group_gpu(gpu, agg.members.gpu_pct),
+                mem: round2(if pss {
+                    group_pss_mb(sys, &agg.members)
+                } else {
+                    agg.members.mem_mb
+                }),
+                count: (agg.members.pids.len() > 1).then_some(agg.members.pids.len() as u32),
+                member_pids,
+            }
         })
         .collect()
 }
@@ -388,20 +397,51 @@ pub fn collect_top_gpu(sys: &System, users: &Users, gpu: &GpuByProcess) -> Vec<P
 
     entries
         .into_iter()
-        .map(|(name, agg)| Process {
-            pid: agg.pids.iter().min().copied().unwrap_or(0),
-            mem: round2(if pss {
-                group_pss_mb(sys, &agg)
-            } else {
-                agg.mem_mb
-            }),
-            cpu: round2(agg.cpu_pct),
-            gpu: group_gpu(gpu, agg.gpu_pct),
-            count: (agg.pids.len() > 1).then_some(agg.pids.len() as u32),
-            username: agg.usernames.into_iter().collect::<Vec<_>>().join(", "),
-            name,
+        .map(|(name, agg)| {
+            let pid = agg.pids.iter().min().copied().unwrap_or(0);
+            let member_pids = select_member_pids(pid, &agg.pids);
+            Process {
+                pid,
+                mem: round2(if pss {
+                    group_pss_mb(sys, &agg)
+                } else {
+                    agg.mem_mb
+                }),
+                cpu: round2(agg.cpu_pct),
+                gpu: group_gpu(gpu, agg.gpu_pct),
+                count: (agg.pids.len() > 1).then_some(agg.pids.len() as u32),
+                member_pids,
+                username: agg.usernames.into_iter().collect::<Vec<_>>().join(", "),
+                name,
+            }
         })
         .collect()
+}
+
+/// Maximum number of member PIDs kept on a process group for native desktop
+/// inspection (representative PID first, then lowest remaining PIDs).
+const MAX_MEMBER_PIDS: usize = 5;
+
+/// Builds a deterministic, deduplicated list of up to ``MAX_MEMBER_PIDS``
+/// non-zero member PIDs with ``representative`` placed first (when present)
+/// followed by the remaining PIDs in ascending order.
+fn select_member_pids(representative: u32, pids: &[u32]) -> Vec<u32> {
+    let mut sorted: Vec<u32> = pids.iter().copied().filter(|&p| p != 0).collect();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut out = Vec::with_capacity(sorted.len().min(MAX_MEMBER_PIDS));
+    if representative != 0 && sorted.contains(&representative) {
+        out.push(representative);
+    }
+    for pid in sorted {
+        if out.len() >= MAX_MEMBER_PIDS {
+            break;
+        }
+        if !out.contains(&pid) {
+            out.push(pid);
+        }
+    }
+    out
 }
 
 fn finite(v: f64) -> f64 {
@@ -440,7 +480,21 @@ fn by_gpu(a: (f64, f64, &str), b: (f64, f64, &str)) -> std::cmp::Ordering {
 
 #[cfg(test)]
 mod tests {
-    use super::{by_cpu, by_gpu, by_mem};
+    use super::{by_cpu, by_gpu, by_mem, select_member_pids};
+
+    #[test]
+    fn select_member_pids_puts_representative_first_sorts_and_caps() {
+        // Representative PID stays first even when higher than sibling PIDs.
+        assert_eq!(
+            select_member_pids(400, &[900, 100, 400, 200, 300, 500, 100, 0]),
+            vec![400, 100, 200, 300, 500]
+        );
+        // Single-instance group preserves its one PID.
+        assert_eq!(select_member_pids(42, &[42]), vec![42]);
+        // Zero-only or empty input yields an empty list.
+        assert!(select_member_pids(0, &[0]).is_empty());
+        assert!(select_member_pids(0, &[]).is_empty());
+    }
 
     #[test]
     fn memory_and_cpu_lists_break_ties_deterministically() {

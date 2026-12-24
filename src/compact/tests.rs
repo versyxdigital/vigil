@@ -12,7 +12,7 @@ use slint::{ComponentHandle, LogicalPosition, Model};
 use super::view::{self, History};
 use crate::native::save_preview;
 use crate::native::surface::{self, Frame, Surface};
-use crate::native::ui::{Charts, CompactWindow, Theme};
+use crate::native::ui::{Charts, CompactWindow, Host, ProcessSort, Theme};
 use crate::server::probes::ProbeResult;
 use crate::snapshot::{DiskInfo, DiskIo, Gpu, GpuMemory, Process, ProcessCpu, Snapshot};
 
@@ -119,14 +119,18 @@ pub(super) fn without_a_graphics_card(second: u32) -> Snapshot {
     s.processes_by_cpu = names
         .iter()
         .enumerate()
-        .map(|(i, (name, cpu, mem))| ProcessCpu {
-            pid: i as u32,
-            name: (*name).into(),
-            username: "chris".into(),
-            cpu: *cpu,
-            mem: *mem,
-            gpu: None,
-            count: None,
+        .map(|(i, (name, cpu, mem))| {
+            let pid = 1000 + (i as u32) * 16;
+            ProcessCpu {
+                pid,
+                name: (*name).into(),
+                username: "chris".into(),
+                cpu: *cpu,
+                mem: *mem,
+                gpu: None,
+                count: None,
+                member_pids: vec![pid],
+            }
         })
         .collect();
     let mut by_memory: Vec<_> = names.to_vec();
@@ -134,14 +138,18 @@ pub(super) fn without_a_graphics_card(second: u32) -> Snapshot {
     s.processes = by_memory
         .iter()
         .enumerate()
-        .map(|(i, (name, cpu, mem))| Process {
-            pid: i as u32,
-            name: (*name).into(),
-            username: "chris".into(),
-            mem: *mem,
-            cpu: *cpu,
-            gpu: None,
-            count: None,
+        .map(|(i, (name, cpu, mem))| {
+            let pid = 1000 + (i as u32) * 16;
+            Process {
+                pid,
+                name: (*name).into(),
+                username: "chris".into(),
+                mem: *mem,
+                cpu: *cpu,
+                gpu: None,
+                count: None,
+                member_pids: vec![pid],
+            }
         })
         .collect();
     s
@@ -348,20 +356,23 @@ fn draws_the_dashboard_at_its_usual_size() {
 
 #[test]
 fn the_caption_is_clear_between_the_mark_and_controls() {
+    const GREEN: [u8; 3] = [0x34, 0xd3, 0x99];
     for width in [360, 420] {
         let mut shown = Shown::new(width, 580, 1.0, true);
         let live_caption_until = shown.ui.get_caption_until();
         assert_eq!(live_caption_until, width as f32 - 280.0);
+        // The quiet server status dot sits in x = 34..54 beside the mark.
+        assert!(apart(shown.at(44.0, 16.0), GREEN) < 20);
         let live_bar = shown.frame.pixels[..33 * width as usize].to_vec();
         for row in live_bar.chunks_exact(width as usize).take(32) {
             assert!(
-                row[36..live_caption_until as usize]
+                row[56..live_caption_until as usize]
                     .iter()
                     .all(|pixel| pixel.rgb() == BAR)
             );
         }
         // Pausing paints the amber Live/Pause pill in the bar while keeping
-        // the drag strip between the mark and ``caption_until`` clear.
+        // the drag strip between the status dot and ``caption_until`` clear.
         shown.ui.set_live(false);
         shown.paint();
         let paused_caption_until = shown.ui.get_caption_until();
@@ -375,7 +386,7 @@ fn the_caption_is_clear_between_the_mark_and_controls() {
         assert_ne!(live_bar.as_slice(), paused_bar);
         for row in paused_bar.chunks_exact(width as usize).take(32) {
             assert!(
-                row[36..paused_caption_until as usize]
+                row[56..paused_caption_until as usize]
                     .iter()
                     .all(|pixel| pixel.rgb() == BAR)
             );
@@ -1254,4 +1265,818 @@ fn temperature_colours_follow_configured_temp_thresholds() {
         shown.ui.get_disks().row_data(0).unwrap().temp_band,
         ReadingBand::Warning
     );
+}
+
+#[test]
+fn server_status_dot_reflects_state_handles_clicks_and_avoids_idle_repaints() {
+    use crate::native::ui::Host;
+    use crate::supervisor::Status;
+    use std::cell::Cell;
+
+    const GREEN: [u8; 3] = [0x34, 0xd3, 0x99];
+    const GREY: [u8; 3] = [0x94, 0xa3, 0xb8];
+
+    let mut shown = Shown::new(420, 632, 1.0, true);
+    let clicked = Rc::new(Cell::new(0usize));
+    shown.ui.global::<Host>().on_open_server_status({
+        let clicked = clicked.clone();
+        move || clicked.set(clicked.get() + 1)
+    });
+
+    let serving = Status {
+        serving: true,
+        listen: Some("127.0.0.1:4500".into()),
+        url: Some("http://127.0.0.1:4500".into()),
+        ..Status::default()
+    };
+    view::show_server_status(&shown.ui, &serving, 2);
+    shown.paint();
+    assert_eq!(shown.ui.get_server_state(), 1);
+    assert_eq!(
+        shown.ui.get_server_tip().as_str(),
+        "Serving · 127.0.0.1:4500 · 2 connected"
+    );
+    assert!(apart(shown.at(44.0, 16.0), GREEN) < 20);
+
+    // Repeating the same server status causes zero repaints.
+    view::show_server_status(&shown.ui, &serving, 2);
+    assert!(!shown.paint());
+
+    // Hovering asks for the hand cursor and clicking invokes ``open-server-status``.
+    shown.point(44.0, 16.0);
+    assert!(shown.ui.get_over_link());
+    shown.click(44.0, 16.0);
+    assert_eq!(clicked.get(), 1);
+    assert!(!shown.ui.get_over_link());
+
+    // Stopped turns the dot muted grey.
+    view::show_server_status(&shown.ui, &Status::default(), 0);
+    assert!(shown.paint());
+    assert_eq!(shown.ui.get_server_state(), 0);
+    assert!(apart(shown.at(44.0, 16.0), GREY) < 20);
+
+    // Error turns the dot red.
+    let failed = Status {
+        serving: false,
+        error: Some("port 4500 is in use".into()),
+        ..Status::default()
+    };
+    view::show_server_status(&shown.ui, &failed, 0);
+    assert!(shown.paint());
+    assert_eq!(shown.ui.get_server_state(), 2);
+    assert!(apart(shown.at(44.0, 16.0), RED) < 20);
+
+    // Transient feedback toast renders cleanly in both compact and HUD modes,
+    // styles errors distinctly, and restores prior pixels once dismissed.
+    let before_toast = shown.frame.pixels.clone();
+    shown.ui.set_toast_text("Diagnostics copied".into());
+    shown.ui.set_toast_error(false);
+    assert!(shown.paint());
+    let ok_toast = shown.frame.pixels.clone();
+    assert_ne!(before_toast, ok_toast);
+    shown.save("compact-toast-dark");
+
+    shown.ui.set_toast_error(true);
+    assert!(shown.paint());
+    assert_ne!(ok_toast, shown.frame.pixels);
+
+    shown.ui.set_toast_text(slint::SharedString::default());
+    shown.ui.set_toast_error(false);
+    assert!(shown.paint());
+    assert_eq!(before_toast, shown.frame.pixels);
+
+    let mut hud = Shown::new(540, 36, 1.0, true);
+    hud.ui.set_hud(true);
+    hud.paint();
+    let hud_before = hud.frame.pixels.clone();
+    hud.ui.set_toast_text("Diagnostics copied".into());
+    assert!(hud.paint());
+    assert_ne!(hud_before, hud.frame.pixels);
+    hud.save("compact-hud-toast");
+}
+
+#[test]
+fn hover_tooltips_appear_for_every_title_bar_and_hud_control_and_clear_on_exit() {
+    use crate::supervisor::Status;
+
+    // Slint's ``ReusedBuffer`` clips partial dirty rects to the tooltip bounds;
+    // when a tooltip edge starts mid-arc on a card's 9 px rounded border, the
+    // clipped border anti-aliasing can differ by up to 2 LSBs (out of 255).
+    // Any stale tooltip chrome or hover fill differs by >= 15.
+    let assert_restored = |actual: &[crate::native::surface::Pixel],
+                           expected: &[crate::native::surface::Pixel],
+                           width: usize,
+                           label: &str| {
+        let mut count = 0usize;
+        let (mut min_x, mut max_x, mut min_y, mut max_y) = (usize::MAX, 0, usize::MAX, 0);
+        let mut max_diff = 0u8;
+        let mut sample = String::new();
+        for (idx, (a, b)) in actual.iter().zip(expected.iter()).enumerate() {
+            let d = apart(a.rgb(), b.rgb());
+            if d > 2 {
+                count += 1;
+                let (x, y) = (idx % width, idx / width);
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+                if d > max_diff {
+                    max_diff = d;
+                    sample = format!("({x},{y}) got={:?} exp={:?}", a.rgb(), b.rgb());
+                }
+            }
+        }
+        assert_eq!(
+            count, 0,
+            "{label}: {count} px differ (> 2 LSB) in x={min_x}..={max_x}, y={min_y}..={max_y}, max_diff={max_diff} at {sample}"
+        );
+    };
+
+    let mut shown = Shown::new(420, 632, 1.0, true);
+    let serving = Status {
+        serving: true,
+        listen: Some("127.0.0.1:4500".into()),
+        url: Some("http://127.0.0.1:4500".into()),
+        ..Status::default()
+    };
+    view::show_server_status(&shown.ui, &serving, 2);
+    shown.paint();
+    let baseline = shown.frame.pixels.clone();
+
+    // Every icon-only button in ``TitleBar`` at 420 px width paints a floating
+    // tooltip pill below y = 33 and clears completely when the pointer exits.
+    let title_buttons = [
+        ("status", 44.0, 16.0),
+        ("live", 153.0, 16.0),
+        ("pin", 185.0, 16.0),
+        ("hud", 217.0, 16.0),
+        ("settings", 249.0, 16.0),
+        ("theme", 281.0, 16.0),
+        ("minimise", 320.0, 16.0),
+        ("full", 360.0, 16.0),
+        ("close", 400.0, 16.0),
+    ];
+    for (name, x, y) in title_buttons {
+        shown.point(x, y);
+        // Tooltip renders strictly in y = 34..54 without touching rows below.
+        let tip_changed = (34..54).any(|row| {
+            let start = row * 420;
+            shown.frame.pixels[start..start + 420] != baseline[start..start + 420]
+        });
+        assert!(tip_changed, "TitleBar button '{name}' painted no tooltip");
+        assert_eq!(
+            shown.frame.pixels[54 * 420..],
+            baseline[54 * 420..],
+            "TitleBar tooltip for '{name}' spilled below y = 54"
+        );
+        if name == "status" {
+            shown.save("compact-tooltip-status");
+        } else if name == "pin" {
+            shown.save("compact-tooltip-dark");
+        }
+        shown.surface.send(WindowEvent::PointerExited);
+        shown.paint();
+        if shown.frame.pixels != baseline {
+            let mut count = 0usize;
+            let (mut min_x, mut max_x, mut min_y, mut max_y) = (usize::MAX, 0, usize::MAX, 0);
+            for y in 0..632 {
+                for x in 0..420 {
+                    let i = y * 420 + x;
+                    if shown.frame.pixels[i] != baseline[i] {
+                        count += 1;
+                        min_x = min_x.min(x);
+                        max_x = max_x.max(x);
+                        min_y = min_y.min(y);
+                        max_y = max_y.max(y);
+                    }
+                }
+            }
+            panic!(
+                "tooltip did not clear cleanly after leaving '{name}': {count} px differ in x={min_x}..={max_x}, y={min_y}..={max_y}, over_link={}",
+                shown.ui.get_over_link()
+            );
+        }
+    }
+
+    // PAUSED mode tooltip geometry at >= 390 px (widened 66 px pill at x = 100..166).
+    shown.ui.set_live(false);
+    shown.paint();
+    let paused_420_baseline = shown.frame.pixels.clone();
+    shown.point(120.0, 16.0);
+    let paused_420_tip = (34..54).any(|row| {
+        let start = row * 420;
+        shown.frame.pixels[start..start + 420] != paused_420_baseline[start..start + 420]
+    });
+    assert!(
+        paused_420_tip,
+        "widened PAUSED pill painted no hover tooltip"
+    );
+    shown.surface.send(WindowEvent::PointerExited);
+    shown.paint();
+    assert_eq!(shown.frame.pixels, paused_420_baseline);
+
+    // Narrow 360 px window keeps left- and right-edge tooltips clamped inside
+    // the 8 px outer margins, and works while paused (< 390 px icon-only pill).
+    let mut narrow = Shown::new(360, 580, 1.0, true);
+    view::show_server_status(&narrow.ui, &serving, 2);
+    narrow.paint();
+    let narrow_baseline = narrow.frame.pixels.clone();
+    for (name, x, save_as) in [
+        ("status", 44.0, Some("compact-tooltip-narrow")),
+        ("close", 340.0, None),
+    ] {
+        narrow.point(x, 16.0);
+        let tip_painted = (34..54).any(|row| {
+            let start = row * 360;
+            narrow.frame.pixels[start + 8..start + 352] != narrow_baseline[start + 8..start + 352]
+        });
+        assert!(tip_painted, "narrow 360 px '{name}' painted no tooltip");
+        for row in 34..54 {
+            let start = row * 360;
+            assert_eq!(
+                narrow.frame.pixels[start..start + 8],
+                narrow_baseline[start..start + 8],
+                "narrow tooltip for '{name}' breached left 8 px margin on row {row}"
+            );
+            assert_eq!(
+                narrow.frame.pixels[start + 352..start + 360],
+                narrow_baseline[start + 352..start + 360],
+                "narrow tooltip for '{name}' breached right 8 px margin on row {row}"
+            );
+        }
+        if let Some(label) = save_as {
+            narrow.save(label);
+        }
+        narrow.surface.send(WindowEvent::PointerExited);
+        narrow.paint();
+        assert_eq!(narrow.frame.pixels, narrow_baseline);
+    }
+
+    narrow.ui.set_live(false);
+    narrow.paint();
+    let narrow_paused_baseline = narrow.frame.pixels.clone();
+    narrow.point(93.0, 16.0);
+    let narrow_paused_tip = (34..54).any(|row| {
+        let start = row * 360;
+        narrow.frame.pixels[start + 8..start + 352]
+            != narrow_paused_baseline[start + 8..start + 352]
+    });
+    assert!(
+        narrow_paused_tip,
+        "narrow 360 px paused pill painted no tooltip"
+    );
+    narrow.surface.send(WindowEvent::PointerExited);
+    narrow.paint();
+    assert_restored(
+        &narrow.frame.pixels,
+        &narrow_paused_baseline,
+        360,
+        "narrow 360 px paused tooltip exit",
+    );
+
+    // HUD strip renders hover tooltips left of ``hud-controls`` for all 3 buttons,
+    // temporarily overrides an active toast while hovered, and shows a paused cue.
+    let mut hud = Shown::new(540, 36, 1.0, true);
+    hud.ui.set_hud(true);
+    hud.paint();
+    let hud_baseline = hud.frame.pixels.clone();
+    let hud_buttons = [
+        ("pin", 468.0, 18.0),
+        ("expand", 496.0, 18.0),
+        ("close", 524.0, 18.0),
+    ];
+    for (name, x, y) in hud_buttons {
+        hud.point(x, y);
+        let tip_changed = (7..29).any(|row| {
+            let start = row * 540;
+            hud.frame.pixels[start + 32..start + 452] != hud_baseline[start + 32..start + 452]
+        });
+        assert!(tip_changed, "HudBar button '{name}' painted no tooltip");
+        if name == "expand" {
+            hud.save("compact-hud-tooltip");
+        }
+        hud.surface.send(WindowEvent::PointerExited);
+        hud.paint();
+        assert_eq!(
+            hud.frame.pixels, hud_baseline,
+            "HUD tooltip did not clear after leaving '{name}'"
+        );
+    }
+
+    // Hover tooltip takes priority over an active HUD toast and restores it on exit.
+    hud.ui.set_toast_text("Diagnostics copied".into());
+    hud.paint();
+    let hud_with_toast = hud.frame.pixels.clone();
+    assert_ne!(hud_with_toast, hud_baseline);
+    hud.point(496.0, 18.0);
+    assert_ne!(hud.frame.pixels, hud_with_toast);
+    hud.surface.send(WindowEvent::PointerExited);
+    hud.paint();
+    assert_eq!(hud.frame.pixels, hud_with_toast);
+    hud.ui.set_toast_text(slint::SharedString::default());
+    hud.paint();
+    assert_eq!(hud.frame.pixels, hud_baseline);
+
+    // Pausing in HUD mode paints the subtle amber paused cue and restores when resumed.
+    hud.ui.set_live(false);
+    hud.paint();
+    assert_ne!(hud.frame.pixels, hud_baseline);
+    hud.save("compact-hud-paused");
+    hud.ui.set_live(true);
+    hud.paint();
+    assert_eq!(hud.frame.pixels, hud_baseline);
+}
+
+#[test]
+fn keyboard_scroll_helpers_and_draggable_scrollbar_navigate_and_clamp() {
+    // 420 x 360 overflows vertically so the interactive scrollbar appears.
+    let mut shown = Shown::new(420, 360, 1.0, true);
+    assert_eq!(shown.ui.get_scroll_y(), 0.0);
+
+    // Scrolling upward while already at the top is a no-op with zero repaints.
+    shown.ui.invoke_scroll_by(-48.0);
+    assert!(!shown.paint());
+    shown.ui.invoke_scroll_page(-1);
+    assert!(!shown.paint());
+    shown.ui.invoke_scroll_to_edge(false);
+    assert!(!shown.paint());
+
+    // Line scroll down / up.
+    shown.ui.invoke_scroll_by(48.0);
+    shown.paint();
+    assert_eq!(shown.ui.get_scroll_y(), -48.0);
+    shown.ui.invoke_scroll_by(-100.0);
+    shown.paint();
+    assert_eq!(shown.ui.get_scroll_y(), 0.0);
+
+    // Page down / page up.
+    shown.ui.invoke_scroll_page(1);
+    shown.paint();
+    let after_page = shown.ui.get_scroll_y();
+    assert!(after_page < -100.0, "page down moved to {after_page}");
+    shown.ui.invoke_scroll_page(-1);
+    shown.paint();
+    assert_eq!(shown.ui.get_scroll_y(), 0.0);
+
+    // Jump to bottom / top edges, and verify auto-clamping when content shrinks.
+    shown.ui.set_processes_all(true);
+    shown.paint();
+    shown.ui.invoke_scroll_to_edge(true);
+    shown.paint();
+    let bottom_expanded = shown.ui.get_scroll_y();
+    assert!(
+        bottom_expanded < -200.0,
+        "expanded bottom {bottom_expanded}"
+    );
+
+    shown.ui.set_processes_all(false);
+    shown.paint();
+    let clamped_bottom = shown.ui.get_scroll_y();
+    assert!(
+        clamped_bottom > bottom_expanded && clamped_bottom < 0.0,
+        "scroll_y should clamp upward when content shrinks: {clamped_bottom} vs {bottom_expanded}"
+    );
+    shown.ui.invoke_scroll_to_edge(false);
+    shown.paint();
+    assert_eq!(shown.ui.get_scroll_y(), 0.0);
+
+    // Hovering the scrollbar must not trigger the link hand cursor, and
+    // non-left mouse buttons must neither jump nor start a drag.
+    let start_pos = LogicalPosition::new(416.0, 50.0);
+    shown.surface.send(WindowEvent::PointerMoved {
+        position: start_pos,
+    });
+    shown.paint();
+    assert!(
+        !shown.ui.get_over_link(),
+        "scrollbar hover should not set over_link"
+    );
+    for button in [PointerEventButton::Right, PointerEventButton::Middle] {
+        let track_pos = LogicalPosition::new(416.0, 300.0);
+        shown.surface.send(WindowEvent::PointerMoved {
+            position: track_pos,
+        });
+        shown.surface.send(WindowEvent::PointerPressed {
+            position: track_pos,
+            button,
+        });
+        shown.surface.send(WindowEvent::PointerMoved {
+            position: LogicalPosition::new(416.0, 150.0),
+        });
+        shown.surface.send(WindowEvent::PointerReleased {
+            position: LogicalPosition::new(416.0, 150.0),
+            button,
+        });
+        shown.paint();
+        assert_eq!(
+            shown.ui.get_scroll_y(),
+            0.0,
+            "non-left button {button:?} scrolled the scrollbar"
+        );
+    }
+
+    // Dragging the scrollbar thumb along the right 8 px margin scrolls proportionally
+    // and cancels cleanly on release.
+    shown.surface.send(WindowEvent::PointerMoved {
+        position: start_pos,
+    });
+    shown.paint();
+    shown.surface.send(WindowEvent::PointerPressed {
+        position: start_pos,
+        button: PointerEventButton::Left,
+    });
+    shown.paint();
+    let mid_pos = LogicalPosition::new(416.0, 180.0);
+    shown
+        .surface
+        .send(WindowEvent::PointerMoved { position: mid_pos });
+    shown.paint();
+    shown.save("compact-scrollbar-dragging");
+    let after_drag = shown.ui.get_scroll_y();
+    assert!(
+        after_drag < -100.0,
+        "dragging scrollbar thumb did not scroll: {after_drag}"
+    );
+    shown.surface.send(WindowEvent::PointerReleased {
+        position: mid_pos,
+        button: PointerEventButton::Left,
+    });
+    shown.paint();
+    // Moving after release must not keep dragging.
+    shown.surface.send(WindowEvent::PointerMoved {
+        position: LogicalPosition::new(416.0, 60.0),
+    });
+    shown.paint();
+    assert_eq!(shown.ui.get_scroll_y(), after_drag);
+
+    // Losing capture mid-drag (PointerExited without release) cancels the drag.
+    shown
+        .surface
+        .send(WindowEvent::PointerMoved { position: mid_pos });
+    shown.surface.send(WindowEvent::PointerPressed {
+        position: mid_pos,
+        button: PointerEventButton::Left,
+    });
+    shown.paint();
+    let before_exit_drag = shown.ui.get_scroll_y();
+    shown.surface.send(WindowEvent::PointerExited);
+    shown.paint();
+    shown.surface.send(WindowEvent::PointerMoved {
+        position: LogicalPosition::new(416.0, 60.0),
+    });
+    shown.paint();
+    assert_eq!(
+        shown.ui.get_scroll_y(),
+        before_exit_drag,
+        "scrollbar stayed in dragging state after PointerExited"
+    );
+
+    // Clicking empty track near the bottom jumps directly towards the end.
+    let bottom_track = LogicalPosition::new(416.0, 340.0);
+    shown.surface.send(WindowEvent::PointerMoved {
+        position: bottom_track,
+    });
+    shown.surface.send(WindowEvent::PointerPressed {
+        position: bottom_track,
+        button: PointerEventButton::Left,
+    });
+    shown.surface.send(WindowEvent::PointerReleased {
+        position: bottom_track,
+        button: PointerEventButton::Left,
+    });
+    shown.paint();
+    assert!(
+        (shown.ui.get_scroll_y() - clamped_bottom).abs() < 2.0,
+        "track jump {} did not reach bottom {}",
+        shown.ui.get_scroll_y(),
+        clamped_bottom
+    );
+
+    // Clicking empty track above the thumb jumps upward, and keeping the button
+    // held immediately drags continuously downward from that jumped position.
+    let upper_track = LogicalPosition::new(416.0, 80.0);
+    shown.surface.send(WindowEvent::PointerMoved {
+        position: upper_track,
+    });
+    shown.surface.send(WindowEvent::PointerPressed {
+        position: upper_track,
+        button: PointerEventButton::Left,
+    });
+    shown.paint();
+    let after_up_jump = shown.ui.get_scroll_y();
+    assert!(
+        after_up_jump > clamped_bottom + 50.0,
+        "track click above thumb did not jump upward: {after_up_jump} vs {clamped_bottom}"
+    );
+    let drag_after_jump = LogicalPosition::new(416.0, 220.0);
+    shown.surface.send(WindowEvent::PointerMoved {
+        position: drag_after_jump,
+    });
+    shown.paint();
+    let after_continued_drag = shown.ui.get_scroll_y();
+    assert!(
+        after_continued_drag < after_up_jump - 50.0,
+        "dragging immediately after track click did not scroll: {after_continued_drag} vs {after_up_jump}"
+    );
+    shown.surface.send(WindowEvent::PointerReleased {
+        position: drag_after_jump,
+        button: PointerEventButton::Left,
+    });
+    shown.paint();
+
+    // Small (~2 px) overflow keeps scrollbar math finite, in bounds, and
+    // preserves a non-zero track travel range.
+    let full_content_height = (360.0 + shown.ui.get_scroll_max()).round() as u32;
+    let tiny_overflow_h = full_content_height - 2;
+    shown.surface.resize(420, tiny_overflow_h, 1.0);
+    shown.paint();
+    let tiny_max = shown.ui.get_scroll_max();
+    assert!(
+        tiny_max > 0.0 && tiny_max <= 4.0,
+        "expected ~2 px overflow, got {tiny_max}"
+    );
+    let tiny_bottom = LogicalPosition::new(416.0, (tiny_overflow_h - 6) as f32);
+    shown.surface.send(WindowEvent::PointerMoved {
+        position: tiny_bottom,
+    });
+    shown.surface.send(WindowEvent::PointerPressed {
+        position: tiny_bottom,
+        button: PointerEventButton::Left,
+    });
+    shown.surface.send(WindowEvent::PointerMoved {
+        position: LogicalPosition::new(416.0, 40.0),
+    });
+    shown.surface.send(WindowEvent::PointerReleased {
+        position: LogicalPosition::new(416.0, 40.0),
+        button: PointerEventButton::Left,
+    });
+    shown.paint();
+    let tiny_scroll = shown.ui.get_scroll_y();
+    assert!(
+        tiny_scroll.is_finite() && tiny_scroll <= 0.0 && tiny_scroll >= -tiny_max - 0.01,
+        "tiny-overflow drag produced invalid scroll_y {tiny_scroll} (max {tiny_max})"
+    );
+
+    // Restore overflowing 360 px window, scroll down, then switch into HUD mode:
+    // scroll helpers are no-ops while HUD is active, and returning into a taller
+    // non-overflowing window clamps stale scroll_y cleanly back to 0.
+    shown.surface.resize(420, 360, 1.0);
+    shown.paint();
+    shown.ui.invoke_scroll_to_edge(true);
+    shown.paint();
+    let before_hud_scroll = shown.ui.get_scroll_y();
+    assert!(before_hud_scroll < -100.0);
+
+    shown.ui.set_hud(true);
+    shown.paint();
+    shown.ui.invoke_scroll_by(48.0);
+    shown.ui.invoke_scroll_page(1);
+    shown.ui.invoke_scroll_to_edge(false);
+    shown.paint();
+    assert_eq!(
+        shown.ui.get_scroll_y(),
+        before_hud_scroll,
+        "scroll helpers should be no-ops while HUD mode is active"
+    );
+
+    shown.surface.resize(420, full_content_height + 40, 1.0);
+    shown.ui.set_hud(false);
+    shown.paint();
+    assert_eq!(
+        shown.ui.get_scroll_max(),
+        0.0,
+        "taller window should not overflow"
+    );
+    assert_eq!(
+        shown.ui.get_scroll_y(),
+        0.0,
+        "leaving HUD into a taller window should clamp stale scroll_y to 0"
+    );
+
+    // Returning to an overflowing size keeps keyboard scroll navigation working.
+    shown.surface.resize(420, 360, 1.0);
+    shown.paint();
+    shown.ui.invoke_scroll_by(48.0);
+    shown.paint();
+    assert_eq!(shown.ui.get_scroll_y(), -48.0);
+}
+
+#[test]
+fn process_sort_persistence_row_expansion_and_safe_actions() {
+    fn grouped_snapshot(second: u32) -> Snapshot {
+        let mut s = snapshot(second);
+        if let Some(first) = s.processes_by_cpu.first_mut() {
+            first.pid = 4096;
+            first.count = Some(8);
+            first.member_pids = vec![4096, 1024, 2048, 3072, 5120];
+        }
+        if let Some(first) = s.processes.first_mut() {
+            first.pid = 4096;
+            first.count = Some(8);
+            first.member_pids = vec![4096, 1024, 2048, 3072, 5120];
+        }
+        if let Some(first) = s.processes_by_gpu.first_mut() {
+            first.pid = 4096;
+            first.count = Some(8);
+            first.member_pids = vec![4096, 1024, 2048, 3072, 5120];
+        }
+        s
+    }
+
+    let mut shown = Shown::of(grouped_snapshot, 420, 752, 1.0, true);
+    let sorts: Rc<RefCell<Vec<ProcessSort>>> = Rc::new(RefCell::new(Vec::new()));
+    let menus: Rc<RefCell<Vec<(String, i32)>>> = Rc::new(RefCell::new(Vec::new()));
+    let copies: Rc<RefCell<Vec<(String, i32)>>> = Rc::new(RefCell::new(Vec::new()));
+    let locates: Rc<RefCell<Vec<(String, i32)>>> = Rc::new(RefCell::new(Vec::new()));
+    let taskmgrs: Rc<RefCell<usize>> = Rc::new(RefCell::new(0));
+
+    let host = shown.ui.global::<Host>();
+    host.on_set_process_sort({
+        let sorts = sorts.clone();
+        move |s| sorts.borrow_mut().push(s)
+    });
+    host.on_process_context_menu({
+        let menus = menus.clone();
+        move |name, pid| menus.borrow_mut().push((name.to_string(), pid))
+    });
+    host.on_copy_process_info({
+        let copies = copies.clone();
+        move |name, pid| copies.borrow_mut().push((name.to_string(), pid))
+    });
+    host.on_locate_process({
+        let locates = locates.clone();
+        move |name, pid| locates.borrow_mut().push((name.to_string(), pid))
+    });
+    host.on_open_task_manager({
+        let taskmgrs = taskmgrs.clone();
+        move || *taskmgrs.borrow_mut() += 1
+    });
+
+    // Clicking sort headings updates ``process_sort`` and notifies Host only on change.
+    let bar = SECOND_ROW_BAR;
+    let cpu_bar_px = shown.at(bar.0, bar.1);
+    shown.click(CPU_HEADING.0, CPU_HEADING.1);
+    assert!(sorts.borrow().is_empty());
+
+    shown.click(GPU_HEADING.0, GPU_HEADING.1);
+    assert_eq!(shown.ui.get_process_sort(), ProcessSort::Gpu);
+    assert_eq!(*sorts.borrow(), vec![ProcessSort::Gpu]);
+    assert_ne!(shown.at(bar.0, bar.1), cpu_bar_px);
+
+    shown.click(MEMORY_HEADING.0, MEMORY_HEADING.1);
+    assert_eq!(shown.ui.get_process_sort(), ProcessSort::Memory);
+    assert_eq!(*sorts.borrow(), vec![ProcessSort::Gpu, ProcessSort::Memory]);
+
+    // Programmatic restore (matching startup from ``window.json``) switches the list back.
+    shown.ui.set_process_sort(ProcessSort::Cpu);
+    shown.paint();
+    assert_eq!(shown.at(bar.0, bar.1), cpu_bar_px);
+
+    // Right-clicking a collapsed row emits ``process-context-menu`` with exact raw name + PID.
+    let row0 = LogicalPosition::new(100.0, PROCESS_ROWS_Y + 11.0);
+    shown
+        .surface
+        .send(WindowEvent::PointerMoved { position: row0 });
+    shown.surface.send(WindowEvent::PointerPressed {
+        position: row0,
+        button: PointerEventButton::Right,
+    });
+    shown.surface.send(WindowEvent::PointerReleased {
+        position: row0,
+        button: PointerEventButton::Right,
+    });
+    shown.surface.send(WindowEvent::PointerExited);
+    shown.paint();
+    assert_eq!(*menus.borrow(), vec![("chrome".to_string(), 4096)]);
+
+    // Right-pressing on a row and releasing outside it must not fire the context menu.
+    shown
+        .surface
+        .send(WindowEvent::PointerMoved { position: row0 });
+    shown.surface.send(WindowEvent::PointerPressed {
+        position: row0,
+        button: PointerEventButton::Right,
+    });
+    let outside = LogicalPosition::new(100.0, 20.0);
+    shown
+        .surface
+        .send(WindowEvent::PointerMoved { position: outside });
+    shown.surface.send(WindowEvent::PointerReleased {
+        position: outside,
+        button: PointerEventButton::Right,
+    });
+    shown.surface.send(WindowEvent::PointerExited);
+    shown.paint();
+    assert_eq!(menus.borrow().len(), 1);
+
+    // Capture loss (``PointerExited``) mid-right-press clears ``right-down``
+    // so a later stray right-release over the row does not fire the menu.
+    shown
+        .surface
+        .send(WindowEvent::PointerMoved { position: row0 });
+    shown.surface.send(WindowEvent::PointerPressed {
+        position: row0,
+        button: PointerEventButton::Right,
+    });
+    shown.surface.send(WindowEvent::PointerExited);
+    shown.paint();
+    shown
+        .surface
+        .send(WindowEvent::PointerMoved { position: row0 });
+    shown.surface.send(WindowEvent::PointerReleased {
+        position: row0,
+        button: PointerEventButton::Right,
+    });
+    shown.surface.send(WindowEvent::PointerExited);
+    shown.paint();
+    assert_eq!(menus.borrow().len(), 1);
+
+    // Left-clicking row 0 expands its inline PID / instances drawer; save dark preview.
+    let collapsed_frame = shown.frame.pixels.clone();
+    shown.click(100.0, PROCESS_ROWS_Y + 11.0);
+    assert_eq!(shown.ui.get_selected_process().as_str(), "chrome");
+    assert_ne!(shown.frame.pixels, collapsed_frame);
+    shown.save("compact-process-expanded-dark");
+
+    // Inline Copy, Locate, and Task Mgr pills inside the expanded drawer fire Host callbacks.
+    let pill_y = PROCESS_ROWS_Y + 22.0 + 12.0;
+    shown.click(282.0, pill_y);
+    assert_eq!(*copies.borrow(), vec![("chrome".to_string(), 4096)]);
+    shown.click(325.0, pill_y);
+    assert_eq!(*locates.borrow(), vec![("chrome".to_string(), 4096)]);
+    shown.click(376.0, pill_y);
+    assert_eq!(*taskmgrs.borrow(), 1);
+
+    // Right-clicking inside the expanded drawer also opens the process menu.
+    let drawer_pos = LogicalPosition::new(80.0, pill_y);
+    shown.surface.send(WindowEvent::PointerMoved {
+        position: drawer_pos,
+    });
+    shown.surface.send(WindowEvent::PointerPressed {
+        position: drawer_pos,
+        button: PointerEventButton::Right,
+    });
+    shown.surface.send(WindowEvent::PointerReleased {
+        position: drawer_pos,
+        button: PointerEventButton::Right,
+    });
+    shown.surface.send(WindowEvent::PointerExited);
+    shown.paint();
+    assert_eq!(menus.borrow().len(), 2);
+
+    // Expansion follows the process by ``raw_name`` even when a new scan reorders rows.
+    let mut reordered = grouped_snapshot(61);
+    reordered.processes_by_cpu.swap(0, 1);
+    view::show(&shown.ui, &reordered);
+    shown.paint();
+    assert_eq!(shown.ui.get_selected_process().as_str(), "chrome");
+    // Row 0 is now Code (collapsed, 22 px); row 1 is chrome (expanded) so clicking
+    // row 1 collapses it cleanly back to no selection.
+    shown.click(100.0, PROCESS_ROWS_Y + 22.0 + 11.0);
+    assert_eq!(shown.ui.get_selected_process().as_str(), "");
+
+    // A row with ``pid == 0`` disables the inline Locate pill (no hand cursor,
+    // no callback on click) while Copy and right-click context menu still work.
+    let mut no_pid = grouped_snapshot(62);
+    no_pid.processes_by_cpu[0].pid = 0;
+    no_pid.processes_by_cpu[0].count = None;
+    no_pid.processes_by_cpu[0].member_pids.clear();
+    view::show(&shown.ui, &no_pid);
+    shown.paint();
+    shown.click(100.0, PROCESS_ROWS_Y + 11.0);
+    assert_eq!(shown.ui.get_selected_process().as_str(), "chrome");
+    shown.point(325.0, pill_y);
+    assert!(
+        !shown.ui.get_over_link(),
+        "disabled Locate pill should not set over_link"
+    );
+    shown.click(325.0, pill_y);
+    assert_eq!(
+        locates.borrow().len(),
+        1,
+        "disabled Locate pill should not invoke locate-process"
+    );
+    shown.click(282.0, pill_y);
+    assert_eq!(copies.borrow().last(), Some(&("chrome".to_string(), 0)));
+    let disabled_locate_pos = LogicalPosition::new(325.0, pill_y);
+    shown.surface.send(WindowEvent::PointerMoved {
+        position: disabled_locate_pos,
+    });
+    shown.surface.send(WindowEvent::PointerPressed {
+        position: disabled_locate_pos,
+        button: PointerEventButton::Right,
+    });
+    shown.surface.send(WindowEvent::PointerReleased {
+        position: disabled_locate_pos,
+        button: PointerEventButton::Right,
+    });
+    shown.surface.send(WindowEvent::PointerExited);
+    shown.paint();
+    assert_eq!(menus.borrow().last(), Some(&("chrome".to_string(), 0)));
+
+    // Light theme preview with grouped process row expanded.
+    let mut light = Shown::of(grouped_snapshot, 420, 752, 1.0, false);
+    light.click(100.0, PROCESS_ROWS_Y + 11.0);
+    assert_eq!(light.ui.get_selected_process().as_str(), "chrome");
+    light.save("compact-process-expanded-light");
 }

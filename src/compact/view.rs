@@ -23,6 +23,7 @@ use crate::native::ui::{
 };
 use crate::server::probes::ProbeResult;
 use crate::snapshot::{DiskInfo, Snapshot};
+use crate::supervisor::Status;
 use crate::updater::{UpdatePhase, UpdateSnapshot};
 
 /// A response slower than this, in milliseconds, counts as slow (the web
@@ -79,6 +80,60 @@ impl Series {
         ]
         .into_iter()
         .find(|series| series.index() == index)
+    }
+}
+
+/// Public server status states mirrored in ``ui/compact.slint``.
+mod server_state {
+    pub const STOPPED: i32 = 0;
+    pub const SERVING: i32 = 1;
+    pub const ERROR: i32 = 2;
+}
+
+/// Formats the compact chrome's server status dot state and hover hint.
+fn server_status_view(status: &Status, active_ws: usize) -> (i32, String) {
+    if status.serving {
+        let endpoint = status
+            .listen
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                status
+                    .url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            });
+        let tip = match endpoint {
+            Some(ep) => format!("Serving · {ep} · {active_ws} connected"),
+            None => format!("Serving · {active_ws} connected"),
+        };
+        (server_state::SERVING, tip)
+    } else if status
+        .error
+        .as_deref()
+        .is_some_and(|e| !e.trim().is_empty())
+    {
+        (server_state::ERROR, "Server error · Open Settings".into())
+    } else {
+        (
+            server_state::STOPPED,
+            "Server stopped · Open Settings".into(),
+        )
+    }
+}
+
+/// Reflects the public server's state and connected WebSocket count into the
+/// compact title bar's quiet status dot. Skips property writes when unchanged
+/// so idle ticks cause zero repaints.
+pub fn show_server_status(ui: &CompactWindow, status: &Status, active_ws: usize) {
+    let (state, tip) = server_status_view(status, active_ws);
+    if ui.get_server_state() != state {
+        ui.set_server_state(state);
+    }
+    if ui.get_server_tip().as_str() != tip {
+        ui.set_server_tip(tip.into());
     }
 }
 
@@ -431,18 +486,23 @@ pub fn show(ui: &CompactWindow, snapshot: &Snapshot) {
     ui.set_processes_gpu(has_gpu_column);
     let (by_cpu, by_gpu, by_memory) = process_rows(snapshot);
     let has_gpu_list = !by_gpu.is_empty();
-    if let Some(rows) = changed(&ui.get_processes_by_cpu(), by_cpu) {
-        ui.set_processes_by_cpu(rows);
-    }
-    if let Some(rows) = changed(&ui.get_processes_by_gpu(), by_gpu) {
-        ui.set_processes_by_gpu(rows);
-    }
-    if let Some(rows) = changed(&ui.get_processes_by_memory(), by_memory) {
-        ui.set_processes_by_memory(rows);
-    }
-    if had_gpu_column != has_gpu_column || had_gpu_list != has_gpu_list {
-        // The GPU sort heading may have disappeared or become disabled under
-        // the pointer without sending a hover exit.
+    let cpu_rebuilt = show_rows(&ui.get_processes_by_cpu(), by_cpu, |rows| {
+        ui.set_processes_by_cpu(rows)
+    });
+    let gpu_rebuilt = show_rows(&ui.get_processes_by_gpu(), by_gpu, |rows| {
+        ui.set_processes_by_gpu(rows)
+    });
+    let mem_rebuilt = show_rows(&ui.get_processes_by_memory(), by_memory, |rows| {
+        ui.set_processes_by_memory(rows)
+    });
+    if had_gpu_column != has_gpu_column
+        || had_gpu_list != has_gpu_list
+        || cpu_rebuilt
+        || gpu_rebuilt
+        || mem_rebuilt
+    {
+        // Rebuilt rows or toggled GPU sort headings may have disappeared
+        // under the pointer without sending a hover exit.
         ui.invoke_forget_pointer();
     }
 }
@@ -532,8 +592,8 @@ fn format_net_issue(drops: u64, errors: u64) -> String {
 
 /// ``rows`` as a list for the layout, unless they are what ``shown``
 /// already holds. Handing the layout a new list has it build every row
-/// again, and the collector only looks at the processes every few
-/// readings, so most of the time there is nothing new to build.
+/// again, and service checks and alert incident lists change infrequently,
+/// so most of the time there is nothing new to build.
 fn changed<T: Clone + PartialEq + 'static>(shown: &ModelRc<T>, rows: Vec<T>) -> Option<ModelRc<T>> {
     if shown.row_count() == rows.len() && shown.iter().eq(rows.iter().cloned()) {
         return None;
@@ -543,21 +603,24 @@ fn changed<T: Clone + PartialEq + 'static>(shown: &ModelRc<T>, rows: Vec<T>) -> 
 
 /// Shows ``rows`` in the list the layout holds as ``shown``. While there
 /// are as many rows as before, each one that reads differently is changed
-/// where it is, which leaves the layout's cards standing; only a
-/// different number of rows has ``replace`` hand it a new list.
+/// where it is, which leaves the layout's cards and rows standing; only a
+/// different number of rows has ``replace`` hand it a new list. Returns
+/// ``true`` when ``replace`` ran so callers know row subtrees were rebuilt.
 fn show_rows<T: Clone + PartialEq + 'static>(
     shown: &ModelRc<T>,
     rows: Vec<T>,
     replace: impl FnOnce(ModelRc<T>),
-) {
+) -> bool {
     if shown.row_count() != rows.len() {
-        return replace(ModelRc::new(VecModel::from(rows)));
+        replace(ModelRc::new(VecModel::from(rows)));
+        return true;
     }
     for (index, row) in rows.into_iter().enumerate() {
         if shown.row_data(index).as_ref() != Some(&row) {
             shown.set_row_data(index, row);
         }
     }
+    false
 }
 
 /// How many Disk cards ``snapshot`` fills.
@@ -997,31 +1060,42 @@ fn overall(rows: &[ServiceRow]) -> (i32, String) {
 fn process_rows(snapshot: &Snapshot) -> (Vec<ProcessRow>, Vec<ProcessRow>, Vec<ProcessRow>) {
     let cores = f64::from(snapshot.cpu.cores.max(1));
     let finite = |value: f64| value.is_finite().then_some(value);
-    let row = |name: &str,
-               count: Option<u32>,
-               cpu: f64,
-               gpu: Option<f64>,
-               mem: f64,
-               amount: f64,
-               most: f64| {
-        let (mem, mem_unit) = process_memory(mem);
-        let share = if amount.is_finite() && most.is_finite() && most > 0.0 {
-            (amount / most * 100.0).clamp(2.0, 100.0) as f32
+    struct RowInput<'a> {
+        pid: u32,
+        name: &'a str,
+        username: &'a str,
+        count: Option<u32>,
+        member_pids: &'a [u32],
+        cpu: f64,
+        gpu: Option<f64>,
+        mem: f64,
+        amount: f64,
+        most: f64,
+    }
+    let row = |input: RowInput<'_>| {
+        let (mem, mem_unit) = process_memory(input.mem);
+        let share = if input.amount.is_finite() && input.most.is_finite() && input.most > 0.0 {
+            (input.amount / input.most * 100.0).clamp(2.0, 100.0) as f32
         } else {
             2.0
         };
-        let label = match count {
-            Some(n) if n > 1 => format!("{} ({n})", name.to_uppercase()),
-            _ => name.to_uppercase(),
+        let label = match input.count {
+            Some(n) if n > 1 => format!("{} ({n})", input.name.to_uppercase()),
+            _ => input.name.to_uppercase(),
         };
         ProcessRow {
             name: label.into(),
+            raw_name: input.name.into(),
+            pid: i32::try_from(input.pid).unwrap_or(0),
+            detail: process_detail(input.pid, input.count, input.username).into(),
+            instances: process_instances(input.count, input.member_pids).into(),
             share,
-            cpu: finite(cpu / cores)
+            cpu: finite(input.cpu / cores)
                 .map(|value| format!("{value:.1}"))
                 .unwrap_or_default()
                 .into(),
-            gpu: gpu
+            gpu: input
+                .gpu
                 .and_then(finite)
                 .map(|value| format!("{value:.1}"))
                 .unwrap_or_default()
@@ -1037,15 +1111,18 @@ fn process_rows(snapshot: &Snapshot) -> (Vec<ProcessRow>, Vec<ProcessRow>, Vec<P
         .processes_by_cpu
         .iter()
         .map(|p| {
-            row(
-                &p.name,
-                p.count,
-                p.cpu,
-                p.gpu,
-                p.mem,
-                p.cpu / cores,
-                most_cpu,
-            )
+            row(RowInput {
+                pid: p.pid,
+                name: &p.name,
+                username: &p.username,
+                count: p.count,
+                member_pids: &p.member_pids,
+                cpu: p.cpu,
+                gpu: p.gpu,
+                mem: p.mem,
+                amount: p.cpu / cores,
+                most: most_cpu,
+            })
         })
         .collect();
     // Against a whole percent at least, so a card nobody is using
@@ -1058,7 +1135,18 @@ fn process_rows(snapshot: &Snapshot) -> (Vec<ProcessRow>, Vec<ProcessRow>, Vec<P
         .iter()
         .map(|p| {
             let amount = p.gpu.and_then(finite).unwrap_or(0.0);
-            row(&p.name, p.count, p.cpu, p.gpu, p.mem, amount, most_gpu)
+            row(RowInput {
+                pid: p.pid,
+                name: &p.name,
+                username: &p.username,
+                count: p.count,
+                member_pids: &p.member_pids,
+                cpu: p.cpu,
+                gpu: p.gpu,
+                mem: p.mem,
+                amount,
+                most: most_gpu,
+            })
         })
         .collect();
     let most_memory = snapshot
@@ -1068,9 +1156,73 @@ fn process_rows(snapshot: &Snapshot) -> (Vec<ProcessRow>, Vec<ProcessRow>, Vec<P
     let by_memory = snapshot
         .processes
         .iter()
-        .map(|p| row(&p.name, p.count, p.cpu, p.gpu, p.mem, p.mem, most_memory))
+        .map(|p| {
+            row(RowInput {
+                pid: p.pid,
+                name: &p.name,
+                username: &p.username,
+                count: p.count,
+                member_pids: &p.member_pids,
+                cpu: p.cpu,
+                gpu: p.gpu,
+                mem: p.mem,
+                amount: p.mem,
+                most: most_memory,
+            })
+        })
         .collect();
     (by_cpu, by_gpu, by_memory)
+}
+
+/// Formats the single-line metadata summary shown when a process row is
+/// expanded: ``PID <n> · <user>`` for single processes or
+/// ``Lead PID <n> · <k> instances · <user>`` for grouped rows.
+fn process_detail(pid: u32, count: Option<u32>, username: &str) -> String {
+    let grouped = count.filter(|&n| n > 1);
+    let user = username.trim();
+    let mut parts = Vec::with_capacity(3);
+    if pid > 0 {
+        if grouped.is_some() {
+            parts.push(format!("Lead PID {pid}"));
+        } else {
+            parts.push(format!("PID {pid}"));
+        }
+    }
+    if let Some(n) = grouped {
+        parts.push(format!("{n} instances"));
+    }
+    if !user.is_empty() {
+        parts.push(user.to_string());
+    }
+    if parts.is_empty() {
+        "PID unavailable".to_string()
+    } else {
+        parts.join(" · ")
+    }
+}
+
+/// Formats grouped member PIDs for multi-instance process rows
+/// (``PIDs 1024, 2048, … (+N)``), or empty for single-instance rows.
+fn process_instances(count: Option<u32>, member_pids: &[u32]) -> String {
+    let Some(total) = count.filter(|&n| n > 1) else {
+        return String::new();
+    };
+    let shown: Vec<String> = member_pids
+        .iter()
+        .copied()
+        .filter(|&p| p != 0)
+        .take(5)
+        .map(|p| p.to_string())
+        .collect();
+    if shown.len() <= 1 {
+        return String::new();
+    }
+    let extra = (total as usize).saturating_sub(shown.len());
+    if extra > 0 {
+        format!("PIDs {} (+{extra})", shown.join(", "))
+    } else {
+        format!("PIDs {}", shown.join(", "))
+    }
 }
 
 /// A process's memory, which arrives in MiB: whole MiB below a GiB, and
@@ -1433,6 +1585,7 @@ mod tests {
                 mem: 455.0,
                 gpu: Some(41.26),
                 count: None,
+                member_pids: vec![1],
             },
             ProcessCpu {
                 pid: 2,
@@ -1442,6 +1595,7 @@ mod tests {
                 mem: 7.0,
                 gpu: None,
                 count: None,
+                member_pids: vec![2],
             },
         ];
         snapshot.processes = vec![Process {
@@ -1452,6 +1606,7 @@ mod tests {
             cpu: 200.0,
             gpu: Some(41.26),
             count: None,
+            member_pids: vec![1],
         }];
         snapshot
     }
@@ -1467,6 +1622,7 @@ mod tests {
             cpu,
             gpu: Some(gpu),
             count: None,
+            member_pids: vec![1],
         };
         snapshot.processes_by_gpu = vec![
             process("game", 40.0, 82.5),
@@ -1773,6 +1929,7 @@ mod tests {
             mem: f64::INFINITY,
             gpu: Some(f64::NAN),
             count: Some(3),
+            member_pids: vec![1, 5, 9],
         });
         snapshot.processes_by_gpu.push(Process {
             pid: 2,
@@ -1782,6 +1939,7 @@ mod tests {
             mem: 512.0,
             gpu: Some(64.2),
             count: None,
+            member_pids: vec![2],
         });
         let (by_cpu, by_gpu, _) = process_rows(&snapshot);
         assert_eq!(by_cpu[0].name, "GLITCH (3)");
@@ -2099,6 +2257,122 @@ mod tests {
         assert_eq!(
             super::alerts_summary(&muted_only, None),
             "All clear · 1 recent"
+        );
+    }
+
+    #[test]
+    fn server_status_view_formats_serving_stopped_and_error_states() {
+        use super::{server_state, server_status_view};
+        use crate::supervisor::Status;
+
+        let serving = Status {
+            serving: true,
+            listen: Some("127.0.0.1:4500".into()),
+            url: Some("http://127.0.0.1:4500".into()),
+            ..Status::default()
+        };
+        assert_eq!(
+            server_status_view(&serving, 0),
+            (
+                server_state::SERVING,
+                "Serving · 127.0.0.1:4500 · 0 connected".into()
+            )
+        );
+        assert_eq!(
+            server_status_view(&serving, 2),
+            (
+                server_state::SERVING,
+                "Serving · 127.0.0.1:4500 · 2 connected".into()
+            )
+        );
+
+        let url_only = Status {
+            serving: true,
+            url: Some("http://127.0.0.1:4500".into()),
+            ..Status::default()
+        };
+        assert_eq!(
+            server_status_view(&url_only, 1),
+            (
+                server_state::SERVING,
+                "Serving · http://127.0.0.1:4500 · 1 connected".into()
+            )
+        );
+
+        let bare_serving = Status {
+            serving: true,
+            ..Status::default()
+        };
+        assert_eq!(
+            server_status_view(&bare_serving, 3),
+            (server_state::SERVING, "Serving · 3 connected".into())
+        );
+
+        let stopped = Status::default();
+        assert_eq!(
+            server_status_view(&stopped, 0),
+            (
+                server_state::STOPPED,
+                "Server stopped · Open Settings".into()
+            )
+        );
+
+        let failed = Status {
+            serving: false,
+            error: Some("port 4500 is in use".into()),
+            ..Status::default()
+        };
+        assert_eq!(
+            server_status_view(&failed, 0),
+            (server_state::ERROR, "Server error · Open Settings".into())
+        );
+
+        // Blank error strings count as stopped rather than an error.
+        let blank_error = Status {
+            serving: false,
+            error: Some("   ".into()),
+            ..Status::default()
+        };
+        assert_eq!(
+            server_status_view(&blank_error, 0),
+            (
+                server_state::STOPPED,
+                "Server stopped · Open Settings".into()
+            )
+        );
+    }
+
+    #[test]
+    fn process_detail_and_grouped_instances_format_cleanly() {
+        use super::{process_detail, process_instances};
+
+        assert_eq!(process_detail(4096, None, "chris"), "PID 4096 · chris");
+        assert_eq!(process_detail(4096, None, "   "), "PID 4096");
+        assert_eq!(
+            process_detail(4096, Some(8), "chris"),
+            "Lead PID 4096 · 8 instances · chris"
+        );
+        assert_eq!(
+            process_detail(4096, Some(2), ""),
+            "Lead PID 4096 · 2 instances"
+        );
+        assert_eq!(process_detail(0, None, "SYSTEM"), "SYSTEM");
+        assert_eq!(process_detail(0, None, ""), "PID unavailable");
+
+        // Single-instance or missing member list omits the second line.
+        assert_eq!(process_instances(None, &[1024]), "");
+        assert_eq!(process_instances(Some(1), &[1024]), "");
+        assert_eq!(process_instances(Some(3), &[1024]), "");
+        assert_eq!(process_instances(Some(3), &[]), "");
+
+        // Up to 5 member PIDs shown inline; larger groups append (+N).
+        assert_eq!(
+            process_instances(Some(3), &[4096, 1024, 2048]),
+            "PIDs 4096, 1024, 2048"
+        );
+        assert_eq!(
+            process_instances(Some(8), &[4096, 1024, 2048, 3072, 5120]),
+            "PIDs 4096, 1024, 2048, 3072, 5120 (+3)"
         );
     }
 }

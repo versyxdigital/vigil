@@ -215,6 +215,9 @@ async fn main() -> anyhow::Result<()> {
             supervisor.probes(),
             updater.clone(),
             supervisor.sampler_demand(),
+            supervisor.status(),
+            active_ws.clone(),
+            supervisor.sampler_stats(),
         ));
         let own = tray::Windows {
             feed,

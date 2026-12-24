@@ -12,6 +12,8 @@ import { Theme, Type, Icon, Meter, Tile, PanelTitle, WindowButton, BarBack } fro
 
 // ─── What the window asks of the program ──────────────────────────────
 
+export enum ProcessSort { cpu, gpu, memory }
+
 export global Host {
     callback minimize();
     callback close();
@@ -19,6 +21,10 @@ export global Host {
     callback open-full();
     callback open-settings();
     callback open-updates();
+    // Open the public dashboard in the browser (when serving) or Settings.
+    callback open-server-status();
+    // Copy a privacy-safe Markdown diagnostics summary to the clipboard.
+    callback copy-diagnostics();
     // Open a service's address in the browser.
     callback open-url(string);
     callback set-live(bool);
@@ -32,6 +38,13 @@ export global Host {
     callback set-net-interfaces-open(bool);
     callback set-services-open(bool);
     callback set-processes-all(bool);
+    callback set-process-sort(ProcessSort);
+    // Open the native read-only process action menu for the right-clicked row.
+    callback process-context-menu(string, int);
+    // Inline process inspection actions (strictly read-only).
+    callback copy-process-info(string, int);
+    callback locate-process(string, int);
+    callback open-task-manager();
 }
 
 // What is worked out in Rust rather than here. The sparklines
@@ -957,7 +970,16 @@ component Services inherits Rectangle {
 // line each.
 
 export struct ProcessRow {
+    // Uppercase display label (with group count suffix when grouped).
     name: string,
+    // Collector group name used to track expanded rows across rescans and copies.
+    raw-name: string,
+    // Representative process ID (0 when unavailable).
+    pid: int,
+    // Single-line metadata shown when expanded (PID, instance count, username).
+    detail: string,
+    // Optional grouped PID summary ("PIDs 1024, 2048 (+3)") for multi-instance rows.
+    instances: string,
     // The length of its bar, from 0 to 100: its share of the busiest.
     share: float,
     cpu: string,
@@ -965,6 +987,71 @@ export struct ProcessRow {
     gpu: string,
     mem: string,
     mem-unit: string,
+}
+
+component ProcessActionPill inherits Rectangle {
+    in property <string> label;
+    in property <bool> enabled: true;
+    callback clicked();
+    callback right-clicked();
+
+    property <float> strength: root.enabled ? 1.0 : 0.45;
+    changed enabled => {
+        if !self.enabled {
+            Pointer.over-link = 0;
+        }
+    }
+
+    height: 16px;
+    width: pill-label.preferred-width + 10px;
+    border-radius: 4px;
+    background: !root.enabled ? transparent
+        : area.has-hover ? Theme.accent-muted
+        : (Theme.dark ? #ffffff08 : #00000007);
+    border-width: 1px;
+    border-color: root.enabled && area.has-hover
+        ? Theme.accent.with-alpha(0.45)
+        : Theme.border.with-alpha(self.strength);
+    accessible-role: button;
+    accessible-label: root.label;
+
+    area := TouchArea {
+        property <bool> right-down: false;
+        enabled: root.enabled;
+        changed has-hover => {
+            if !self.has-hover {
+                self.right-down = false;
+            }
+            Pointer.over-link = max(0, Pointer.over-link + (self.has-hover ? 1 : -1));
+        }
+        clicked => {
+            root.clicked();
+        }
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down && event.button == PointerEventButton.right {
+                self.right-down = true;
+            } else if event.kind == PointerEventKind.up && event.button == PointerEventButton.right {
+                if self.right-down
+                    && self.mouse-x >= 0px && self.mouse-x <= self.width
+                    && self.mouse-y >= 0px && self.mouse-y <= self.height
+                {
+                    root.right-clicked();
+                }
+                self.right-down = false;
+            } else if event.kind == PointerEventKind.cancel {
+                self.right-down = false;
+            }
+        }
+    }
+
+    pill-label := Text {
+        text: root.label;
+        font-size: 9px;
+        font-weight: 600;
+        color: (root.enabled && area.has-hover ? Theme.accent : Theme.muted).with-alpha(root.strength);
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
 }
 
 component SortHeading inherits Rectangle {
@@ -996,8 +1083,6 @@ component SortHeading inherits Rectangle {
     }
 }
 
-enum ProcessSort { cpu, gpu, memory }
-
 component Processes inherits Rectangle {
     in property <[ProcessRow]> by-cpu;
     // Empty where the graphics card's use isn't known by process.
@@ -1010,10 +1095,15 @@ component Processes inherits Rectangle {
     // The order asked for, and the one shown: the list by graphics card
     // can go (the card is unplugged), and the order falls back to the
     // processor until it is there again.
-    property <ProcessSort> chosen: ProcessSort.cpu;
+    in-out property <ProcessSort> chosen: ProcessSort.cpu;
     property <ProcessSort> sort: self.chosen == ProcessSort.gpu && !(self.gpu && self.by-gpu.length > 0) ? ProcessSort.cpu : self.chosen;
+    changed sort => {
+        Pointer.over-link = 0;
+    }
+    in-out property <string> selected-process;
     in-out property <bool> show-all;
     callback toggled(bool);
+    callback sort-changed(ProcessSort);
     // How many lines to show until asked for them all.
     property <int> few: 5;
     property <[ProcessRow]> listed: self.sort == ProcessSort.gpu ? self.by-gpu : self.sort == ProcessSort.cpu && self.by-cpu.length > 0 ? self.by-cpu : self.by-memory;
@@ -1106,7 +1196,10 @@ component Processes inherits Rectangle {
                 label: "CPU";
                 active: root.sort == ProcessSort.cpu;
                 chosen => {
-                    root.chosen = ProcessSort.cpu;
+                    if root.chosen != ProcessSort.cpu {
+                        root.chosen = ProcessSort.cpu;
+                        root.sort-changed(ProcessSort.cpu);
+                    }
                 }
             }
             // A heading to sort by only with a list by graphics card to
@@ -1119,7 +1212,10 @@ component Processes inherits Rectangle {
                 enabled: root.by-gpu.length > 0;
                 active: root.sort == ProcessSort.gpu;
                 chosen => {
-                    root.chosen = ProcessSort.gpu;
+                    if root.chosen != ProcessSort.gpu {
+                        root.chosen = ProcessSort.gpu;
+                        root.sort-changed(ProcessSort.gpu);
+                    }
                 }
             }
             SortHeading {
@@ -1128,106 +1224,255 @@ component Processes inherits Rectangle {
                 label: "MEMORY";
                 active: root.sort == ProcessSort.memory;
                 chosen => {
-                    root.chosen = ProcessSort.memory;
+                    if root.chosen != ProcessSort.memory {
+                        root.chosen = ProcessSort.memory;
+                        root.sort-changed(ProcessSort.memory);
+                    }
                 }
             }
         }
-        for row[index] in root.listed: Rectangle {
+        for row[index] in root.listed: item := Rectangle {
             property <bool> shown: root.show-all || index < root.few;
-            property <length> name-width: (self.width * 36%) - 10px;
-            height: self.shown ? 22px : 0px;
+            property <bool> expanded: self.shown && root.selected-process != "" && row.raw-name == root.selected-process;
+            changed expanded => {
+                if !self.expanded {
+                    Pointer.over-link = 0;
+                }
+            }
+            height: self.shown ? row-col.preferred-height : 0px;
             visible: self.shown;
-            Rectangle {
-                y: 0;
-                height: 1px;
-                background: Theme.hair;
-            }
-            Text {
-                x: 10px;
-                width: parent.name-width;
-                text: row.name;
-                font-size: 11px;
-                font-weight: 600;
-                letter-spacing: 0.44px;
-                color: Theme.text;
-                vertical-alignment: center;
-                overflow: elide;
-            }
-            Meter {
-                x: 10px + parent.name-width + 10px;
-                y: 9px;
-                width: max(0px, parent.width - self.x - 10px - root.figures);
-                height: 4px;
-                share: row.share;
-                tone: Theme.accent;
-            }
-            HorizontalLayout {
-                x: parent.width - root.figures;
-                width: 42px;
-                alignment: end;
-                spacing: 3px;
-                Text {
-                    text: row.cpu == "" ? "–" : row.cpu;
-                    font-family: Type.mono;
-                    font-size: 11px;
-                    color: Theme.text;
-                    vertical-alignment: center;
-                }
-                if row.cpu != "": VerticalLayout {
-                    alignment: center;
-                    padding-top: 1px;
+            clip: !self.shown;
+
+            row-col := VerticalLayout {
+                padding: 0px;
+                spacing: 0px;
+
+                header := Rectangle {
+                    property <length> name-width: (self.width * 36%) - 10px;
+                    height: 22px;
+                    background: item.expanded ? Theme.accent-muted.with-alpha(0.55)
+                        : row-area.has-hover ? Theme.hover : transparent;
+                    row-area := TouchArea {
+                        property <bool> right-down: false;
+                        enabled: item.shown;
+                        changed has-hover => {
+                            if !self.has-hover {
+                                self.right-down = false;
+                            }
+                            Pointer.over-link = max(0, Pointer.over-link + (self.has-hover ? 1 : -1));
+                        }
+                        clicked => {
+                            if row.raw-name != "" {
+                                if root.selected-process == row.raw-name {
+                                    root.selected-process = "";
+                                } else {
+                                    root.selected-process = row.raw-name;
+                                }
+                            }
+                        }
+                        pointer-event(event) => {
+                            if event.kind == PointerEventKind.down && event.button == PointerEventButton.right {
+                                self.right-down = true;
+                            } else if event.kind == PointerEventKind.up && event.button == PointerEventButton.right {
+                                if self.right-down
+                                    && self.mouse-x >= 0px && self.mouse-x <= self.width
+                                    && self.mouse-y >= 0px && self.mouse-y <= self.height
+                                {
+                                    Host.process-context-menu(row.raw-name, row.pid);
+                                }
+                                self.right-down = false;
+                            } else if event.kind == PointerEventKind.cancel {
+                                self.right-down = false;
+                            }
+                        }
+                    }
+                    Rectangle {
+                        y: 0;
+                        height: 1px;
+                        background: Theme.hair;
+                    }
                     Text {
-                        text: "%";
-                        font-family: Type.mono;
-                        font-size: 9.5px;
-                        color: Theme.muted;
+                        x: 10px;
+                        width: parent.name-width;
+                        text: row.name;
+                        font-size: 11px;
+                        font-weight: 600;
+                        letter-spacing: 0.44px;
+                        color: Theme.text;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    Meter {
+                        x: 10px + parent.name-width + 10px;
+                        y: 9px;
+                        width: max(0px, parent.width - self.x - 10px - root.figures);
+                        height: 4px;
+                        share: row.share;
+                        tone: Theme.accent;
+                    }
+                    HorizontalLayout {
+                        x: parent.width - root.figures;
+                        width: 42px;
+                        alignment: end;
+                        spacing: 3px;
+                        Text {
+                            text: row.cpu == "" ? "–" : row.cpu;
+                            font-family: Type.mono;
+                            font-size: 11px;
+                            color: Theme.text;
+                            vertical-alignment: center;
+                        }
+                        if row.cpu != "": VerticalLayout {
+                            alignment: center;
+                            padding-top: 1px;
+                            Text {
+                                text: "%";
+                                font-family: Type.mono;
+                                font-size: 9.5px;
+                                color: Theme.muted;
+                            }
+                        }
+                    }
+                    if root.gpu: HorizontalLayout {
+                        x: parent.width - 78px - 52px;
+                        width: 42px;
+                        alignment: end;
+                        spacing: 3px;
+                        Text {
+                            text: row.gpu == "" ? "–" : row.gpu;
+                            font-family: Type.mono;
+                            font-size: 11px;
+                            color: Theme.text;
+                            vertical-alignment: center;
+                        }
+                        if row.gpu != "": VerticalLayout {
+                            alignment: center;
+                            padding-top: 1px;
+                            Text {
+                                text: "%";
+                                font-family: Type.mono;
+                                font-size: 9.5px;
+                                color: Theme.muted;
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        x: parent.width - 78px;
+                        width: 68px;
+                        alignment: end;
+                        spacing: 3px;
+                        Text {
+                            text: row.mem;
+                            font-family: Type.mono;
+                            font-size: 11px;
+                            color: Theme.text;
+                            vertical-alignment: center;
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            padding-top: 1px;
+                            Text {
+                                min-width: 21px;
+                                text: row.mem-unit;
+                                font-family: Type.mono;
+                                font-size: 9.5px;
+                                color: Theme.muted;
+                            }
+                        }
                     }
                 }
-            }
-            if root.gpu: HorizontalLayout {
-                x: parent.width - 78px - 52px;
-                width: 42px;
-                alignment: end;
-                spacing: 3px;
-                Text {
-                    text: row.gpu == "" ? "–" : row.gpu;
-                    font-family: Type.mono;
-                    font-size: 11px;
-                    color: Theme.text;
-                    vertical-alignment: center;
-                }
-                if row.gpu != "": VerticalLayout {
-                    alignment: center;
-                    padding-top: 1px;
-                    Text {
-                        text: "%";
-                        font-family: Type.mono;
-                        font-size: 9.5px;
-                        color: Theme.muted;
+
+                if item.expanded: Rectangle {
+                    height: drawer-col.preferred-height;
+                    background: Theme.dark ? #ffffff06 : #00000005;
+                    drawer-area := TouchArea {
+                        property <bool> right-down: false;
+                        changed has-hover => {
+                            if !self.has-hover {
+                                self.right-down = false;
+                            }
+                        }
+                        pointer-event(event) => {
+                            if event.kind == PointerEventKind.down && event.button == PointerEventButton.right {
+                                self.right-down = true;
+                            } else if event.kind == PointerEventKind.up && event.button == PointerEventButton.right {
+                                if self.right-down
+                                    && self.mouse-x >= 0px && self.mouse-x <= self.width
+                                    && self.mouse-y >= 0px && self.mouse-y <= self.height
+                                {
+                                    Host.process-context-menu(row.raw-name, row.pid);
+                                }
+                                self.right-down = false;
+                            } else if event.kind == PointerEventKind.cancel {
+                                self.right-down = false;
+                            }
+                        }
                     }
-                }
-            }
-            HorizontalLayout {
-                x: parent.width - 78px;
-                width: 68px;
-                alignment: end;
-                spacing: 3px;
-                Text {
-                    text: row.mem;
-                    font-family: Type.mono;
-                    font-size: 11px;
-                    color: Theme.text;
-                    vertical-alignment: center;
-                }
-                VerticalLayout {
-                    alignment: center;
-                    padding-top: 1px;
-                    Text {
-                        min-width: 21px;
-                        text: row.mem-unit;
-                        font-family: Type.mono;
-                        font-size: 9.5px;
-                        color: Theme.muted;
+                    Rectangle {
+                        x: 10px;
+                        y: 4px;
+                        width: 2px;
+                        height: max(0px, parent.height - 10px);
+                        border-radius: 1px;
+                        background: Theme.accent;
+                    }
+                    drawer-col := VerticalLayout {
+                        padding-left: 18px;
+                        padding-right: 10px;
+                        padding-top: 4px;
+                        padding-bottom: 6px;
+                        spacing: 3px;
+                        HorizontalLayout {
+                            spacing: 6px;
+                            Text {
+                                horizontal-stretch: 1;
+                                min-width: 0;
+                                text: row.detail;
+                                font-family: Type.mono;
+                                font-size: 9.5px;
+                                color: Theme.muted;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            HorizontalLayout {
+                                spacing: 4px;
+                                ProcessActionPill {
+                                    label: "Copy";
+                                    clicked => {
+                                        Host.copy-process-info(row.raw-name, row.pid);
+                                    }
+                                    right-clicked => {
+                                        Host.process-context-menu(row.raw-name, row.pid);
+                                    }
+                                }
+                                ProcessActionPill {
+                                    label: "Locate";
+                                    enabled: row.pid > 0;
+                                    clicked => {
+                                        Host.locate-process(row.raw-name, row.pid);
+                                    }
+                                    right-clicked => {
+                                        Host.process-context-menu(row.raw-name, row.pid);
+                                    }
+                                }
+                                ProcessActionPill {
+                                    label: "Task Mgr";
+                                    clicked => {
+                                        Host.open-task-manager();
+                                    }
+                                    right-clicked => {
+                                        Host.process-context-menu(row.raw-name, row.pid);
+                                    }
+                                }
+                            }
+                        }
+                        if row.instances != "": Text {
+                            text: row.instances;
+                            font-family: Type.mono;
+                            font-size: 9px;
+                            color: Theme.dim;
+                            overflow: elide;
+                        }
                     }
                 }
             }
@@ -1259,7 +1504,66 @@ component Processes inherits Rectangle {
 component TitleBar inherits BarBack {
     in property <bool> live: true;
     in property <bool> pinned;
+    // 0 stopped, 1 serving, 2 error.
+    in property <int> server-state: 1;
+    in property <string> server-tip;
     property <bool> paused-label: !root.live && root.width >= 390px;
+
+    // Reactive hover tooltip text and horizontal anchor for every icon-only
+    // control in the compact title bar.
+    out property <string> hover-tip:
+        status-btn.has-hover ? (root.server-tip != "" ? root.server-tip : "Server status")
+        : live-btn.has-hover ? (root.live ? "Pause live updates (Space)" : "Resume live updates (Space)")
+        : pin.has-hover ? (root.pinned ? "Unpin from top (P)" : "Pin always on top (P)")
+        : hud-btn.has-hover ? "Switch to HUD strip (H)"
+        : gear.has-hover ? "Settings (Ctrl+,)"
+        : moon.has-hover ? (Theme.dark ? "Switch to light theme (T)" : "Switch to dark theme (T)")
+        : minimise.hovered ? "Minimise"
+        : full.hovered ? "Full dashboard (F)"
+        : close.hovered ? "Hide to tray (Esc)"
+        : "";
+    out property <length> hover-tip-x:
+        status-btn.has-hover ? 44px
+        : live-btn.has-hover ? (root.width - (root.paused-label ? 287px : 267px))
+        : pin.has-hover ? (root.width - 235px)
+        : hud-btn.has-hover ? (root.width - 203px)
+        : gear.has-hover ? (root.width - 171px)
+        : moon.has-hover ? (root.width - 139px)
+        : minimise.hovered ? (root.width - 100px)
+        : full.hovered ? (root.width - 60px)
+        : (root.width - 20px);
+
+    // Quiet server status dot beside the Vigil mark: green while serving,
+    // muted grey while stopped, red on error. Clicking opens the dashboard
+    // in the browser (when serving) or Settings (when stopped/error).
+    Rectangle {
+        x: 34px;
+        y: 6px;
+        width: 20px;
+        height: 20px;
+        border-radius: 10px;
+        background: status-btn.has-hover ? #ffffff14 : transparent;
+        accessible-role: button;
+        accessible-label: root.server-tip != "" ? root.server-tip : "Server status";
+        status-btn := TouchArea {
+            changed has-hover => {
+                Pointer.over-link = max(0, Pointer.over-link + (self.has-hover ? 1 : -1));
+            }
+            clicked => {
+                Host.open-server-status();
+            }
+        }
+        Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: 7px;
+            height: 7px;
+            border-radius: 3.5px;
+            background: root.server-state == 1 ? #34d399
+                : root.server-state == 2 ? #f87171 : #94a3b8;
+        }
+    }
+
     controls := HorizontalLayout {
         // Right cluster is 120 px window buttons + 6 px gap + 154 px pills
         // (194 px while widened with the PAUSED label) = 280 px or 320 px.
@@ -1461,6 +1765,7 @@ component HudDivider inherits Text {
 }
 
 component HudBar inherits Rectangle {
+    in property <bool> live: true;
     in property <bool> pinned;
     in property <bool> click-through;
     in property <bool> show-temps: true;
@@ -1480,6 +1785,8 @@ component HudBar inherits Rectangle {
     in property <string> net-down;
     in property <string> net-up;
     in property <string> disk-io;
+    in property <string> toast-text;
+    in property <bool> toast-error;
 
     property <bool> cpu-temp-shown: root.show-temps && root.cpu-temp != "";
     property <bool> gpu-temp-shown: root.gpu-shown && root.show-temps && root.gpu-temp != "";
@@ -1495,10 +1802,16 @@ component HudBar inherits Rectangle {
     property <bool> show-disk: root.allow-disk
         && root.disk-io != ""
         && root.width >= root.core-width + (root.net-wanted ? 174px : 78px);
+    property <string> hover-tip:
+        pin.has-hover ? (root.pinned ? "Unpin (P)" : "Pin on top (P)")
+        : expand-btn.has-hover ? "Compact view (H)"
+        : close-btn.has-hover ? "Hide to tray (Esc)"
+        : "";
 
     background: Theme.surface;
     border-width: 1px;
-    border-color: root.click-through ? Theme.accent.with-alpha(0.45)
+    border-color: !root.live ? #eab54f60
+        : root.click-through ? Theme.accent.with-alpha(0.45)
         : (Theme.dark ? #ffffff0a : #00000012);
     clip: true;
 
@@ -1507,6 +1820,18 @@ component HudBar inherits Rectangle {
         y: (parent.height - self.height) / 2;
         width: 17px;
         height: 17px;
+    }
+
+    // Subtle amber pause dot on the Vigil mark when HUD readings are paused.
+    if !root.live: Rectangle {
+        x: 21px;
+        y: 21px;
+        width: 6px;
+        height: 6px;
+        border-radius: 3px;
+        background: #eab54f;
+        border-width: 1px;
+        border-color: Theme.surface;
     }
 
     // Clipping container guarantees narrow strips never paint metric text behind right controls.
@@ -1649,6 +1974,66 @@ component HudBar inherits Rectangle {
         }
     }
 
+    if root.hover-tip != "": Rectangle {
+        width: round(min(max(0px, hud-controls.x - 38px), hud-tip-label.preferred-width + 14px) / 1px) * 1px;
+        x: round(max(32px, hud-controls.x - self.width - 6px) / 1px) * 1px;
+        y: round((parent.height - self.height) / 2 / 1px) * 1px;
+        height: 22px;
+        border-radius: 6px;
+        background: Theme.bar;
+        border-width: 1px;
+        border-color: #3a3a46;
+        clip: true;
+        hud-tip-label := Text {
+            x: 7px;
+            width: max(0px, parent.width - 14px);
+            height: parent.height;
+            text: root.hover-tip;
+            font-size: 10px;
+            font-weight: 500;
+            color: Theme.bar-text;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    if root.hover-tip == "" && root.toast-text != "": Rectangle {
+        width: round(min(max(0px, hud-controls.x - 38px), hud-toast-row.preferred-width + 14px) / 1px) * 1px;
+        x: round(max(32px, hud-controls.x - self.width - 6px) / 1px) * 1px;
+        y: round((parent.height - self.height) / 2 / 1px) * 1px;
+        height: 22px;
+        border-radius: 6px;
+        background: Theme.bar;
+        border-width: 1px;
+        border-color: (root.toast-error ? #f87171 : #34d399).with-alpha(0.55);
+        clip: true;
+        hud-toast-row := HorizontalLayout {
+            x: 7px;
+            width: max(0px, parent.width - 14px);
+            height: parent.height;
+            spacing: 5px;
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 5px;
+                    height: 5px;
+                    border-radius: 2.5px;
+                    background: root.toast-error ? #f87171 : #34d399;
+                }
+            }
+            Text {
+                horizontal-stretch: 1;
+                min-width: 0;
+                text: root.toast-text;
+                font-size: 10px;
+                font-weight: 500;
+                color: Theme.bar-text;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+    }
+
     hud-controls := HorizontalLayout {
         x: root.width - self.width - 4px;
         y: 0;
@@ -1732,8 +2117,19 @@ component HudBar inherits Rectangle {
 
 export component CompactWindow inherits Window {
     in property <bool> live: true;
+    // 0 stopped, 1 serving, 2 error.
+    in property <int> server-state: 1;
+    in property <string> server-tip;
+    in property <string> toast-text;
+    in property <bool> toast-error;
     in-out property <bool> pinned;
     in-out property <bool> hud;
+    changed hud => {
+        Pointer.over-link = 0;
+        if root.hud {
+            root.scroll-max = 0px;
+        }
+    }
     in-out property <bool> hud-click-through;
     in-out property <bool> hud-show-temps: true;
     in-out property <bool> hud-show-net: true;
@@ -1742,8 +2138,39 @@ export component CompactWindow inherits Window {
     in-out property <bool> net-interfaces-open;
     in-out property <bool> services-open;
     in-out property <bool> processes-all;
+    in-out property <ProcessSort> process-sort: ProcessSort.cpu;
+    in-out property <string> selected-process;
+    changed selected-process => {
+        Pointer.over-link = 0;
+    }
     in-out property <bool> alerts-open;
     in-out property <length> scroll-y: 0px;
+    // Maximum downward scroll distance kept in sync by the compact viewport so
+    // keyboard navigation helpers clamp cleanly across layout and drawer changes.
+    out property <length> scroll-max: 0px;
+    property <length> scroll-viewport: max(0px, root.height - 33px);
+
+    public function scroll-by(delta: length) {
+        if !root.hud {
+            root.scroll-y = clamp(root.scroll-y - delta, -root.scroll-max, 0px);
+        }
+    }
+
+    public function scroll-page(direction: int) {
+        if !root.hud {
+            root.scroll-y = clamp(
+                root.scroll-y - direction * max(48px, root.scroll-viewport - 32px),
+                -root.scroll-max,
+                0px
+            );
+        }
+    }
+
+    public function scroll-to-edge(bottom: bool) {
+        if !root.hud {
+            root.scroll-y = bottom ? -root.scroll-max : 0px;
+        }
+    }
     in property <int> alerts-severity;
     in property <int> alerts-active-count;
     in property <bool> alerts-muted;
@@ -1843,6 +2270,10 @@ export component CompactWindow inherits Window {
     // or narrow, 320 px with PAUSED label) and HudBar (84 px).
     out property <length> caption-until: root.hud ? root.width - 84px
         : root.width - (!root.live && root.width >= 390px ? 320px : 280px);
+    // Horizontal span of the quiet server status dot button inside TitleBar,
+    // kept interactive (HTCLIENT) while the surrounding bar drags the window.
+    out property <length> status-dot-start: 34px;
+    out property <length> status-dot-end: 54px;
     // The pointer is over a link or interactive heading.
     out property <bool> over-link: Pointer.over-link > 0;
     // A row or heading the pointer was over may have gone without the
@@ -1863,6 +2294,7 @@ export component CompactWindow inherits Window {
     if root.hud: HudBar {
         width: root.width;
         height: root.height;
+        live: root.live;
         pinned: root.pinned;
         click-through: root.hud-click-through;
         show-temps: root.hud-show-temps;
@@ -1882,368 +2314,517 @@ export component CompactWindow inherits Window {
         net-down: root.hud-net-down;
         net-up: root.hud-net-up;
         disk-io: root.hud-disk-io;
-    }
-
-    if !root.hud: TitleBar {
-        y: 0;
-        width: root.width;
-        live: root.live;
-        pinned: root.pinned;
+        toast-text: root.toast-text;
+        toast-error: root.toast-error;
     }
 
     if !root.hud: Rectangle {
-        y: 33px;
         width: root.width;
-        height: root.height - 33px;
+        height: root.height;
 
-        scroller := Flickable {
+        title-bar := TitleBar {
+            y: 0;
             width: parent.width;
-            height: parent.height;
-            interactive: false;
-            content-width: self.width;
-            content-height: max(self.height, column.preferred-height);
-            content-y <=> root.scroll-y;
-            column := VerticalLayout {
-                width: scroller.width;
-                padding: 8px;
-                spacing: 6px;
-                alignment: start;
-                if root.update-banner-text != "": Rectangle {
-                    height: 28px;
-                    border-radius: 8px;
-                    background: (root.update-banner-ready ? Theme.ok : Theme.primary).with-alpha(banner-area.has-hover ? 0.16 : 0.10);
-                    border-width: 1px;
-                    border-color: (root.update-banner-ready ? Theme.ok : Theme.primary).with-alpha(0.35);
-                    banner-area := TouchArea {
-                        changed has-hover => {
-                            Pointer.over-link = max(0, Pointer.over-link + (self.has-hover ? 1 : -1));
-                        }
-                        clicked => {
-                            Host.open-updates();
-                        }
-                    }
-                    HorizontalLayout {
-                        padding-left: 10px;
-                        padding-right: 8px;
-                        spacing: 6px;
-                        VerticalLayout {
-                            alignment: center;
-                            Rectangle {
-                                width: 6px;
-                                height: 6px;
-                                border-radius: 3px;
-                                background: root.update-banner-ready ? Theme.ok : Theme.accent;
+            live: root.live;
+            pinned: root.pinned;
+            server-state: root.server-state;
+            server-tip: root.server-tip;
+        }
+
+        viewport := Rectangle {
+            property <length> max-scroll: max(0px, scroller.content-height - scroller.height);
+            init => {
+                root.scroll-max = self.max-scroll;
+                if root.scroll-y < -self.max-scroll {
+                    root.scroll-y = -self.max-scroll;
+                }
+            }
+            changed max-scroll => {
+                root.scroll-max = self.max-scroll;
+                if root.scroll-y < -self.max-scroll {
+                    root.scroll-y = -self.max-scroll;
+                }
+            }
+            y: 33px;
+            width: parent.width;
+            height: max(0px, parent.height - 33px);
+
+            scroller := Flickable {
+                width: parent.width;
+                height: parent.height;
+                interactive: false;
+                content-width: self.width;
+                content-height: max(self.height, column.preferred-height);
+                content-y <=> root.scroll-y;
+                column := VerticalLayout {
+                    width: scroller.width;
+                    padding: 8px;
+                    spacing: 6px;
+                    alignment: start;
+                    if root.update-banner-text != "": Rectangle {
+                        height: 28px;
+                        border-radius: 8px;
+                        background: (root.update-banner-ready ? Theme.ok : Theme.primary).with-alpha(banner-area.has-hover ? 0.16 : 0.10);
+                        border-width: 1px;
+                        border-color: (root.update-banner-ready ? Theme.ok : Theme.primary).with-alpha(0.35);
+                        banner-area := TouchArea {
+                            changed has-hover => {
+                                Pointer.over-link = max(0, Pointer.over-link + (self.has-hover ? 1 : -1));
+                            }
+                            clicked => {
+                                Host.open-updates();
                             }
                         }
-                        Text {
-                            horizontal-stretch: 1;
-                            text: root.update-banner-text;
-                            font-size: 10.5px;
-                            font-weight: 500;
-                            color: Theme.text;
-                            vertical-alignment: center;
-                            overflow: elide;
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 8px;
+                            spacing: 6px;
+                            VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: 6px;
+                                    height: 6px;
+                                    border-radius: 3px;
+                                    background: root.update-banner-ready ? Theme.ok : Theme.accent;
+                                }
+                            }
+                            Text {
+                                horizontal-stretch: 1;
+                                text: root.update-banner-text;
+                                font-size: 10.5px;
+                                font-weight: 500;
+                                color: Theme.text;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            if root.update-banner-action != "": VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    height: 18px;
+                                    border-radius: 4px;
+                                    background: (root.update-banner-ready ? Theme.ok : Theme.primary).with-alpha(0.22);
+                                    HorizontalLayout {
+                                        padding-left: 7px;
+                                        padding-right: 7px;
+                                        Text {
+                                            text: root.update-banner-action;
+                                            font-family: Type.mono;
+                                            font-weight: 600;
+                                            font-size: 9.5px;
+                                            color: root.update-banner-ready ? Theme.ok : Theme.accent;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+                            }
                         }
-                        if root.update-banner-action != "": VerticalLayout {
-                            alignment: center;
+                    }
+                    if root.alerts-banner-shown: AlertsPanel {
+                        severity: root.alerts-severity;
+                        active-count: root.alerts-active-count;
+                        muted: root.alerts-muted;
+                        summary: root.alerts-summary;
+                        mute-pill: root.alerts-mute-pill;
+                        rows: root.alerts;
+                        open <=> root.alerts-open;
+                        toggled(v) => {
+                            Host.set-alerts-open(v);
+                        }
+                        snooze(mins) => {
+                            Host.snooze-alerts(mins);
+                        }
+                    }
+                    Card {
+                        title: root.platform-name;
+                        windows-mark: root.platform-is-windows;
+                        glyph: Icons.server;
+                        sub: "Kernel ";
+                        sub-color: Theme.dim;
+                        sub-2: root.kernel;
+                        aside-label: "UPTIME";
+                        aside-value: root.uptime;
+                    }
+                    Card {
+                        title: "CPU";
+                        name: root.cpu-name;
+                        glyph: Icons.microchip;
+                        band: root.cpu-band;
+                        value: root.cpu-value;
+                        unit: "%";
+                        sub: root.cpu-detail;
+                        sub-2: root.cpu-temperature != "" ? " · " : "";
+                        sub-3: root.cpu-temperature;
+                        sub-3-color: root.cpu-temperature-band == ReadingBand.critical ? Theme.crit
+                            : root.cpu-temperature-band == ReadingBand.warning ? Theme.warn : Theme.ok;
+                        series: 0;
+                        expandable: root.cpu-has-cores;
+                        expanded: root.cpu-cores-open;
+                        toggled => {
+                            root.cpu-cores-open = !root.cpu-cores-open;
+                            Host.set-cpu-cores-open(root.cpu-cores-open);
+                        }
+                        if root.cpu-cores-open && root.cpu-cores.length > 0: Rectangle {
+                            property <int> cols: self.width >= 680px ? 8 : self.width >= 520px ? 6 : 4;
+                            property <int> rows: floor((root.cpu-cores.length + self.cols - 1) / self.cols);
+                            property <length> gap-x: 10px;
+                            property <length> gap-y: 6px;
+                            property <length> cell-h: 19px;
+                            property <length> cell-w: max(0px, (self.width - 22px - (self.cols - 1) * self.gap-x) / self.cols);
+                            height: 8px + self.rows * self.cell-h + max(0, self.rows - 1) * self.gap-y + 9px;
                             Rectangle {
-                                height: 18px;
-                                border-radius: 4px;
-                                background: (root.update-banner-ready ? Theme.ok : Theme.primary).with-alpha(0.22);
+                                x: 1px;
+                                y: 0;
+                                width: parent.width - 2px;
+                                height: 1px;
+                                background: Theme.hair;
+                            }
+                            for core[idx] in root.cpu-cores: Rectangle {
+                                property <color> tone: core.band == ReadingBand.critical ? Theme.crit
+                                    : core.band == ReadingBand.warning ? Theme.warn : Theme.accent;
+                                x: 11px + mod(idx, parent.cols) * (parent.cell-w + parent.gap-x);
+                                y: 8px + floor(idx / parent.cols) * (parent.cell-h + parent.gap-y);
+                                width: parent.cell-w;
+                                height: parent.cell-h;
+                                Text {
+                                    x: 0;
+                                    y: 0;
+                                    text: core.label;
+                                    font-family: Type.mono;
+                                    font-size: 9.5px;
+                                    color: Theme.dim;
+                                }
+                                Text {
+                                    x: 0;
+                                    y: 0;
+                                    width: parent.width;
+                                    text: core.value;
+                                    font-family: Type.mono-semibold;
+                                    font-size: 9.5px;
+                                    color: core.band == ReadingBand.normal ? Theme.text : parent.tone;
+                                    horizontal-alignment: right;
+                                }
+                                Meter {
+                                    x: 0;
+                                    y: 14px;
+                                    width: parent.width;
+                                    height: 3px;
+                                    share: max(3.0, core.share);
+                                    tone: parent.tone;
+                                }
+                            }
+                        }
+                    }
+                    if root.gpu-shown: Card {
+                        title: "GPU";
+                        name: root.gpu-name;
+                        glyph: Icons.gpu-card;
+                        band: root.gpu-band;
+                        value: root.gpu-value;
+                        unit: "%";
+                        sub: root.gpu-detail;
+                        sub-2: root.gpu-temperature != "" ? " · " : "";
+                        sub-3: root.gpu-temperature;
+                        sub-3-color: root.gpu-temperature-band == ReadingBand.critical ? Theme.crit
+                            : root.gpu-temperature-band == ReadingBand.warning ? Theme.warn : Theme.ok;
+                        series: 5;
+                    }
+                    Card {
+                        title: "MEMORY";
+                        name: root.memory-name;
+                        glyph: Icons.memory;
+                        band: root.memory-band;
+                        value: root.memory-value;
+                        unit: "%";
+                        sub: root.memory-detail;
+                        bar: root.memory-share;
+                        series: 1;
+                    }
+                    for disk in root.disks: Card {
+                        title: "DISK";
+                        name: disk.name;
+                        name-tag: disk.temp;
+                        name-tag-color: disk.temp-band == ReadingBand.critical ? Theme.crit
+                            : disk.temp-band == ReadingBand.warning ? Theme.warn : Theme.ok;
+                        glyph: Icons.hard-drive;
+                        band: disk.band;
+                        value: disk.value;
+                        unit: "%";
+                        sub: disk.detail;
+                        bar: disk.share;
+                        series: disk.series;
+                    }
+                    Card {
+                        title: "NETWORK";
+                        name: root.network-interface-count == 1 ? "1 adapter"
+                            : root.network-interface-count > 1 ? root.network-interface-count + " adapters" : "";
+                        glyph: Icons.tower-broadcast;
+                        sub: root.network-down;
+                        sub-color: Theme.accent;
+                        sub-2: " · ";
+                        sub-3: root.network-up;
+                        sub-3-color: Theme.comparison;
+                        // Sent is drawn first and received over it, as on the web.
+                        series: 4;
+                        series-2: 3;
+                        expandable: root.network-interface-count > 0;
+                        expanded: root.net-interfaces-open;
+                        toggled => {
+                            root.net-interfaces-open = !root.net-interfaces-open;
+                            Host.set-net-interfaces-open(root.net-interfaces-open);
+                        }
+                        if root.net-interfaces-open && root.net-interfaces.length > 0: VerticalLayout {
+                            padding-left: 1px;
+                            padding-right: 1px;
+                            padding-bottom: 2px;
+                            for iface in root.net-interfaces: Rectangle {
+                                height: 24px;
+                                Rectangle {
+                                    y: 0;
+                                    height: 1px;
+                                    background: Theme.hair;
+                                }
                                 HorizontalLayout {
-                                    padding-left: 7px;
-                                    padding-right: 7px;
+                                    padding-left: 10px;
+                                    padding-right: 10px;
+                                    spacing: 6px;
                                     Text {
-                                        text: root.update-banner-action;
-                                        font-family: Type.mono;
+                                        horizontal-stretch: 1;
+                                        min-width: 0;
+                                        text: iface.name;
+                                        font-size: 10.5px;
                                         font-weight: 600;
-                                        font-size: 9.5px;
-                                        color: root.update-banner-ready ? Theme.ok : Theme.accent;
+                                        color: Theme.text;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                    if iface.speed != "": VerticalLayout {
+                                        alignment: center;
+                                        Rectangle {
+                                            height: 14px;
+                                            border-radius: 4px;
+                                            background: Theme.track;
+                                            HorizontalLayout {
+                                                padding-left: 5px;
+                                                padding-right: 5px;
+                                                Text {
+                                                    text: iface.speed;
+                                                    font-family: Type.mono;
+                                                    font-size: 9px;
+                                                    color: Theme.muted;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if iface.issue != "": VerticalLayout {
+                                        alignment: center;
+                                        Rectangle {
+                                            height: 14px;
+                                            border-radius: 4px;
+                                            background: Theme.warn.with-alpha(0.14);
+                                            HorizontalLayout {
+                                                padding-left: 5px;
+                                                padding-right: 5px;
+                                                Text {
+                                                    text: iface.issue;
+                                                    font-family: Type.mono;
+                                                    font-size: 9px;
+                                                    color: Theme.warn;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Text {
+                                        width: 74px;
+                                        text: iface.down;
+                                        font-family: Type.mono;
+                                        font-size: 10px;
+                                        color: Theme.accent;
+                                        horizontal-alignment: right;
+                                        vertical-alignment: center;
+                                    }
+                                    Text {
+                                        width: 74px;
+                                        text: iface.up;
+                                        font-family: Type.mono;
+                                        font-size: 10px;
+                                        color: Theme.comparison;
+                                        horizontal-alignment: right;
                                         vertical-alignment: center;
                                     }
                                 }
                             }
                         }
                     }
-                }
-                if root.alerts-banner-shown: AlertsPanel {
-                    severity: root.alerts-severity;
-                    active-count: root.alerts-active-count;
-                    muted: root.alerts-muted;
-                    summary: root.alerts-summary;
-                    mute-pill: root.alerts-mute-pill;
-                    rows: root.alerts;
-                    open <=> root.alerts-open;
-                    toggled(v) => {
-                        Host.set-alerts-open(v);
+                    if root.battery-shown: Card {
+                        title: "BATTERY";
+                        glyph: Icons.battery;
+                        band: root.battery-band;
+                        value: root.battery-value;
+                        unit: "%";
+                        sub: root.battery-detail;
+                        bar: root.battery-share;
                     }
-                    snooze(mins) => {
-                        Host.snooze-alerts(mins);
-                    }
-                }
-                Card {
-                    title: root.platform-name;
-                    windows-mark: root.platform-is-windows;
-                    glyph: Icons.server;
-                    sub: "Kernel ";
-                    sub-color: Theme.dim;
-                    sub-2: root.kernel;
-                    aside-label: "UPTIME";
-                    aside-value: root.uptime;
-                }
-                Card {
-                    title: "CPU";
-                    name: root.cpu-name;
-                    glyph: Icons.microchip;
-                    band: root.cpu-band;
-                    value: root.cpu-value;
-                    unit: "%";
-                    sub: root.cpu-detail;
-                    sub-2: root.cpu-temperature != "" ? " · " : "";
-                    sub-3: root.cpu-temperature;
-                    sub-3-color: root.cpu-temperature-band == ReadingBand.critical ? Theme.crit
-                        : root.cpu-temperature-band == ReadingBand.warning ? Theme.warn : Theme.ok;
-                    series: 0;
-                    expandable: root.cpu-has-cores;
-                    expanded: root.cpu-cores-open;
-                    toggled => {
-                        root.cpu-cores-open = !root.cpu-cores-open;
-                        Host.set-cpu-cores-open(root.cpu-cores-open);
-                    }
-                    if root.cpu-cores-open && root.cpu-cores.length > 0: Rectangle {
-                        property <int> cols: self.width >= 680px ? 8 : self.width >= 520px ? 6 : 4;
-                        property <int> rows: floor((root.cpu-cores.length + self.cols - 1) / self.cols);
-                        property <length> gap-x: 10px;
-                        property <length> gap-y: 6px;
-                        property <length> cell-h: 19px;
-                        property <length> cell-w: max(0px, (self.width - 22px - (self.cols - 1) * self.gap-x) / self.cols);
-                        height: 8px + self.rows * self.cell-h + max(0, self.rows - 1) * self.gap-y + 9px;
-                        Rectangle {
-                            x: 1px;
-                            y: 0;
-                            width: parent.width - 2px;
-                            height: 1px;
-                            background: Theme.hair;
+                    if root.services.length > 0: Services {
+                        rows: root.services;
+                        overall: root.services-overall;
+                        overall-label: root.services-label;
+                        open <=> root.services-open;
+                        toggled(v) => {
+                            Host.set-services-open(v);
                         }
-                        for core[idx] in root.cpu-cores: Rectangle {
-                            property <color> tone: core.band == ReadingBand.critical ? Theme.crit
-                                : core.band == ReadingBand.warning ? Theme.warn : Theme.accent;
-                            x: 11px + mod(idx, parent.cols) * (parent.cell-w + parent.gap-x);
-                            y: 8px + floor(idx / parent.cols) * (parent.cell-h + parent.gap-y);
-                            width: parent.cell-w;
-                            height: parent.cell-h;
-                            Text {
-                                x: 0;
-                                y: 0;
-                                text: core.label;
-                                font-family: Type.mono;
-                                font-size: 9.5px;
-                                color: Theme.dim;
-                            }
-                            Text {
-                                x: 0;
-                                y: 0;
-                                width: parent.width;
-                                text: core.value;
-                                font-family: Type.mono-semibold;
-                                font-size: 9.5px;
-                                color: core.band == ReadingBand.normal ? Theme.text : parent.tone;
-                                horizontal-alignment: right;
-                            }
-                            Meter {
-                                x: 0;
-                                y: 14px;
-                                width: parent.width;
-                                height: 3px;
-                                share: max(3.0, core.share);
-                                tone: parent.tone;
-                            }
+                    }
+                    Processes {
+                        by-cpu: root.processes-by-cpu;
+                        by-gpu: root.processes-by-gpu;
+                        by-memory: root.processes-by-memory;
+                        gpu: root.processes-gpu;
+                        chosen <=> root.process-sort;
+                        selected-process <=> root.selected-process;
+                        show-all <=> root.processes-all;
+                        toggled(v) => {
+                            Host.set-processes-all(v);
+                        }
+                        sort-changed(s) => {
+                            Host.set-process-sort(s);
                         }
                     }
                 }
-                if root.gpu-shown: Card {
-                    title: "GPU";
-                    name: root.gpu-name;
-                    glyph: Icons.gpu-card;
-                    band: root.gpu-band;
-                    value: root.gpu-value;
-                    unit: "%";
-                    sub: root.gpu-detail;
-                    sub-2: root.gpu-temperature != "" ? " · " : "";
-                    sub-3: root.gpu-temperature;
-                    sub-3-color: root.gpu-temperature-band == ReadingBand.critical ? Theme.crit
-                        : root.gpu-temperature-band == ReadingBand.warning ? Theme.warn : Theme.ok;
-                    series: 5;
-                }
-                Card {
-                    title: "MEMORY";
-                    name: root.memory-name;
-                    glyph: Icons.memory;
-                    band: root.memory-band;
-                    value: root.memory-value;
-                    unit: "%";
-                    sub: root.memory-detail;
-                    bar: root.memory-share;
-                    series: 1;
-                }
-                for disk in root.disks: Card {
-                    title: "DISK";
-                    name: disk.name;
-                    name-tag: disk.temp;
-                    name-tag-color: disk.temp-band == ReadingBand.critical ? Theme.crit
-                        : disk.temp-band == ReadingBand.warning ? Theme.warn : Theme.ok;
-                    glyph: Icons.hard-drive;
-                    band: disk.band;
-                    value: disk.value;
-                    unit: "%";
-                    sub: disk.detail;
-                    bar: disk.share;
-                    series: disk.series;
-                }
-                Card {
-                    title: "NETWORK";
-                    name: root.network-interface-count == 1 ? "1 adapter"
-                        : root.network-interface-count > 1 ? root.network-interface-count + " adapters" : "";
-                    glyph: Icons.tower-broadcast;
-                    sub: root.network-down;
-                    sub-color: Theme.accent;
-                    sub-2: " · ";
-                    sub-3: root.network-up;
-                    sub-3-color: Theme.comparison;
-                    // Sent is drawn first and received over it, as on the web.
-                    series: 4;
-                    series-2: 3;
-                    expandable: root.network-interface-count > 0;
-                    expanded: root.net-interfaces-open;
-                    toggled => {
-                        root.net-interfaces-open = !root.net-interfaces-open;
-                        Host.set-net-interfaces-open(root.net-interfaces-open);
+            }
+
+            // Interactive slim scrollbar in the 8 px right page margin, shown
+            // only when there is something to scroll. Supports dragging the
+            // thumb or clicking the track to jump directly.
+            if viewport.max-scroll > 0px: scrollbar := Rectangle {
+                property <length> track-height: max(0px, scroller.height - 4px);
+                property <length> thumb-height: min(
+                    max(0px, self.track-height - min(12px, self.track-height / 2)),
+                    max(40px, scroller.height * scroller.height / max(1px, scroller.content-height))
+                );
+                property <length> travel: max(1px, self.track-height - self.thumb-height);
+                property <length> thumb-y: 2px + self.travel * clamp(-scroller.content-y / max(0.001px, viewport.max-scroll), 0.0, 1.0);
+                property <bool> dragging: false;
+                property <length> drag-start-y: 0px;
+                property <length> drag-start-scroll: 0px;
+
+                x: parent.width - 8px;
+                y: 0px;
+                width: 8px;
+                height: parent.height;
+
+                track-area := TouchArea {
+                    changed pressed => {
+                        if !self.pressed {
+                            scrollbar.dragging = false;
+                        }
                     }
-                    if root.net-interfaces-open && root.net-interfaces.length > 0: VerticalLayout {
-                        padding-left: 1px;
-                        padding-right: 1px;
-                        padding-bottom: 2px;
-                        for iface in root.net-interfaces: Rectangle {
-                            height: 24px;
-                            Rectangle {
-                                y: 0;
-                                height: 1px;
-                                background: Theme.hair;
+                    pointer-event(event) => {
+                        if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                            if self.mouse-y < scrollbar.thumb-y
+                                || self.mouse-y > scrollbar.thumb-y + scrollbar.thumb-height
+                            {
+                                root.scroll-y = -clamp(
+                                    (self.mouse-y - 2px - scrollbar.thumb-height / 2) / scrollbar.travel,
+                                    0.0,
+                                    1.0
+                                ) * viewport.max-scroll;
                             }
-                            HorizontalLayout {
-                                padding-left: 10px;
-                                padding-right: 10px;
-                                spacing: 6px;
-                                Text {
-                                    horizontal-stretch: 1;
-                                    min-width: 0;
-                                    text: iface.name;
-                                    font-size: 10.5px;
-                                    font-weight: 600;
-                                    color: Theme.text;
-                                    vertical-alignment: center;
-                                    overflow: elide;
-                                }
-                                if iface.speed != "": VerticalLayout {
-                                    alignment: center;
-                                    Rectangle {
-                                        height: 14px;
-                                        border-radius: 4px;
-                                        background: Theme.track;
-                                        HorizontalLayout {
-                                            padding-left: 5px;
-                                            padding-right: 5px;
-                                            Text {
-                                                text: iface.speed;
-                                                font-family: Type.mono;
-                                                font-size: 9px;
-                                                color: Theme.muted;
-                                                vertical-alignment: center;
-                                            }
-                                        }
-                                    }
-                                }
-                                if iface.issue != "": VerticalLayout {
-                                    alignment: center;
-                                    Rectangle {
-                                        height: 14px;
-                                        border-radius: 4px;
-                                        background: Theme.warn.with-alpha(0.14);
-                                        HorizontalLayout {
-                                            padding-left: 5px;
-                                            padding-right: 5px;
-                                            Text {
-                                                text: iface.issue;
-                                                font-family: Type.mono;
-                                                font-size: 9px;
-                                                color: Theme.warn;
-                                                vertical-alignment: center;
-                                            }
-                                        }
-                                    }
-                                }
-                                Text {
-                                    width: 74px;
-                                    text: iface.down;
-                                    font-family: Type.mono;
-                                    font-size: 10px;
-                                    color: Theme.accent;
-                                    horizontal-alignment: right;
-                                    vertical-alignment: center;
-                                }
-                                Text {
-                                    width: 74px;
-                                    text: iface.up;
-                                    font-family: Type.mono;
-                                    font-size: 10px;
-                                    color: Theme.comparison;
-                                    horizontal-alignment: right;
-                                    vertical-alignment: center;
-                                }
-                            }
+                            scrollbar.drag-start-y = self.mouse-y;
+                            scrollbar.drag-start-scroll = root.scroll-y;
+                            scrollbar.dragging = true;
+                        } else if (event.kind == PointerEventKind.up && event.button == PointerEventButton.left)
+                            || event.kind == PointerEventKind.cancel
+                        {
+                            scrollbar.dragging = false;
+                        }
+                    }
+                    moved => {
+                        if scrollbar.dragging && self.pressed {
+                            root.scroll-y = clamp(
+                                scrollbar.drag-start-scroll
+                                    - ((self.mouse-y - scrollbar.drag-start-y) / scrollbar.travel) * viewport.max-scroll,
+                                -viewport.max-scroll,
+                                0px
+                            );
                         }
                     }
                 }
-                if root.battery-shown: Card {
-                    title: "BATTERY";
-                    glyph: Icons.battery;
-                    band: root.battery-band;
-                    value: root.battery-value;
-                    unit: "%";
-                    sub: root.battery-detail;
-                    bar: root.battery-share;
-                }
-                if root.services.length > 0: Services {
-                    rows: root.services;
-                    overall: root.services-overall;
-                    overall-label: root.services-label;
-                    open <=> root.services-open;
-                    toggled(v) => {
-                        Host.set-services-open(v);
-                    }
-                }
-                Processes {
-                    by-cpu: root.processes-by-cpu;
-                    by-gpu: root.processes-by-gpu;
-                    by-memory: root.processes-by-memory;
-                    gpu: root.processes-gpu;
-                    show-all <=> root.processes-all;
-                    toggled(v) => {
-                        Host.set-processes-all(v);
-                    }
+
+                Rectangle {
+                    property <bool> active: scrollbar.dragging || track-area.has-hover;
+                    x: self.active ? 1px : 2px;
+                    y: round(scrollbar.thumb-y / 1px) * 1px;
+                    width: self.active ? 6px : 4px;
+                    height: round(scrollbar.thumb-height / 1px) * 1px;
+                    border-radius: self.width / 2;
+                    background: scrollbar.dragging ? Theme.accent
+                        : track-area.has-hover ? Theme.muted : Theme.scroll-thumb;
                 }
             }
         }
 
-        // A slim scrollbar, shown only when there is something to scroll.
-        if scroller.content-height > scroller.height: Rectangle {
-            property <length> travel: scroller.height - self.height - 4px;
-            x: parent.width - 6px;
-            y: 2px + self.travel * (-scroller.content-y / (scroller.content-height - scroller.height));
-            width: 4px;
-            height: max(40px, scroller.height * scroller.height / scroller.content-height);
-            border-radius: 2px;
-            background: Theme.scroll-thumb;
+        // Floating hover tooltip below the title bar, clamped within window edges
+        // so hints never clip at narrow widths or while PAUSED.
+        if title-bar.hover-tip != "": Rectangle {
+            width: round(min(max(0px, parent.width - 16px), tip-label.preferred-width + 14px) / 1px) * 1px;
+            x: round(clamp(title-bar.hover-tip-x - self.width / 2, 8px, max(8px, parent.width - self.width - 8px)) / 1px) * 1px;
+            y: 34px;
+            height: 20px;
+            border-radius: 5px;
+            background: Theme.bar;
+            border-width: 1px;
+            border-color: #3a3a46;
+            clip: true;
+            tip-label := Text {
+                x: 7px;
+                width: max(0px, parent.width - 14px);
+                height: parent.height;
+                text: title-bar.hover-tip;
+                font-size: 10px;
+                font-weight: 500;
+                color: Theme.bar-text;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+
+        // Transient feedback pill for clipboard copy and quick actions.
+        if root.toast-text != "": Rectangle {
+            width: round(min(max(0px, parent.width - 24px), toast-row.preferred-width + 18px) / 1px) * 1px;
+            x: round((parent.width - self.width) / 2 / 1px) * 1px;
+            y: parent.height - self.height - 12px;
+            height: 24px;
+            border-radius: 12px;
+            background: Theme.bar;
+            border-width: 1px;
+            border-color: (root.toast-error ? #f87171 : #34d399).with-alpha(0.55);
+            clip: true;
+            toast-row := HorizontalLayout {
+                x: 9px;
+                width: max(0px, parent.width - 18px);
+                height: parent.height;
+                spacing: 6px;
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 6px;
+                        height: 6px;
+                        border-radius: 3px;
+                        background: root.toast-error ? #f87171 : #34d399;
+                    }
+                }
+                Text {
+                    horizontal-stretch: 1;
+                    min-width: 0;
+                    text: root.toast-text;
+                    font-size: 10px;
+                    font-weight: 500;
+                    color: Theme.bar-text;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
         }
     }
 }

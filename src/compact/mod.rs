@@ -11,11 +11,13 @@
 //! - ``ui/compact.slint`` is the layout.
 //! - ``view`` words the readings and keeps the sparklines' history.
 //! - ``spark`` draws the sparklines' outlines.
+//! - ``shortcuts`` maps keyboard shortcuts and scroll navigation.
 //! - ``host`` (Windows only) is the window it is shown in.
 //!
 //! Only Windows opens the window, but everything except ``host`` builds
 //! and is tested on every platform: the tests draw it into a picture.
 
+mod shortcuts;
 mod spark;
 mod view;
 

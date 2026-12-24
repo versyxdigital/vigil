@@ -30,7 +30,8 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    GetCapture, GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT,
+    TrackMouseEvent,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, HICON, HTBORDER,
@@ -38,8 +39,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     HTTOPRIGHT, IDC_ARROW, KillTimer, LoadCursorW, RegisterClassW, SIZE_MINIMIZED, SetTimer,
     WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN,
     WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_SETFOCUS, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
-    WNDCLASSW, WNDPROC,
+    WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFOCUS,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW, WNDPROC,
 };
 
 use super::bar::{self, Part};
@@ -68,6 +69,23 @@ const WHEEL_DELTA: f32 = 120.0;
 // The keys that change what others mean (winuser.h).
 const VK_CONTROL: i32 = 0x11;
 const VK_MENU: i32 = 0x12;
+/// Dedicated Apps / Context Menu key; left to ``DefWindowProcW`` so Windows
+/// synthesises ``WM_CONTEXTMENU`` just as it does for ``Shift+F10``.
+const VK_APPS: u32 = 0x5D;
+
+/// Bitmask bits tracking which mouse buttons currently hold capture on ``Shell``.
+const CAPTURE_LEFT: u8 = 1;
+const CAPTURE_RIGHT: u8 = 2;
+
+/// Layout-pixel geometry of a frameless window's top bar for ``WM_NCHITTEST``.
+#[derive(Clone, Copy, Debug)]
+pub struct BarHit {
+    pub height: f32,
+    pub caption_until: f32,
+    /// Optional horizontal span ``(start, end)`` inside the bar that stays
+    /// interactive (``HTCLIENT``) rather than dragging the window.
+    pub exclude: Option<(f32, f32)>,
+}
 
 /// What a kind of window is made with.
 pub struct Make<'a> {
@@ -93,8 +111,9 @@ pub struct Shell {
     minimized: Cell<bool>,
     /// Whether Windows has been asked to say when the pointer leaves.
     watching_pointer: Cell<bool>,
-    /// Whether this window holds mouse capture from an active left press.
-    captured: Cell<bool>,
+    /// Bitmask of mouse buttons (``CAPTURE_LEFT`` / ``CAPTURE_RIGHT``) holding
+    /// mouse capture on this window.
+    captured: Cell<u8>,
     /// The first half of a typed character that arrives in two (see
     /// ``keys::typed``).
     half_typed: Cell<Option<u16>>,
@@ -178,7 +197,7 @@ impl Shell {
             icons: unsafe { frame::set_icons(hwnd) },
             minimized: Cell::new(false),
             watching_pointer: Cell::new(false),
-            captured: Cell::new(false),
+            captured: Cell::new(0),
             half_typed: Cell::new(None),
         }
     }
@@ -206,6 +225,11 @@ impl Shell {
 
     pub fn minimized(&self) -> bool {
         self.minimized.get()
+    }
+
+    /// Whether this shell currently holds mouse capture for an in-flight press.
+    pub fn has_capture(&self) -> bool {
+        self.captured.get() != 0
     }
 
     /// Takes note of a ``WM_SIZE`` and says whether the window is showing
@@ -246,7 +270,7 @@ impl Shell {
     /// Tells Slint that an active mouse press was cancelled because Windows
     /// took mouse capture away (Alt+Tab, UAC, a popup or ``WM_CANCELMODE``).
     fn lose_capture(&self) {
-        if self.captured.replace(false) {
+        if self.captured.replace(0) != 0 {
             self.watching_pointer.set(false);
             self.send(WindowEvent::PointerExited);
         }
@@ -342,11 +366,11 @@ impl Shell {
     }
 
     /// Which part of the window is at a place on the screen (see
-    /// ``bar.rs``), as the answer ``WM_NCHITTEST`` wants. ``bar`` is the
-    /// layout's bar: its height, and how far from the left it is bare.
-    /// When ``fixed_height`` is true (HUD strip mode), the entire draggable
-    /// region acts as ``HTCAPTION`` without a top vertical resize handle.
-    fn part_at(&self, mut at: POINT, bar: (f32, f32), fixed_height: bool) -> u32 {
+    /// ``bar.rs``), as the answer ``WM_NCHITTEST`` wants. ``bar`` describes
+    /// the layout's bar geometry. When ``fixed_height`` is true (HUD strip
+    /// mode), the entire draggable region acts as ``HTCAPTION`` without a
+    /// top vertical resize handle.
+    fn part_at(&self, mut at: POINT, bar: BarHit, fixed_height: bool) -> u32 {
         let mut client = RECT::default();
         // SAFETY: queries of this thread's own window into valid
         // out-pointers.
@@ -356,14 +380,15 @@ impl Shell {
         }
         let scale = self.scale();
         let part = if fixed_height {
-            bar::hud_part_at(at.x as f32 / scale, bar.1)
+            bar::hud_part_at(at.x as f32 / scale, bar.caption_until)
         } else {
-            bar::part_at(
+            bar::part_at_excluding(
                 at.x as f32 / scale,
                 at.y as f32 / scale,
                 client.right as f32 / scale,
-                bar.0,
-                bar.1,
+                bar.height,
+                bar.caption_until,
+                bar.exclude,
             )
         };
         match part {
@@ -448,13 +473,19 @@ impl Shell {
         lparam: LPARAM,
         bar: (f32, f32),
     ) -> Option<LRESULT> {
+        let bar = BarHit {
+            height: bar.0,
+            caption_until: bar.1,
+            exclude: None,
+        };
         // SAFETY (caller): forwards identical window-procedure arguments.
         unsafe { self.handle_with_mode(msg, wparam, lparam, bar, false) }
     }
 
-    /// Variant of ``handle`` for fixed-height horizontal strips (HUD mode),
-    /// suppressing top/bottom vertical resize edges while keeping left/right
-    /// horizontal resizing intact.
+    /// Variant of ``handle`` for fixed-height horizontal strips (HUD mode)
+    /// or bars with interactive regions inside the caption area, suppressing
+    /// top/bottom vertical resize edges while keeping left/right horizontal
+    /// resizing intact in HUD mode.
     ///
     /// # Safety
     /// Call only from the window procedure of this shell's window, with
@@ -464,7 +495,7 @@ impl Shell {
         msg: u32,
         wparam: WPARAM,
         lparam: LPARAM,
-        bar: (f32, f32),
+        bar: BarHit,
         fixed_height: bool,
     ) -> Option<LRESULT> {
         let hwnd = self.hwnd;
@@ -511,29 +542,43 @@ impl Shell {
                         position: self.position(at.x, at.y),
                     });
                 }
-                WM_LBUTTONDOWN => {
-                    // Keeps the mouse while the button is down, so a
-                    // press that slides off the window is still let go
-                    // of.
-                    self.captured.set(true);
-                    SetCapture(hwnd);
+                WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
+                    // Keeps the mouse while a button is down, so a press that
+                    // slides off the window is still released cleanly.
+                    let (bit, button) = if msg == WM_LBUTTONDOWN {
+                        (CAPTURE_LEFT, PointerEventButton::Left)
+                    } else {
+                        (CAPTURE_RIGHT, PointerEventButton::Right)
+                    };
+                    let prev = self.captured.get();
+                    self.captured.set(prev | bit);
+                    if prev == 0 {
+                        SetCapture(hwnd);
+                    }
                     let at = point(lparam);
                     self.send(WindowEvent::PointerPressed {
                         position: self.position(at.x, at.y),
-                        button: PointerEventButton::Left,
+                        button,
                     });
                 }
-                WM_LBUTTONUP => {
+                WM_LBUTTONUP | WM_RBUTTONUP => {
                     // Clear before ``ReleaseCapture`` so the synchronous
                     // ``WM_CAPTURECHANGED`` it sends doesn't emit a
                     // spurious ``PointerExited`` while still hovering.
-                    let was_captured = self.captured.replace(false);
+                    let (bit, button) = if msg == WM_LBUTTONUP {
+                        (CAPTURE_LEFT, PointerEventButton::Left)
+                    } else {
+                        (CAPTURE_RIGHT, PointerEventButton::Right)
+                    };
+                    let prev = self.captured.get();
+                    let next = prev & !bit;
+                    self.captured.set(next);
                     let at = point(lparam);
                     self.send(WindowEvent::PointerReleased {
                         position: self.position(at.x, at.y),
-                        button: PointerEventButton::Left,
+                        button,
                     });
-                    if was_captured {
+                    if prev != 0 && next == 0 && GetCapture() == hwnd {
                         ReleaseCapture();
                     }
                 }
@@ -543,7 +588,7 @@ impl Shell {
                     }
                 }
                 WM_CANCELMODE => {
-                    if self.captured.get() {
+                    if self.captured.get() != 0 {
                         ReleaseCapture();
                         // In case Windows had already revoked capture
                         // without delivering ``WM_CAPTURECHANGED``.
@@ -570,15 +615,15 @@ impl Shell {
                     // Bit 30 says the key was already down: it is held
                     // and repeating.
                     self.key(wparam as u32, true, lparam & (1 << 30) != 0);
-                    // Alt with a key is also Windows' own (Alt+F4, the
-                    // window menu), so those go on to it.
-                    if msg == WM_SYSKEYDOWN {
+                    // Alt with a key (Alt+F4, the window menu) and the Apps
+                    // key (``WM_CONTEXTMENU``) also belong to Windows.
+                    if msg == WM_SYSKEYDOWN || wparam as u32 == VK_APPS {
                         return None;
                     }
                 }
                 WM_KEYUP | WM_SYSKEYUP => {
                     self.key(wparam as u32, false, false);
-                    if msg == WM_SYSKEYUP {
+                    if msg == WM_SYSKEYUP || wparam as u32 == VK_APPS {
                         return None;
                     }
                 }
@@ -729,7 +774,7 @@ mod tests {
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         DefWindowProcW, SendMessageW, WM_CANCELMODE, WM_CAPTURECHANGED, WM_LBUTTONDOWN,
-        WM_LBUTTONUP, WM_MOUSEMOVE, WS_OVERLAPPEDWINDOW,
+        WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP, WS_OVERLAPPEDWINDOW,
     };
 
     use super::{Make, Shell, lparam, point};
@@ -798,9 +843,9 @@ mod tests {
         unsafe {
             SendMessageW(hwnd, WM_MOUSEMOVE, 0, button);
             SendMessageW(hwnd, WM_LBUTTONDOWN, 1, button);
-            assert!(shell.captured.get());
+            assert!(shell.has_capture());
             SendMessageW(hwnd, WM_CAPTURECHANGED, 0, 0);
-            assert!(!shell.captured.get());
+            assert!(!shell.has_capture());
             SendMessageW(hwnd, WM_LBUTTONUP, 0, button);
         }
         assert_eq!(clicks.get(), 0, "capture loss should cancel the click");
@@ -809,12 +854,33 @@ mod tests {
         unsafe {
             SendMessageW(hwnd, WM_MOUSEMOVE, 0, button);
             SendMessageW(hwnd, WM_LBUTTONDOWN, 1, button);
-            assert!(shell.captured.get());
+            assert!(shell.has_capture());
             SendMessageW(hwnd, WM_CANCELMODE, 0, 0);
-            assert!(!shell.captured.get());
+            assert!(!shell.has_capture());
             SendMessageW(hwnd, WM_LBUTTONUP, 0, button);
         }
         assert_eq!(clicks.get(), 0, "WM_CANCELMODE should cancel the click");
+
+        // Right-button capture tracks independently and clears on release.
+        unsafe {
+            SendMessageW(hwnd, WM_RBUTTONDOWN, 2, button);
+            assert!(shell.has_capture());
+            SendMessageW(hwnd, WM_RBUTTONUP, 0, button);
+        }
+        assert!(!shell.has_capture());
+
+        // Chorded left + right presses keep capture active until both buttons release.
+        unsafe {
+            SendMessageW(hwnd, WM_LBUTTONDOWN, 1, button);
+            SendMessageW(hwnd, WM_RBUTTONDOWN, 3, button);
+            assert!(shell.has_capture());
+            SendMessageW(hwnd, WM_LBUTTONUP, 2, button);
+            assert!(shell.has_capture());
+            SendMessageW(hwnd, WM_RBUTTONUP, 0, button);
+        }
+        assert!(!shell.has_capture());
+        // Reset click count from the chorded left press before checking single click.
+        let before_single = clicks.get();
 
         // A normal press and release still clicks once.
         unsafe {
@@ -822,8 +888,8 @@ mod tests {
             SendMessageW(hwnd, WM_LBUTTONDOWN, 1, button);
             SendMessageW(hwnd, WM_LBUTTONUP, 0, button);
         }
-        assert!(!shell.captured.get());
-        assert_eq!(clicks.get(), 1);
+        assert!(!shell.has_capture());
+        assert_eq!(clicks.get(), before_single + 1);
 
         TEST_SHELL.set(None);
         shell.destroy();
