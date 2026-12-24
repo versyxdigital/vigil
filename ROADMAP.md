@@ -2,7 +2,7 @@
 
 This document tracks prioritised features, compact desktop ergonomics, HUD strip
 upgrades, telemetry parity, and platform improvements for **Vigil** (current
-release: **v1.6.0**).
+release: **v1.7.0**).
 
 > **For contributors & AI coding agents:** Consult this roadmap before planning
 > or scoping new feature work, work through prioritised milestones in order
@@ -83,24 +83,24 @@ Vigil ships as one self-contained Rust binary organised across three surfaces:
 
 ---
 
-## 6. Everyday Compact Ergonomics & Context Controls *(In Progress on `develop`)*
+## 6. Everyday Compact Ergonomics & Context Controls *(Shipped in v1.7.0)*
 
-- `[~]` **Hover Tooltips & Native Right-Click Context Menus**
+- `[x]` **Hover Tooltips & Native Right-Click Context Menus** *(v1.7.0)*
   - **Target layers:** `native-desktop`
-  - **Scope:** Add lightweight hover tooltips (or a title-bar hint) for every icon-only button in `TitleBar` and `HudBar`, plus a native Win32 `TrackPopupMenu` right-click context menu on both the compact title bar and the HUD strip for immediate access to Pin, HUD mode, Click-through, HUD segment toggles, Pause/Live, Copy Diagnostics, Full Dashboard, and Settings.
-- `[~]` **Keyboard Shortcuts, Keyboard Scrolling & Draggable Scrollbar**
+  - **Scope:** Added pure reactive, pixel-snapped hover tooltips for every icon-only control in `TitleBar` and `HudBar` (plus an amber paused dot and border cue in `HudBar`), and a native Win32 `TrackPopupMenu` right-click/keyboard (`Shift+F10` / `VK_APPS`) context menu for Pin, HUD mode, Click-through HUD, HUD segment toggles, Pause/Live, Recheck services, Dark theme, Copy diagnostics, Full dashboard, Open in browser, Settings, and Hide to tray.
+- `[x]` **Keyboard Shortcuts, Keyboard Scrolling & Draggable Scrollbar** *(v1.7.0)*
   - **Target layers:** `native-desktop`
-  - **Scope:** Add native keyboard navigation and shortcuts to the compact Slint window (`Esc` hide to tray, `Space` pause/resume, `P` pin, `H` HUD toggle, `T` theme, `F` full dashboard, `Ctrl+,` Settings, `R` recheck services, `Up`/`Down`/`PageUp`/`PageDown`/`Home`/`End` scroll) alongside an interactive, draggable scrollbar thumb.
-- `[~]` **Persisted Process Sort & Safe Row Drill-Down Actions**
+  - **Scope:** Added platform-neutral keyboard shortcut and scroll-key mapping (`src/compact/shortcuts.rs`) for `Esc`, `Space`, `P`, `H`, `T`, `F`, `Ctrl+,`, `Ctrl+Shift+C`, `R`, `Up`/`Down`/`PageUp`/`PageDown`/`Home`/`End`, paired with an interactive draggable and track-clickable scrollbar thumb in the 8 px right page margin with automatic clamping on layout changes.
+- `[x]` **Persisted Process Sort & Safe Row Drill-Down Actions** *(v1.7.0)*
   - **Target layers:** `collector-core`, `native-desktop`
-  - **Scope:** Persist the Top Processes sort column (`CPU` / `GPU` / `MEMORY`) in `window.json`, allow expanding/inspecting a process row for PID, username, and grouped instance details, and add a safe right-click action menu (*Copy Name / PID*, *Open File Location* in Explorer, *Open Task Manager*).
-- `[~]` **Compact Server Status Indicator & One-Click Diagnostics Copy**
+  - **Scope:** Persisted Top Processes sort order (`process_sort`) in `window.json`, added in-place process row updates with expandable PID, username, grouped `member_pids`, and inline **Copy / Locate / Task Mgr** pills, plus a strictly read-only Win32 row right-click menu (*Copy name*, *Copy PID*, *Copy name & PID*, *Open file location* via Shell PIDLs, and *Open Task Manager*).
+- `[x]` **Compact Server Status Indicator & One-Click Diagnostics Copy** *(v1.7.0)*
   - **Target layers:** `collector-core`, `native-desktop`
-  - **Scope:** Add a quiet serving / stopped / error status dot (showing connected WebSocket count on hover and linking to browser or Settings) in the compact chrome, plus one-click privacy-safe Markdown diagnostics copy directly from the compact window via context menu or shortcut (reusing `src/diagnostics.rs`).
+  - **Scope:** Added a quiet serving / stopped / error status dot beside the Vigil mark in `TitleBar` showing the listen address and live connected WebSocket count on hover (clicking opens the browser when serving or Settings otherwise), plus one-click privacy-safe Markdown diagnostics copy (`Ctrl+Shift+C` or context menu) with auto-clearing transient toast pills.
 
 ---
 
-## 7. Floating HUD Strip & Overlay Polish *(Planned)*
+## 7. Floating HUD Strip & Overlay Polish *(Next Up)*
 
 - `[ ]` **Hide HUD from Taskbar & `Alt+Tab` (`WS_EX_TOOLWINDOW`)**
   - **Target layers:** `collector-core`, `native-desktop`
