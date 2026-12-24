@@ -97,23 +97,37 @@ export global Form {
     callback set-live(bool);
     // Horizontal HUD strip options (persisted in window.json).
     in property <bool> hud-click-through;
+    in property <bool> hud-hide-taskbar;
+    in property <int> hud-opacity: 100;
+    in property <bool> hud-hover-brighten;
     in property <bool> hud-show-temps: true;
+    in property <bool> hud-show-vram;
     in property <bool> hud-show-net: true;
     in property <bool> hud-show-disk;
+    in property <bool> hud-show-battery;
     callback set-hud-click-through(bool);
+    callback set-hud-hide-taskbar(bool);
+    callback preview-hud-opacity(int);
+    callback set-hud-opacity(int);
+    callback set-hud-hover-brighten(bool);
     callback set-hud-show-temps(bool);
+    callback set-hud-show-vram(bool);
     callback set-hud-show-net(bool);
     callback set-hud-show-disk(bool);
+    callback set-hud-show-battery(bool);
 
     // Desktop & tray preferences (Windows).
     in property <bool> start-with-windows;
     in property <bool> tray-meter;
     in property <string> hotkey;
     in property <bool> hotkey-registered: true;
+    in property <string> click-through-hotkey;
+    in property <bool> click-through-hotkey-registered: true;
     in property <Note> desktop-note;
     callback set-start-with-windows(bool);
     callback set-tray-meter(bool);
     callback set-hotkey(string);
+    callback set-click-through-hotkey(string);
 
     // Logs.
     in property <bool> logging;
@@ -1040,6 +1054,118 @@ component LimitsPanel inherits Panel {
     }
 }
 
+// Continuous 60%..100% opacity slider for the horizontal HUD strip.
+// Live-previews while dragging and commits once on release, cancel, or OS
+// capture loss (via `changed pressed`).
+component OpacitySlider inherits Rectangle {
+    in property <int> value: 100;
+    in property <bool> enabled: true;
+    callback previewed(int);
+    callback committed(int);
+
+    property <bool> dragging: false;
+    property <int> draft: 100;
+    property <int> shown: self.dragging ? self.draft : clamp(self.value, 60, 100);
+    property <float> ratio: clamp((self.shown - 60) / 40.0, 0.0, 1.0);
+
+    function value-at(x: length, width: length) -> int {
+        let usable = max(1px, width - 12px);
+        let t = clamp((x - 6px) / usable, 0.0, 1.0);
+        return clamp(round(60 + t * 40), 60, 100);
+    }
+
+    function finish-drag() {
+        if root.dragging {
+            let final = clamp(root.draft, 60, 100);
+            root.dragging = false;
+            root.committed(final);
+        }
+    }
+
+    height: 22px;
+
+    HorizontalLayout {
+        spacing: 10px;
+        Rectangle {
+            horizontal-stretch: 1;
+            height: 22px;
+
+            area := TouchArea {
+                enabled: root.enabled;
+                changed pressed => {
+                    if !self.pressed && root.dragging {
+                        root.finish-drag();
+                    }
+                }
+                pointer-event(event) => {
+                    if !root.enabled {
+                        return;
+                    }
+                    if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                        let v = root.value-at(self.mouse-x, self.width);
+                        root.draft = v;
+                        root.dragging = true;
+                        root.previewed(v);
+                    } else if (event.kind == PointerEventKind.up && event.button == PointerEventButton.left)
+                        || event.kind == PointerEventKind.cancel
+                    {
+                        root.finish-drag();
+                    }
+                }
+                moved => {
+                    if root.dragging && self.pressed {
+                        let v = root.value-at(self.mouse-x, self.width);
+                        if v != root.draft {
+                            root.draft = v;
+                            root.previewed(v);
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                x: 6px;
+                y: 9px;
+                width: max(0px, parent.width - 12px);
+                height: 4px;
+                border-radius: 2px;
+                background: Theme.track;
+                clip: true;
+
+                Rectangle {
+                    x: 0;
+                    y: 0;
+                    width: parent.width * root.ratio;
+                    height: parent.height;
+                    border-radius: 2px;
+                    background: Theme.primary.with-alpha(root.enabled ? 1 : 0.45);
+                }
+            }
+
+            Rectangle {
+                property <length> travel: max(0px, parent.width - 12px);
+                x: round((self.travel * root.ratio) / 1px) * 1px;
+                y: 5px;
+                width: 12px;
+                height: 12px;
+                border-radius: 6px;
+                background: #f4f4f5;
+                border-width: root.dragging || area.has-hover ? 2px : 1.5px;
+                border-color: root.dragging || area.has-hover ? Theme.accent : Theme.primary;
+            }
+        }
+        Text {
+            width: 36px;
+            text: root.shown + "%";
+            font-family: Type.mono-semibold;
+            font-size: 10.5px;
+            color: Theme.text;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+        }
+    }
+}
+
 // Whether the compact window follows the readings as they are taken:
 // the switch that used to be in its bar.
 component LivePanel inherits Panel {
@@ -1064,7 +1190,7 @@ component LivePanel inherits Panel {
     }
     Rule { }
     VerticalLayout {
-        spacing: 6px;
+        spacing: 7px;
         Label {
             text: "HUD STRIP";
         }
@@ -1079,12 +1205,23 @@ component LivePanel inherits Panel {
                 }
             }
             Toggle {
+                label: "GPU VRAM";
+                on: Form.hud-show-vram;
+                toggled => {
+                    Form.set-hud-show-vram(!Form.hud-show-vram);
+                }
+            }
+            Toggle {
                 label: "Network";
                 on: Form.hud-show-net;
                 toggled => {
                     Form.set-hud-show-net(!Form.hud-show-net);
                 }
             }
+        }
+        HorizontalLayout {
+            alignment: start;
+            spacing: 12px;
             Toggle {
                 label: "Disk I/O";
                 on: Form.hud-show-disk;
@@ -1092,37 +1229,93 @@ component LivePanel inherits Panel {
                     Form.set-hud-show-disk(!Form.hud-show-disk);
                 }
             }
-        }
-        HorizontalLayout {
-            alignment: start;
             Toggle {
-                label: "Click-through HUD";
-                on: Form.hud-click-through;
+                label: "Battery";
+                on: Form.hud-show-battery;
                 toggled => {
-                    Form.set-hud-click-through(!Form.hud-click-through);
+                    Form.set-hud-show-battery(!Form.hud-show-battery);
                 }
             }
         }
-        Help {
-            text: "In HUD mode, clicks pass through the strip. Toggle off here or from the tray menu.";
+        Rule { }
+        VerticalLayout {
+            spacing: 4px;
+            HorizontalLayout {
+                alignment: start;
+                Toggle {
+                    label: "Hide from taskbar & Alt+Tab";
+                    on: Form.hud-hide-taskbar;
+                    toggled => {
+                        Form.set-hud-hide-taskbar(!Form.hud-hide-taskbar);
+                    }
+                }
+            }
+            Help {
+                text: "Keep the HUD strip off the taskbar and Alt+Tab while staying visible across virtual desktops.";
+            }
+        }
+        VerticalLayout {
+            spacing: 4px;
+            HorizontalLayout {
+                alignment: start;
+                Toggle {
+                    label: "Click-through HUD";
+                    on: Form.hud-click-through;
+                    toggled => {
+                        Form.set-hud-click-through(!Form.hud-click-through);
+                    }
+                }
+            }
+            Help {
+                text: "Clicks pass through the strip in HUD mode. Hold Ctrl+Shift over it to interact, or toggle via hotkey or tray.";
+            }
+        }
+        VerticalLayout {
+            spacing: 4px;
+            Label {
+                text: "HUD OPACITY";
+            }
+            OpacitySlider {
+                value: Form.hud-opacity;
+                previewed(v) => {
+                    Form.preview-hud-opacity(v);
+                }
+                committed(v) => {
+                    Form.set-hud-opacity(v);
+                }
+            }
+            HorizontalLayout {
+                alignment: start;
+                Toggle {
+                    label: "Brighten on hover";
+                    on: Form.hud-hover-brighten;
+                    toggled => {
+                        Form.set-hud-hover-brighten(!Form.hud-hover-brighten);
+                    }
+                }
+            }
+            Help {
+                text: "Temporarily raise the HUD strip to 100% opacity while the pointer is over it.";
+            }
         }
     }
+}
+
+struct HotkeyOption {
+    label: string,
+    value: string,
 }
 
 component HotkeyPicker inherits Rectangle {
     in property <string> current;
     in property <bool> registered: true;
+    in property <[HotkeyOption]> options;
     callback picked(string);
     height: 22px;
     HorizontalLayout {
         alignment: start;
         spacing: 2px;
-        for opt in [
-            { label: "Off", value: "" },
-            { label: "Ctrl+Shift+V", value: "Ctrl+Shift+V" },
-            { label: "Ctrl+Alt+V", value: "Ctrl+Alt+V" },
-            { label: "Alt+Shift+V", value: "Alt+Shift+V" },
-        ]: choice := Rectangle {
+        for opt in root.options: choice := Rectangle {
             property <bool> active: root.current == opt.value && (opt.value == "" || root.registered);
             border-radius: 4px;
             background: self.active ? Theme.accent-muted
@@ -1156,6 +1349,11 @@ component DesktopPanel inherits Panel {
         && Form.hotkey != "Ctrl+Alt+V"
         && Form.hotkey != "Alt+Shift+V";
     property <bool> registration-failed: Form.hotkey != "" && !Form.hotkey-registered;
+    property <bool> is-custom-ct-hotkey: Form.click-through-hotkey != ""
+        && Form.click-through-hotkey != "Ctrl+Shift+X"
+        && Form.click-through-hotkey != "Ctrl+Alt+X"
+        && Form.click-through-hotkey != "Alt+Shift+X";
+    property <bool> ct-registration-failed: Form.click-through-hotkey != "" && !Form.click-through-hotkey-registered;
 
     title: "DESKTOP & TRAY";
     glyph: Icons.desktop;
@@ -1197,23 +1395,57 @@ component DesktopPanel inherits Panel {
     VerticalLayout {
         spacing: 5px;
         Label {
-            text: "GLOBAL HOTKEY";
+            text: "SHOW / HIDE WINDOW";
         }
         HotkeyPicker {
             current: Form.hotkey;
             registered: Form.hotkey-registered;
+            options: [
+                { label: "Off", value: "" },
+                { label: "Ctrl+Shift+V", value: "Ctrl+Shift+V" },
+                { label: "Ctrl+Alt+V", value: "Ctrl+Alt+V" },
+                { label: "Alt+Shift+V", value: "Alt+Shift+V" },
+            ];
             picked(chord) => {
                 Form.set-hotkey(chord);
             }
         }
-        NoteLine {
-            note: Form.desktop-note;
-            hint: root.registration-failed
+        Help {
+            text: root.registration-failed
                 ? Form.hotkey + " is unavailable — pick a preset to retry or choose another."
                 : root.is-custom-hotkey
                     ? "Active custom shortcut: " + Form.hotkey + "."
                     : "Toggle the Vigil window from any app.";
-            hint-is-problem: root.registration-failed;
+            color: root.registration-failed ? Theme.crit : Theme.muted;
+        }
+    }
+    Rule { }
+    VerticalLayout {
+        spacing: 5px;
+        Label {
+            text: "TOGGLE CLICK-THROUGH HUD";
+        }
+        HotkeyPicker {
+            current: Form.click-through-hotkey;
+            registered: Form.click-through-hotkey-registered;
+            options: [
+                { label: "Off", value: "" },
+                { label: "Ctrl+Shift+X", value: "Ctrl+Shift+X" },
+                { label: "Ctrl+Alt+X", value: "Ctrl+Alt+X" },
+                { label: "Alt+Shift+X", value: "Alt+Shift+X" },
+            ];
+            picked(chord) => {
+                Form.set-click-through-hotkey(chord);
+            }
+        }
+        NoteLine {
+            note: Form.desktop-note;
+            hint: root.ct-registration-failed
+                ? Form.click-through-hotkey + " is unavailable — pick a preset to retry or choose another."
+                : root.is-custom-ct-hotkey
+                    ? "Active custom shortcut: " + Form.click-through-hotkey + "."
+                    : "Switch HUD click-through on or off from any app.";
+            hint-is-problem: root.ct-registration-failed;
         }
     }
 }

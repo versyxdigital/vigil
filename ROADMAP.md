@@ -100,20 +100,20 @@ Vigil ships as one self-contained Rust binary organised across three surfaces:
 
 ---
 
-## 7. Floating HUD Strip & Overlay Polish *(Next Up)*
+## 7. Floating HUD Strip & Overlay Polish *(In Progress on `develop`)*
 
-- `[ ]` **Hide HUD from Taskbar & `Alt+Tab` (`WS_EX_TOOLWINDOW`)**
+- `[~]` **Hide HUD from Taskbar & `Alt+Tab` (`WS_EX_TOOLWINDOW`)**
   - **Target layers:** `collector-core`, `native-desktop`
-  - **Scope:** Add an opt-in *"Hide HUD from taskbar & Alt+Tab"* preference persisted in `window.json` applying `WS_EX_TOOLWINDOW` (and optional virtual-desktop stickiness on Windows 10/11) so a pinned HUD strip behaves as a clean floating overlay without cluttering the taskbar or window switcher.
-- `[ ]` **Configurable HUD Opacity & Quick Click-Through Override**
+  - **Scope:** Added opt-in *"Hide from taskbar & Alt+Tab"* (`hud_hide_taskbar`) persisted in `window.json`, applying `WS_EX_TOOLWINDOW` (and clearing `WS_EX_APPWINDOW`) strictly in HUD mode with a single hidden swap on mode changes so a pinned HUD strip stays off the taskbar and `Alt+Tab` while remaining visible across Windows 10/11 virtual desktops.
+- `[~]` **Configurable HUD Opacity & Quick Click-Through Override**
   - **Target layers:** `collector-core`, `native-desktop`
-  - **Scope:** Replace fixed 88% translucency with a configurable HUD opacity control (60%–100%, with optional hover-to-brighten when interactive) and a dedicated global hotkey or modifier override to toggle or momentarily bypass click-through without visiting the tray menu.
-- `[ ]` **Magnetic Monitor-Edge & Corner Snapping**
+  - **Scope:** Replaced fixed 88% translucency with a continuous `60%–100%` HUD opacity slider in Settings (live-previewed on drag) and preset menu (`hud_opacity`), optional hover-to-brighten (`hud_hover_brighten`) across both `HTCAPTION` and `HTCLIENT`, a zero-hook momentary `Ctrl+Shift` hover override (latching through drags, capture and popup menus), and a dedicated global hotkey (`click_through_hotkey`) to toggle click-through from any app.
+- `[~]` **Magnetic Monitor-Edge & Corner Snapping**
   - **Target layers:** `native-desktop`
-  - **Scope:** Handle `WM_MOVING` in `frame.rs` so the HUD strip and compact window gently snap to any monitor’s work-area edges and corners during drag, paired with quick *"Snap Top-Right / Top-Center / Bottom-Right"* actions in the HUD context menu.
-- `[ ]` **Expanded HUD Segments & Peripheral Micro-Bars**
+  - **Scope:** Added pure cross-platform snapping geometry (`src/native/snap.rs`) wired into `WM_MOVING` in `frame.rs` using `DWMWA_EXTENDED_FRAME_BOUNDS` visible insets so both the HUD strip and compact window gently snap flush to any monitor's work-area edges, corners, and top/bottom horizontal centre during drag (bypassed when holding `Shift` alone), paired with six quick *Snap to* (`Top-Left` through `Bottom-Right`) actions in the HUD context menu.
+- `[~]` **Expanded HUD Segments & Peripheral Micro-Bars**
   - **Target layers:** `collector-core`, `native-desktop`
-  - **Scope:** Add optional **Battery %**, **GPU VRAM**, and an auto-hiding **Alert / Degraded Service dot** to the 36 px HUD strip, plus subtle 2 px coloured utilisation underline bars beneath CPU, GPU, and RAM for peripheral-vision spike detection at zero extra width.
+  - **Scope:** Added optional **GPU VRAM** (`hud_show_vram`) and **Battery %** with charging bolt glyph (`hud_show_battery`), an auto-hiding clickable **Alert / Degraded Service dot** fed live by `AlertEngine` and `ProbeRunner::subscribe_revision()` (`WM_PROBES_REV`), and subtle 2 px coloured utilisation underline bars (`HudMetric`) beneath CPU, GPU, and RAM at zero extra horizontal width.
 
 ---
 

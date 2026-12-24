@@ -968,11 +968,59 @@ impl ProcessSort {
     }
 }
 
+/// Supported bounds and default for configurable horizontal HUD strip opacity
+/// (in percent). Hand-edited ``window.json`` values outside this range are
+/// clamped on load and save so the overlay never becomes invisible.
+#[allow(dead_code)]
+pub const HUD_OPACITY_MIN: u8 = 60;
+#[allow(dead_code)]
+pub const HUD_OPACITY_MAX: u8 = 100;
+#[allow(dead_code)]
+pub const DEFAULT_HUD_OPACITY: u8 = 100;
+
+/// Brings a HUD opacity percentage safely inside ``60..=100``.
+#[allow(dead_code)]
+pub fn clamp_hud_opacity(raw: u8) -> u8 {
+    raw.clamp(HUD_OPACITY_MIN, HUD_OPACITY_MAX)
+}
+
+/// Overlay behaviour and visible segment toggles for the horizontal HUD strip,
+/// exchanged as a single unit between the compact window, Settings, and tray.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub struct HudPrefs {
+    pub click_through: bool,
+    pub hide_taskbar: bool,
+    pub opacity: u8,
+    pub hover_brighten: bool,
+    pub show_temps: bool,
+    pub show_vram: bool,
+    pub show_net: bool,
+    pub show_disk: bool,
+    pub show_battery: bool,
+}
+
+impl Default for HudPrefs {
+    fn default() -> Self {
+        Self {
+            click_through: false,
+            hide_taskbar: false,
+            opacity: DEFAULT_HUD_OPACITY,
+            hover_brighten: false,
+            show_temps: true,
+            show_vram: false,
+            show_net: true,
+            show_disk: false,
+            show_battery: false,
+        }
+    }
+}
+
 /// How the compact window was left: its theme, whether it was following the
 /// readings live, whether it stays above other windows, whether it is
-/// collapsed to the horizontal HUD strip, whether its expandable panels
-/// (CPU cores, network interfaces, Services, and Top Processes) were open,
-/// and which column Top Processes is sorted by.
+/// collapsed to the horizontal HUD strip, its HUD overlay and segment options,
+/// whether its expandable panels (CPU cores, network interfaces, Services, and
+/// Top Processes) were open, and which column Top Processes is sorted by.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(dead_code)]
 pub struct WindowLook {
@@ -981,9 +1029,14 @@ pub struct WindowLook {
     pub always_on_top: bool,
     pub hud: bool,
     pub hud_click_through: bool,
+    pub hud_hide_taskbar: bool,
+    pub hud_opacity: u8,
+    pub hud_hover_brighten: bool,
     pub hud_show_temps: bool,
+    pub hud_show_vram: bool,
     pub hud_show_net: bool,
     pub hud_show_disk: bool,
+    pub hud_show_battery: bool,
     pub cpu_cores_open: bool,
     pub net_interfaces_open: bool,
     pub services_open: bool,
@@ -993,20 +1046,58 @@ pub struct WindowLook {
 
 impl Default for WindowLook {
     fn default() -> Self {
+        let hud = HudPrefs::default();
         Self {
             dark: true,
             live: true,
             always_on_top: false,
             hud: false,
-            hud_click_through: false,
-            hud_show_temps: true,
-            hud_show_net: true,
-            hud_show_disk: false,
+            hud_click_through: hud.click_through,
+            hud_hide_taskbar: hud.hide_taskbar,
+            hud_opacity: hud.opacity,
+            hud_hover_brighten: hud.hover_brighten,
+            hud_show_temps: hud.show_temps,
+            hud_show_vram: hud.show_vram,
+            hud_show_net: hud.show_net,
+            hud_show_disk: hud.show_disk,
+            hud_show_battery: hud.show_battery,
             cpu_cores_open: false,
             net_interfaces_open: false,
             services_open: false,
             processes_all: false,
             process_sort: ProcessSort::Cpu,
+        }
+    }
+}
+
+#[allow(dead_code)]
+impl WindowLook {
+    pub fn hud_prefs(&self) -> HudPrefs {
+        HudPrefs {
+            click_through: self.hud_click_through,
+            hide_taskbar: self.hud_hide_taskbar,
+            opacity: clamp_hud_opacity(self.hud_opacity),
+            hover_brighten: self.hud_hover_brighten,
+            show_temps: self.hud_show_temps,
+            show_vram: self.hud_show_vram,
+            show_net: self.hud_show_net,
+            show_disk: self.hud_show_disk,
+            show_battery: self.hud_show_battery,
+        }
+    }
+
+    pub fn with_hud_prefs(self, prefs: HudPrefs) -> Self {
+        Self {
+            hud_click_through: prefs.click_through,
+            hud_hide_taskbar: prefs.hide_taskbar,
+            hud_opacity: clamp_hud_opacity(prefs.opacity),
+            hud_hover_brighten: prefs.hover_brighten,
+            hud_show_temps: prefs.show_temps,
+            hud_show_vram: prefs.show_vram,
+            hud_show_net: prefs.show_net,
+            hud_show_disk: prefs.show_disk,
+            hud_show_battery: prefs.show_battery,
+            ..self
         }
     }
 }
@@ -1017,6 +1108,7 @@ impl Default for WindowLook {
 pub struct DesktopPrefs {
     pub tray_meter: bool,
     pub hotkey: String,
+    pub click_through_hotkey: String,
 }
 
 /// Update preferences persisted alongside window state in ``window.json``
@@ -1086,11 +1178,27 @@ struct WindowState {
     #[serde(default, skip_serializing_if = "is_false")]
     hud_click_through: bool,
     #[serde(default, skip_serializing_if = "is_false")]
+    hud_hide_taskbar: bool,
+    /// Configured HUD opacity in percent (``60..=100``); omitted when at the
+    /// default ``100`` so untouched ``window.json`` files stay compact.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_hud_opacity"
+    )]
+    hud_opacity: Option<u8>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    hud_hover_brighten: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
     hud_hide_temps: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    hud_show_vram: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     hud_hide_net: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     hud_show_disk: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    hud_show_battery: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     cpu_cores_open: bool,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -1105,6 +1213,8 @@ struct WindowState {
     tray_meter: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     hotkey: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    click_through_hotkey: String,
     /// Vigil checks for updates on launch unless turned off.
     #[serde(default, skip_serializing_if = "is_false")]
     no_update_check: bool,
@@ -1115,6 +1225,17 @@ struct WindowState {
 
 fn is_false(value: &bool) -> bool {
     !*value
+}
+
+/// Deserialises ``hud_opacity`` leniently so a hand-edited negative or
+/// oversized integer clamps cleanly inside ``60..=100`` instead of discarding
+/// the entire ``window.json`` file.
+fn deserialize_hud_opacity<'de, D>(deserializer: D) -> Result<Option<u8>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<i64>::deserialize(deserializer)?;
+    Ok(raw.map(|v| clamp_hud_opacity(v.clamp(0, 255) as u8)))
 }
 
 /// What ``window.json`` holds, or nothing remembered if it is missing or
@@ -1188,16 +1309,28 @@ pub fn remember_window_place(kind: WindowKind, place: WindowPlace) {
 /// How the compact window was left.
 #[allow(dead_code)]
 pub fn window_look() -> WindowLook {
-    let state = window_state();
+    window_look_from(&window_state())
+}
+
+#[allow(dead_code)]
+fn window_look_from(state: &WindowState) -> WindowLook {
     WindowLook {
         dark: !state.light,
         live: !state.paused,
         always_on_top: state.always_on_top,
         hud: state.hud_mode,
         hud_click_through: state.hud_click_through,
+        hud_hide_taskbar: state.hud_hide_taskbar,
+        hud_opacity: state
+            .hud_opacity
+            .map(clamp_hud_opacity)
+            .unwrap_or(DEFAULT_HUD_OPACITY),
+        hud_hover_brighten: state.hud_hover_brighten,
         hud_show_temps: !state.hud_hide_temps,
+        hud_show_vram: state.hud_show_vram,
         hud_show_net: !state.hud_hide_net,
         hud_show_disk: state.hud_show_disk,
+        hud_show_battery: state.hud_show_battery,
         cpu_cores_open: state.cpu_cores_open,
         net_interfaces_open: state.net_interfaces_open,
         services_open: state.services_open,
@@ -1206,20 +1339,26 @@ pub fn window_look() -> WindowLook {
     }
 }
 
-/// Remembers the theme, live state, always-on-top pin, HUD mode, compact
-/// panel expansion state, and Top Processes sort order.
+/// Applies ``look`` onto ``state``, returning whether any persisted field
+/// changed.
 #[allow(dead_code)]
-pub fn remember_window_look(look: WindowLook) {
-    let mut state = window_state();
+fn apply_window_look(state: &mut WindowState, look: WindowLook) -> bool {
     let sort_token = look.process_sort.as_str();
+    let opacity = clamp_hud_opacity(look.hud_opacity);
+    let stored_opacity = (opacity != DEFAULT_HUD_OPACITY).then_some(opacity);
     if state.light == look.dark
         || state.paused == look.live
         || state.always_on_top != look.always_on_top
         || state.hud_mode != look.hud
         || state.hud_click_through != look.hud_click_through
+        || state.hud_hide_taskbar != look.hud_hide_taskbar
+        || state.hud_opacity != stored_opacity
+        || state.hud_hover_brighten != look.hud_hover_brighten
         || state.hud_hide_temps == look.hud_show_temps
+        || state.hud_show_vram != look.hud_show_vram
         || state.hud_hide_net == look.hud_show_net
         || state.hud_show_disk != look.hud_show_disk
+        || state.hud_show_battery != look.hud_show_battery
         || state.cpu_cores_open != look.cpu_cores_open
         || state.net_interfaces_open != look.net_interfaces_open
         || state.services_open != look.services_open
@@ -1231,14 +1370,32 @@ pub fn remember_window_look(look: WindowLook) {
         state.always_on_top = look.always_on_top;
         state.hud_mode = look.hud;
         state.hud_click_through = look.hud_click_through;
+        state.hud_hide_taskbar = look.hud_hide_taskbar;
+        state.hud_opacity = stored_opacity;
+        state.hud_hover_brighten = look.hud_hover_brighten;
         state.hud_hide_temps = !look.hud_show_temps;
+        state.hud_show_vram = look.hud_show_vram;
         state.hud_hide_net = !look.hud_show_net;
         state.hud_show_disk = look.hud_show_disk;
+        state.hud_show_battery = look.hud_show_battery;
         state.cpu_cores_open = look.cpu_cores_open;
         state.net_interfaces_open = look.net_interfaces_open;
         state.services_open = look.services_open;
         state.processes_all = look.processes_all;
         state.process_sort = sort_token.to_string();
+        true
+    } else {
+        false
+    }
+}
+
+/// Remembers the theme, live state, always-on-top pin, HUD mode, HUD overlay
+/// and segment options, compact panel expansion state, and Top Processes sort
+/// order.
+#[allow(dead_code)]
+pub fn remember_window_look(look: WindowLook) {
+    let mut state = window_state();
+    if apply_window_look(&mut state, look) {
         remember_window_state(&state);
     }
 }
@@ -1250,6 +1407,7 @@ pub fn desktop_prefs() -> DesktopPrefs {
     DesktopPrefs {
         tray_meter: state.tray_meter,
         hotkey: state.hotkey,
+        click_through_hotkey: state.click_through_hotkey,
     }
 }
 
@@ -1257,9 +1415,13 @@ pub fn desktop_prefs() -> DesktopPrefs {
 #[allow(dead_code)]
 pub fn remember_desktop_prefs(prefs: &DesktopPrefs) {
     let mut state = window_state();
-    if state.tray_meter != prefs.tray_meter || state.hotkey != prefs.hotkey {
+    if state.tray_meter != prefs.tray_meter
+        || state.hotkey != prefs.hotkey
+        || state.click_through_hotkey != prefs.click_through_hotkey
+    {
         state.tray_meter = prefs.tray_meter;
         state.hotkey = prefs.hotkey.clone();
+        state.click_through_hotkey = prefs.click_through_hotkey.clone();
         remember_window_state(&state);
     }
 }
@@ -1917,5 +2079,94 @@ mod tests {
             ProcessSort::from_str_lossy(&unknown.process_sort),
             ProcessSort::Cpu
         );
+    }
+
+    #[test]
+    fn hud_overlay_prefs_clamp_omit_defaults_and_round_trip() {
+        use super::{
+            DEFAULT_HUD_OPACITY, HUD_OPACITY_MAX, HUD_OPACITY_MIN, HudPrefs, WindowLook,
+            apply_window_look, clamp_hud_opacity, parse_window_state, window_look_from,
+        };
+
+        assert_eq!(clamp_hud_opacity(0), HUD_OPACITY_MIN);
+        assert_eq!(clamp_hud_opacity(59), HUD_OPACITY_MIN);
+        assert_eq!(clamp_hud_opacity(60), 60);
+        assert_eq!(clamp_hud_opacity(85), 85);
+        assert_eq!(clamp_hud_opacity(100), HUD_OPACITY_MAX);
+        assert_eq!(clamp_hud_opacity(255), HUD_OPACITY_MAX);
+
+        // Legacy window.json without Milestone 7 keys uses defaults cleanly.
+        let legacy = parse_window_state(r#"{"port":4712,"hud_mode":true}"#).unwrap();
+        let look = window_look_from(&legacy);
+        assert_eq!(look.hud_opacity, DEFAULT_HUD_OPACITY);
+        assert!(!look.hud_hide_taskbar);
+        assert!(!look.hud_hover_brighten);
+        assert!(!look.hud_show_vram);
+        assert!(!look.hud_show_battery);
+        assert!(legacy.click_through_hotkey.is_empty());
+
+        // Default WindowLook serialises cleanly without emitting new keys.
+        let mut state = WindowState::default();
+        assert!(!apply_window_look(&mut state, WindowLook::default()));
+        let default_json = serde_json::to_string(&state).unwrap();
+        for omitted in [
+            "hud_hide_taskbar",
+            "hud_opacity",
+            "hud_hover_brighten",
+            "hud_show_vram",
+            "hud_show_battery",
+            "click_through_hotkey",
+        ] {
+            assert!(
+                !default_json.contains(omitted),
+                "default JSON unexpectedly contained {omitted}: {default_json}"
+            );
+        }
+
+        // Custom HUD overlay preferences round-trip cleanly.
+        let custom_prefs = HudPrefs {
+            click_through: true,
+            hide_taskbar: true,
+            opacity: 75,
+            hover_brighten: true,
+            show_temps: false,
+            show_vram: true,
+            show_net: false,
+            show_disk: true,
+            show_battery: true,
+        };
+        let custom_look = WindowLook::default().with_hud_prefs(custom_prefs);
+        assert_eq!(custom_look.hud_prefs(), custom_prefs);
+        assert!(apply_window_look(&mut state, custom_look));
+        assert!(!apply_window_look(&mut state, custom_look));
+        state.click_through_hotkey = "Ctrl+Shift+X".into();
+
+        let encoded = serde_json::to_string(&state).unwrap();
+        let decoded = parse_window_state(&encoded).unwrap();
+        assert_eq!(window_look_from(&decoded).hud_prefs(), custom_prefs);
+        assert_eq!(decoded.click_through_hotkey, "Ctrl+Shift+X");
+
+        // Hand-edited out-of-range hud_opacity values (including negative and
+        // > 255 integers) clamp cleanly without discarding sibling window keys.
+        let low = parse_window_state(r#"{"port":4712,"hud_opacity":0}"#).unwrap();
+        assert_eq!(low.port, 4712);
+        assert_eq!(window_look_from(&low).hud_opacity, HUD_OPACITY_MIN);
+        let neg = parse_window_state(r#"{"port":4712,"hud_opacity":-15}"#).unwrap();
+        assert_eq!(neg.port, 4712);
+        assert_eq!(window_look_from(&neg).hud_opacity, HUD_OPACITY_MIN);
+        let high = parse_window_state(r#"{"port":4712,"hud_opacity":500}"#).unwrap();
+        assert_eq!(high.port, 4712);
+        assert_eq!(window_look_from(&high).hud_opacity, HUD_OPACITY_MAX);
+
+        // Returning opacity to 100 omits hud_opacity again.
+        let mut back = decoded;
+        assert!(apply_window_look(
+            &mut back,
+            WindowLook {
+                hud_opacity: 250,
+                ..custom_look
+            }
+        ));
+        assert_eq!(back.hud_opacity, None);
     }
 }

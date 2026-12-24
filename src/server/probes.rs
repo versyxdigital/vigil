@@ -16,7 +16,7 @@ use serde::Serialize;
 use time::{Date, Month, PrimitiveDateTime, Time};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 
 use crate::config::{self, Probe};
 
@@ -106,6 +106,7 @@ pub struct ProbeRunner {
     ttl: Duration,
     inner: Mutex<RunnerState>,
     notify: Notify,
+    revision_tx: watch::Sender<u64>,
 }
 
 /// RAII guard ensuring ``in_flight`` always clears and notifies waiting
@@ -149,12 +150,22 @@ impl ProbeRunner {
     }
 
     pub fn with_ttl(client: Client, ttl: Duration) -> Self {
+        let (revision_tx, _) = watch::channel(0u64);
         Self {
             client,
             ttl,
             inner: Mutex::new(RunnerState::default()),
             notify: Notify::new(),
+            revision_tx,
         }
+    }
+
+    /// Watches a monotonic revision bumped whenever a fresh probe sweep
+    /// finishes (used by the compact/HUD window to pick up degraded services
+    /// from background probe sweeps without extra polling).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn subscribe_revision(&self) -> watch::Receiver<u64> {
+        self.revision_tx.subscribe()
     }
 
     /// Invalidates the cached probe sweep so the next request probes targets
@@ -168,12 +179,28 @@ impl ProbeRunner {
     /// used by ``GET /metrics`` and diagnostics without triggering outbound
     /// network I/O on scrape.
     pub fn cached(&self) -> Vec<ProbeResult> {
+        self.cached_if_present().unwrap_or_default()
+    }
+
+    /// Non-blocking snapshot of cached probe results, returning ``None`` when
+    /// no sweep has completed yet or the cache was just invalidated so callers
+    /// (such as ``WM_PROBES_REV``) can distinguish "invalidated" from "0
+    /// configured probes".
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn cached_if_present(&self) -> Option<Vec<ProbeResult>> {
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.cached.as_ref().map(|c| c.results.clone())
+    }
+
+    /// Returns true when no probe sweep is cached or the cached sweep is older
+    /// than ``max_age``.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn is_stale(&self, max_age: Duration) -> bool {
         let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         inner
             .cached
             .as_ref()
-            .map(|c| c.results.clone())
-            .unwrap_or_default()
+            .is_none_or(|c| c.fetched_at.elapsed() >= max_age)
     }
 
     /// Runs (or shares an in-flight/cached sweep of) the probes currently
@@ -324,6 +351,8 @@ impl ProbeRunner {
         guard.disarm();
         drop(guard);
         self.notify.notify_waiters();
+        self.revision_tx
+            .send_modify(|rev| *rev = rev.wrapping_add(1));
 
         ProbesResponse { probes: results }
     }
@@ -843,6 +872,10 @@ mod tests {
             crate::server::probes_client().unwrap(),
             Duration::from_secs(30),
         ));
+        let mut rev_rx = runner.subscribe_revision();
+        assert_eq!(*rev_rx.borrow(), 0);
+        assert_eq!(runner.cached_if_present(), None);
+        assert!(runner.is_stale(Duration::from_secs(30)));
         let targets = vec![Probe {
             name: "Local TCP".into(),
             url: format!("tcp://127.0.0.1:{port}"),
@@ -859,14 +892,27 @@ mod tests {
         assert_eq!(a.probes[0].history_ms.len(), 1);
         assert_eq!(b.probes[0].history_ms.len(), 1);
         assert_eq!(runner.cached().len(), 1);
+        assert_eq!(runner.cached_if_present().map(|v| v.len()), Some(1));
+        assert!(!runner.is_stale(Duration::from_secs(30)));
+        assert!(rev_rx.has_changed().unwrap());
+        assert_eq!(*rev_rx.borrow_and_update(), 1);
 
-        // Invalidating forces a fresh probe and grows the history ring.
+        // Invalidating clears cached_if_present (``None``) and marks stale.
         runner.invalidate();
+        assert_eq!(runner.cached_if_present(), None);
+        assert!(runner.is_stale(Duration::from_secs(30)));
         let c = runner
             .run_targets(targets.clone(), Duration::from_secs(2))
             .await;
         assert!(c.probes[0].ok);
         assert_eq!(c.probes[0].history_ms.len(), 2);
+        assert_eq!(*rev_rx.borrow_and_update(), 2);
+
+        // Sweeping with 0 configured targets caches ``Some(vec![])``, distinct from ``None``.
+        let empty = runner.run_targets(Vec::new(), Duration::from_secs(2)).await;
+        assert!(empty.probes.is_empty());
+        assert_eq!(runner.cached_if_present(), Some(Vec::new()));
+        assert_eq!(*rev_rx.borrow_and_update(), 3);
 
         // Cancelling an in-flight leader wakes a waiter via InFlightGuard.
         runner.invalidate();

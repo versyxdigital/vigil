@@ -28,8 +28,8 @@ mod host;
 // may not have (see window_none.rs).
 #[allow(unused_imports)]
 pub use host::{
-    Feed, close, services_changed, set_hud_click_through, set_hud_items, set_live, show,
-    show_alerts, theme_changed, toggle,
+    Feed, clear_hud_opacity_preview, close, preview_hud_opacity, services_changed, set_hud_prefs,
+    set_live, show, show_alerts, theme_changed, toggle, toggle_hud_click_through,
 };
 
 #[cfg(test)]

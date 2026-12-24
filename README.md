@@ -92,13 +92,17 @@ How you see it:
 
 - **On Windows, a desktop app**: a tray icon with a live telemetry hover
   tooltip, opt-in CPU/RAM meter icon, Start with Windows, global show/hide
-  hotkey, alert mute/resume and HUD click-through toggles, and built-in GitHub
-  Releases updater (automatic launch check, live progress, SHA-256 + Windows PE
-  verification, and atomic in-place restart); the compact
-  [Vigil window](#the-vigil-window) (with always-on-top pin and slim 36 px
-  horizontal HUD strip mode supporting click-through transparency and custom
-  strip readouts) and a Settings window drawn with Slint and no browser; plus
-  the full dashboard in its own WebView2 window.
+  and Click-through HUD hotkeys, alert mute/resume and HUD click-through
+  toggles, and built-in GitHub Releases updater (automatic launch check, live
+  progress, SHA-256 + Windows PE verification, and atomic in-place restart);
+  the compact [Vigil window](#the-vigil-window) (with always-on-top pin,
+  magnetic monitor-edge/corner snapping, and a slim 36 px horizontal HUD strip
+  supporting `WS_EX_TOOLWINDOW` taskbar/`Alt+Tab` hiding, configurable
+  `60%–100%` opacity with hover-to-brighten, click-through with momentary
+  `Ctrl+Shift` hover override, 2 px utilisation micro-bars, optional GPU VRAM
+  and Battery % segments, and an auto-hiding Alert / Degraded Service dot) and
+  a Settings window drawn with Slint and no browser; plus the full dashboard
+  in its own WebView2 window.
 - **The web dashboard**, built into the binary: stat cards, gauges, live
   charts of network, disk I/O, CPU, GPU and memory (with interactive hover
   crosshair, pause/resume, Load/Temps toggle, CSV export and keyboard
@@ -300,10 +304,11 @@ compact dashboard. Right-click it for a menu:
 - **Open Vigil** shows the window. **Full dashboard** opens the dashboard
   with its charts in a window of its own, and **Open in browser** opens
   that in your browser instead.
-- **Click-through HUD** toggles click-through transparency (`WS_EX_TRANSPARENT`
-  at ~88% opacity, marked with a subtle violet border) while the compact window
-  is in HUD strip mode, so the strip never blocks mouse clicks underneath and
-  can always be recovered from the tray menu.
+- **Click-through HUD** toggles click-through pass-through (`WS_EX_TRANSPARENT`,
+  marked with a subtle violet border) while the compact window is in HUD strip
+  mode, so the strip never blocks mouse clicks underneath. Hold `Ctrl+Shift`
+  over the strip to momentarily interact with it, or toggle click-through from
+  its dedicated global hotkey, Settings, or the tray menu.
 - **Mute alerts (30 min)** / **Mute alerts (2 hours)** (or **Resume alerts**
   while muted) suppresses desktop and webhook alert notifications during
   maintenance without disabling incident tracking. Vigil also pauses alert
@@ -314,8 +319,9 @@ compact dashboard. Right-click it for a menu:
   (writes the current user's `HKCU\...\Run\Vigil` entry with no administrator
   rights required), **Tray meter icon** (replaces the tray logo with a live
   8-step CPU and memory bar icon that redraws only when utilisation shifts
-  buckets), and a **Global hotkey** (`Off`, `Ctrl+Shift+V`, `Ctrl+Alt+V`, or
-  `Alt+Shift+V`) that toggles the Vigil window from any app.
+  buckets), a **Show / hide window** hotkey (`Off`, `Ctrl+Shift+V`,
+  `Ctrl+Alt+V`, or `Alt+Shift+V`), and a **Toggle click-through HUD** hotkey
+  (`Off`, `Ctrl+Shift+X`, `Ctrl+Alt+X`, or `Alt+Shift+X`).
 - **Check for updates…** (changing to **Update available (vX.Y.Z)** or
   **Install update (vX.Y.Z)** once a newer release is found or verified) opens
   Settings → **About**, where Vigil checks `versyxdigital/vigil` on GitHub
@@ -417,14 +423,23 @@ of the card stack with one-click **Mute 30m / 2h / Resume** controls and
 expands into an incident drawer showing peak vs threshold, elapsed duration,
 and top-3 onset processes. The pin button keeps the window always on top of
 other apps, and the compress button beside it collapses the stack into a slim
-36 px horizontal **HUD strip** (live CPU, GPU, RAM, optional temperatures,
-network rates and disk I/O with independent remembered position, horizontal
-resizing, and optional click-through transparency). Under **Connections** in
-Settings, **Live readings** chooses between following each reading and
-updating every 30 seconds, **HUD strip** toggles click-through mode and which
-optional readouts (temperatures, network, disk I/O) appear in the strip, and
-**Desktop & Tray** configures **Start with Windows**, the **Tray meter icon**,
-and the **Global hotkey**. The moon beside
+36 px horizontal **HUD strip** (live CPU, GPU and RAM with subtle 2 px
+coloured utilisation underline bars, optional temperatures, GPU VRAM, compact
+network rates, disk I/O and Battery % with charging bolt, an auto-hiding
+clickable Alert / Degraded Service dot, independent remembered position,
+horizontal resizing, opt-in taskbar & `Alt+Tab` hiding via `WS_EX_TOOLWINDOW`,
+configurable `60%–100%` opacity with hover-to-brighten, and click-through
+pass-through with momentary `Ctrl+Shift` hover override). Both the compact
+window and HUD strip gently snap to monitor work-area edges, corners and
+top/bottom centre while dragging (hold `Shift` alone to position freely), and
+the HUD context menu adds quick **Snap to** (`Top-Left` through
+`Bottom-Right`), **Opacity**, and **HUD segments** submenus. Under
+**Connections** in Settings, **Live readings** chooses between following each
+reading and updating every 30 seconds, **HUD strip** configures visible
+segments, taskbar/`Alt+Tab` hiding, click-through mode, opacity (`60%–100%`)
+and hover-to-brighten, and **Desktop & Tray** configures **Start with Windows**,
+the **Tray meter icon**, and the **Show / hide** and **Toggle click-through
+HUD** global hotkeys. The moon beside
 the gear changes between the dark and light themes. Closing the window leaves
 Vigil running in the tray. It reopens where it was last closed, at the size and
 mode it was, in the theme it was.
@@ -452,9 +467,10 @@ browser never sees any of it, on this computer or another):
 - **Connections**: how many live viewers are connected (Vigil's own
   windows aren't counted), the limit, how often readings are taken,
   whether the compact window is live or static, **HUD strip** options
-  (click-through mode, temperatures, network and disk I/O toggles), and
-  **Desktop & Tray** options (Start with Windows, opt-in tray meter icon, and
-  global hotkey).
+  (temperatures, GPU VRAM, network, disk I/O and battery toggles, hide from
+  taskbar & `Alt+Tab`, click-through mode, `60%–100%` opacity slider and
+  brighten on hover), and **Desktop & Tray** options (Start with Windows,
+  opt-in tray meter icon, show/hide hotkey, and click-through HUD hotkey).
 - **Logs**: the newest 2000 lines Vigil has logged, live, with a filter,
   the level, the on/off switch and a button that opens the log folder.
   Scrolling up, or turning **Follow** off, holds it still; back at the
@@ -707,8 +723,9 @@ Example:
   doesn't parse, and log each problem with it once, not on every read.
 - `window.json`, on Windows only, remembers where each of Vigil's windows
   (including the HUD strip) was left, the Vigil window's theme, live/static
-  choice, always-on-top pin, HUD mode, HUD click-through and strip item
-  toggles, the opt-in tray meter and global hotkey preferences, and the port of
+  choice, always-on-top pin, HUD mode, HUD overlay options (click-through,
+  taskbar/`Alt+Tab` hiding, opacity, hover-to-brighten and segment toggles),
+  the opt-in tray meter and global hotkey preferences, and the port of
   the full dashboard's own listener. Deleting it resets them; a file Vigil
   can't read counts as empty.
 

@@ -57,7 +57,13 @@ Network throughput and disk I/O are rates. Their paired charts use
 distinct violet treatments and direction or series labels. Temperatures
 use green when normal and amber or red inclusively at the configured
 `temp_thresholds` (defaults: CPU 75/90 °C, GPU 80/92 °C, drive 55/65 °C);
-service checks use their own status colours. Preserve the green
+service checks use their own status colours. In the 36 px horizontal HUD
+strip, CPU, GPU and RAM carry subtle 2 px coloured utilisation underline
+bars beneath their readouts (violet, amber, or red matching their band) for
+peripheral-vision spike detection at zero extra horizontal width, and an
+auto-hiding circular alert / degraded-service indicator dot appears beside
+the right controls only when an alert is active or a service probe is slow
+or offline. Preserve the green
 connection indicator while readings arrive. The browser navbar labels
 its connection state. The WebView2 title bar shows the coloured dot with
 a tooltip and status text available to assistive technology.

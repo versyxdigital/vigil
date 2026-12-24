@@ -74,10 +74,17 @@ The tasks on it:
   atomic executable swaps run on the blocking pool via `spawn_blocking`.
 - **Work the tray thread hands over** (Windows tray) — spawned through the
   runtime `Handle` that `compact::Feed` carries: the compact window's
-  readings and update forwarders (`WM_READINGS`, `WM_UPDATE`) and its service
+  readings, update, alert, server-status and probe-revision forwarders
+  (`WM_READINGS`, `WM_UPDATE`, `WM_ALERTS`, `WM_SERVER_STATUS`,
+  `WM_PROBES_REV`) and its service
   checks ([compact/host.rs](../src/compact/host.rs)), and the Settings
   window's update forwarder (`WM_UPDATE_CHANGED`) and jobs that wait on the
   supervisor or updater ([settings/host.rs](../src/settings/host.rs)).
+  On the tray thread itself, the compact window also runs an 80 ms Win32
+  `CLICK_THROUGH_BYPASS_TIMER` strictly while `hud && hud_click_through` is
+  active to poll `Ctrl+Shift` hover overrides with zero global hooks, and the
+  tray registers up to two global Win32 hotkeys (`HOTKEY_ID = 1` show/hide
+  and `HOTKEY_CLICK_THROUGH_ID = 2` click-through toggle).
 
 Why not the default multi-threaded runtime? The workload is one sampler
 tick per `ws_push_interval` (a second by default) plus a low double-digit
@@ -235,7 +242,7 @@ The other way round, the runtime reaches the tray with
 |---|---|
 | `Arc<T>` | wherever state is shared |
 | `ArcSwap<T>` | the snapshot and three lazy JSON buffers in `CachedJson`; the hot-reloadable public `api_token` in `PublicAuth` |
-| `tokio::sync::watch` | `closing` (per server run), `auth_epoch` (public WS eviction on `api_token` change), the supervisor's `Status`, the sampler's `readings` and `period`, `AlertEngine`'s `AlertStateSummary`, `UpdateManager`'s change counter |
+| `tokio::sync::watch` | `closing` (per server run), `auth_epoch` (public WS eviction on `api_token` change), the supervisor's `Status`, the sampler's `readings` and `period`, `AlertEngine`'s `AlertStateSummary` and revision counter, `ProbeRunner`'s revision counter, `UpdateManager`'s change counter |
 | `tokio::sync::Notify` | `Running.shutdown` (per public-server run), `window_stop`, the sampler's `stop`, `ProbeRunner`'s single-flight wakeup |
 | `tokio::sync::mpsc` (unbounded) and `oneshot` | `Command`s to the supervisor and their `Reply` |
 | `std::sync::mpsc` | answers from runtime tasks to the windows; the tray thread's ready signal |
@@ -281,7 +288,7 @@ with `Interlocked.Exchange`. Readers that took the old one keep using it.
 A `watch` channel holds one value. The sender replaces it; each receiver
 can read the newest value (`borrow()`) or wait until it changes
 (`changed().await`). Values in between are not queued, so a slow receiver
-skips straight to the newest. In TS terms, a `BehaviorSubject`. Seven are
+skips straight to the newest. In TS terms, a `BehaviorSubject`. The channels
 in use:
 
 - **`closing`** ([server/mod.rs](../src/server/mod.rs)) — a
@@ -330,6 +337,12 @@ in use:
   whenever the worst active severity or active alert count changes. On
   Windows, the alert forwarder in `main` awaits `changed()` and updates
   the tray badge and tooltip via `TrayHandle::set_alert_state`.
+- **`ProbeRunner::revision_tx`** ([probes.rs](../src/server/probes.rs)) — a
+  `watch::Sender<u64>` revision counter bumped (after dropping the cache
+  mutex) whenever a fresh probe sweep completes. On Windows, `compact::host`
+  subscribes to it and posts `WM_PROBES_REV` so the HUD strip's auto-hiding
+  Degraded Service dot reacts immediately to background or `/probes` sweeps
+  without extra polling.
 - **`UpdateManager::changed`** ([updater.rs](../src/updater.rs)) — a
   `watch::Sender<u64>` revision counter bumped on every update phase,
   preference, or download progress change (every 64 KiB). On Windows,

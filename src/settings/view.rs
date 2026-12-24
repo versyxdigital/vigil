@@ -18,7 +18,7 @@ use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use super::form::{self, AlertFields, ThresholdFields};
 use super::log::Log;
 use crate::alerts::TestAlertRequest;
-use crate::config::{MAX_PROBES, Settings, TempThresholds, UsageThresholds};
+use crate::config::{self, HudPrefs, MAX_PROBES, Settings, TempThresholds, UsageThresholds};
 use crate::log::Line;
 use crate::native::ui::{Check, Form, LogRow, Note, ServerVerdict, SettingsWindow, Verdict};
 use crate::server::control::{Changed, OpenTarget, ServerAction, StatusBody};
@@ -76,20 +76,18 @@ pub enum Request {
     Job(Job),
     /// Have the compact window follow the readings live, or stop.
     Live(bool),
-    /// Toggle click-through pass-through on the horizontal HUD strip.
-    HudClickThrough(bool),
-    /// Toggle which optional segments appear on the horizontal HUD strip.
-    HudItems {
-        temps: bool,
-        net: bool,
-        disk: bool,
-    },
+    /// Persist updated HUD overlay and segment preferences.
+    HudPrefs(HudPrefs),
+    /// Live-preview a new HUD opacity while the slider is dragged (not persisted).
+    PreviewHudOpacity(u8),
     /// Add or remove Vigil from the Windows sign-in ``Run`` key.
     StartWithWindows(bool),
     /// Enable or disable the opt-in 8-step CPU/RAM tray meter icon.
     TrayMeter(bool),
     /// Register or clear the global show/hide hotkey chord.
     Hotkey(String),
+    /// Register or clear the global Click-through HUD hotkey chord.
+    ClickThroughHotkey(String),
     /// Mute or resume outbound alert notifications for the given minutes (0 = resume).
     SnoozeAlerts(u32),
     /// Copy a privacy-safe Markdown diagnostics summary to the clipboard.
@@ -365,28 +363,46 @@ impl View {
         self.ui.global::<Form>().set_live(live);
     }
 
-    /// Shows the horizontal HUD strip display and click-through preferences.
-    pub fn show_hud_prefs(&self, click_through: bool, temps: bool, net: bool, disk: bool) {
-        let form = self.ui.global::<Form>();
-        form.set_hud_click_through(click_through);
-        form.set_hud_show_temps(temps);
-        form.set_hud_show_net(net);
-        form.set_hud_show_disk(disk);
+    /// Shows the horizontal HUD strip display, overlay, and opacity preferences.
+    pub fn show_hud_prefs(&self, prefs: HudPrefs) {
+        self.show_hud_prefs_with_opacity(prefs, true);
     }
 
-    /// Shows the Windows desktop & tray preferences (startup, tray meter, hotkey).
+    /// Shows the horizontal HUD strip preferences, optionally leaving the
+    /// opacity readout untouched while the user is actively dragging the
+    /// opacity slider.
+    pub fn show_hud_prefs_with_opacity(&self, prefs: HudPrefs, update_opacity: bool) {
+        let form = self.ui.global::<Form>();
+        form.set_hud_click_through(prefs.click_through);
+        form.set_hud_hide_taskbar(prefs.hide_taskbar);
+        if update_opacity {
+            form.set_hud_opacity(i32::from(config::clamp_hud_opacity(prefs.opacity)));
+        }
+        form.set_hud_hover_brighten(prefs.hover_brighten);
+        form.set_hud_show_temps(prefs.show_temps);
+        form.set_hud_show_vram(prefs.show_vram);
+        form.set_hud_show_net(prefs.show_net);
+        form.set_hud_show_disk(prefs.show_disk);
+        form.set_hud_show_battery(prefs.show_battery);
+    }
+
+    /// Shows the Windows desktop & tray preferences (startup, tray meter, hotkeys).
     pub fn show_desktop(
         &self,
         start_with_windows: bool,
         tray_meter: bool,
         hotkey: &str,
         hotkey_registered: bool,
+        click_through_hotkey: &str,
+        click_through_hotkey_registered: bool,
     ) {
         let form = self.ui.global::<Form>();
         form.set_start_with_windows(start_with_windows);
         form.set_tray_meter(tray_meter);
         form.set_hotkey(hotkey.into());
         form.set_hotkey_registered(hotkey_registered);
+        form.set_click_through_hotkey(click_through_hotkey.into());
+        form.set_click_through_hotkey_registered(click_through_hotkey_registered);
     }
 
     /// Shows the outcome of a desktop preference change beside the hotkey picker.
@@ -795,6 +811,20 @@ fn read_alerts(form: &Form) -> AlertFields {
     }
 }
 
+fn read_hud_prefs(form: &Form) -> HudPrefs {
+    HudPrefs {
+        click_through: form.get_hud_click_through(),
+        hide_taskbar: form.get_hud_hide_taskbar(),
+        opacity: config::clamp_hud_opacity(form.get_hud_opacity().clamp(0, 255) as u8),
+        hover_brighten: form.get_hud_hover_brighten(),
+        show_temps: form.get_hud_show_temps(),
+        show_vram: form.get_hud_show_vram(),
+        show_net: form.get_hud_show_net(),
+        show_disk: form.get_hud_show_disk(),
+        show_battery: form.get_hud_show_battery(),
+    }
+}
+
 /// Connects the layout's callbacks.
 fn listen(ui: &SettingsWindow, inner: &Rc<Inner>) {
     let form = ui.global::<Form>();
@@ -1016,8 +1046,50 @@ fn listen(ui: &SettingsWindow, inner: &Rc<Inner>) {
         let (ui, inner) = (ui.as_weak(), inner.clone());
         move |on| {
             if let Some(ui) = ui.upgrade() {
-                ui.global::<Form>().set_hud_click_through(on);
-                (inner.send)(Request::HudClickThrough(on));
+                let form = ui.global::<Form>();
+                form.set_hud_click_through(on);
+                (inner.send)(Request::HudPrefs(read_hud_prefs(&form)));
+            }
+        }
+    });
+    form.on_set_hud_hide_taskbar({
+        let (ui, inner) = (ui.as_weak(), inner.clone());
+        move |on| {
+            if let Some(ui) = ui.upgrade() {
+                let form = ui.global::<Form>();
+                form.set_hud_hide_taskbar(on);
+                (inner.send)(Request::HudPrefs(read_hud_prefs(&form)));
+            }
+        }
+    });
+    form.on_preview_hud_opacity({
+        let (ui, inner) = (ui.as_weak(), inner.clone());
+        move |raw| {
+            if let Some(ui) = ui.upgrade() {
+                let clamped = config::clamp_hud_opacity(raw.clamp(0, 255) as u8);
+                ui.global::<Form>().set_hud_opacity(i32::from(clamped));
+                (inner.send)(Request::PreviewHudOpacity(clamped));
+            }
+        }
+    });
+    form.on_set_hud_opacity({
+        let (ui, inner) = (ui.as_weak(), inner.clone());
+        move |raw| {
+            if let Some(ui) = ui.upgrade() {
+                let form = ui.global::<Form>();
+                let clamped = config::clamp_hud_opacity(raw.clamp(0, 255) as u8);
+                form.set_hud_opacity(i32::from(clamped));
+                (inner.send)(Request::HudPrefs(read_hud_prefs(&form)));
+            }
+        }
+    });
+    form.on_set_hud_hover_brighten({
+        let (ui, inner) = (ui.as_weak(), inner.clone());
+        move |on| {
+            if let Some(ui) = ui.upgrade() {
+                let form = ui.global::<Form>();
+                form.set_hud_hover_brighten(on);
+                (inner.send)(Request::HudPrefs(read_hud_prefs(&form)));
             }
         }
     });
@@ -1027,11 +1099,17 @@ fn listen(ui: &SettingsWindow, inner: &Rc<Inner>) {
             if let Some(ui) = ui.upgrade() {
                 let form = ui.global::<Form>();
                 form.set_hud_show_temps(temps);
-                (inner.send)(Request::HudItems {
-                    temps,
-                    net: form.get_hud_show_net(),
-                    disk: form.get_hud_show_disk(),
-                });
+                (inner.send)(Request::HudPrefs(read_hud_prefs(&form)));
+            }
+        }
+    });
+    form.on_set_hud_show_vram({
+        let (ui, inner) = (ui.as_weak(), inner.clone());
+        move |vram| {
+            if let Some(ui) = ui.upgrade() {
+                let form = ui.global::<Form>();
+                form.set_hud_show_vram(vram);
+                (inner.send)(Request::HudPrefs(read_hud_prefs(&form)));
             }
         }
     });
@@ -1041,11 +1119,7 @@ fn listen(ui: &SettingsWindow, inner: &Rc<Inner>) {
             if let Some(ui) = ui.upgrade() {
                 let form = ui.global::<Form>();
                 form.set_hud_show_net(net);
-                (inner.send)(Request::HudItems {
-                    temps: form.get_hud_show_temps(),
-                    net,
-                    disk: form.get_hud_show_disk(),
-                });
+                (inner.send)(Request::HudPrefs(read_hud_prefs(&form)));
             }
         }
     });
@@ -1055,11 +1129,17 @@ fn listen(ui: &SettingsWindow, inner: &Rc<Inner>) {
             if let Some(ui) = ui.upgrade() {
                 let form = ui.global::<Form>();
                 form.set_hud_show_disk(disk);
-                (inner.send)(Request::HudItems {
-                    temps: form.get_hud_show_temps(),
-                    net: form.get_hud_show_net(),
-                    disk,
-                });
+                (inner.send)(Request::HudPrefs(read_hud_prefs(&form)));
+            }
+        }
+    });
+    form.on_set_hud_show_battery({
+        let (ui, inner) = (ui.as_weak(), inner.clone());
+        move |battery| {
+            if let Some(ui) = ui.upgrade() {
+                let form = ui.global::<Form>();
+                form.set_hud_show_battery(battery);
+                (inner.send)(Request::HudPrefs(read_hud_prefs(&form)));
             }
         }
     });
@@ -1074,6 +1154,10 @@ fn listen(ui: &SettingsWindow, inner: &Rc<Inner>) {
     form.on_set_hotkey({
         let inner = inner.clone();
         move |chord| (inner.send)(Request::Hotkey(chord.into()))
+    });
+    form.on_set_click_through_hotkey({
+        let inner = inner.clone();
+        move |chord| (inner.send)(Request::ClickThroughHotkey(chord.into()))
     });
 
     form.on_set_logging({

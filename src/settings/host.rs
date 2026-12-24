@@ -8,7 +8,7 @@
 //! went is posted back to the window. Once a second, while it isn't
 //! minimised, the window looks at where things stand and at the log.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::mpsc as std_mpsc;
@@ -77,6 +77,10 @@ struct Open {
     report: std_mpsc::Sender<Finished>,
     /// Background task waking this window when ``Panel::updater`` changes.
     updater_forward: JoinHandle<()>,
+    /// True while Settings' HUD opacity slider is mid-drag so the 1 s
+    /// ``LOOK_TIMER`` does not snap ``Form.hud_opacity`` back to the saved
+    /// value before release.
+    opacity_previewing: Cell<bool>,
 }
 
 thread_local! {
@@ -126,6 +130,9 @@ fn show_tab(
         )?
     };
     if let Some(tab) = tab {
+        if tab != 1 && open.opacity_previewing.replace(false) {
+            crate::compact::clear_hud_opacity_preview();
+        }
         open.view.set_tab(tab);
     }
     open.view.show_update(&open.panel.update_status());
@@ -193,18 +200,15 @@ fn raise(
         }
     });
     view.show_live(look.live);
-    view.show_hud_prefs(
-        look.hud_click_through,
-        look.hud_show_temps,
-        look.hud_show_net,
-        look.hud_show_disk,
-    );
+    view.show_hud_prefs(look.hud_prefs());
     let live = crate::tray::live_desktop_state();
     view.show_desktop(
         desktop::is_startup_enabled(),
         live.tray_meter,
         &live.hotkey,
         live.hotkey_registered,
+        &live.click_through_hotkey,
+        live.click_through_hotkey_registered,
     );
     view.show_update(&panel.update_status());
     let updater_forward = runtime.spawn({
@@ -230,6 +234,7 @@ fn raise(
         finished,
         report,
         updater_forward,
+        opacity_previewing: Cell::new(false),
     });
     OPEN.set(Some(open.clone()));
 
@@ -257,12 +262,13 @@ pub fn live_changed(live: bool) {
     }
 }
 
-/// The compact window or tray toggled HUD click-through or segment toggles:
-/// mirror them immediately so Settings' switches cannot overwrite them with
+/// The compact window or tray toggled HUD overlay or segment preferences:
+/// mirror them immediately so Settings' controls cannot overwrite them with
 /// stale ``Form`` values before ``LOOK_TIMER`` ticks.
-pub fn hud_prefs_changed(click_through: bool, temps: bool, net: bool, disk: bool) {
+pub fn hud_prefs_changed(prefs: config::HudPrefs) {
     if let Some(open) = open() {
-        open.view.show_hud_prefs(click_through, temps, net, disk);
+        open.view
+            .show_hud_prefs_with_opacity(prefs, !open.opacity_previewing.get());
         open.shell.keep_time();
     }
 }
@@ -279,6 +285,9 @@ pub fn close() {
 /// Takes the window off the screen and apart, and says where it was.
 fn shut() -> Option<WindowPlace> {
     let open = OPEN.take()?;
+    if open.opacity_previewing.replace(false) {
+        crate::compact::clear_hud_opacity_preview();
+    }
     open.updater_forward.abort();
     open.shell.destroy()
 }
@@ -290,12 +299,8 @@ impl Open {
         self.view.show(self.panel.status());
         let look = config::window_look();
         self.view.show_live(look.live);
-        self.view.show_hud_prefs(
-            look.hud_click_through,
-            look.hud_show_temps,
-            look.hud_show_net,
-            look.hud_show_disk,
-        );
+        self.view
+            .show_hud_prefs_with_opacity(look.hud_prefs(), !self.opacity_previewing.get());
         let (lines, newest) = crate::log::lines_after(self.view.newest_log());
         self.view.take_log(lines, newest);
         self.view.tidy(Instant::now());
@@ -313,9 +318,13 @@ impl Open {
                 unsafe { PostMessageW(self.shell.hwnd, WM_CLOSE, 0, 0) };
             }
             Request::Live(live) => crate::compact::set_live(live),
-            Request::HudClickThrough(on) => crate::compact::set_hud_click_through(on),
-            Request::HudItems { temps, net, disk } => {
-                crate::compact::set_hud_items(temps, net, disk);
+            Request::HudPrefs(prefs) => {
+                self.opacity_previewing.set(false);
+                crate::compact::set_hud_prefs(prefs);
+            }
+            Request::PreviewHudOpacity(opacity) => {
+                self.opacity_previewing.set(true);
+                crate::compact::preview_hud_opacity(opacity);
             }
             Request::StartWithWindows(on) => {
                 let result = desktop::set_startup_enabled(on).map(|()| {
@@ -346,6 +355,17 @@ impl Open {
                         "Global hotkey disabled."
                     } else {
                         "Global hotkey updated."
+                    }
+                });
+                self.sync_desktop();
+                self.view.desktop_result(result, Instant::now());
+            }
+            Request::ClickThroughHotkey(chord) => {
+                let result = crate::tray::set_click_through_hotkey(&chord).map(|saved| {
+                    if saved.is_empty() {
+                        "Click-through hotkey disabled."
+                    } else {
+                        "Click-through hotkey updated."
                     }
                 });
                 self.sync_desktop();
@@ -424,6 +444,8 @@ impl Open {
             live.tray_meter,
             &live.hotkey,
             live.hotkey_registered,
+            &live.click_through_hotkey,
+            live.click_through_hotkey_registered,
         );
     }
 

@@ -382,7 +382,11 @@ monitor:
      computing `uptime_percent` and exposing the last 30 latency samples in
      `history_ms` (pruning removed checks).
 
-The answer is `{ "probes": [...] }`. Before returning, `http::probes`
+The answer is `{ "probes": [...] }`. Each completed sweep also bumps
+`ProbeRunner`'s monotonic revision watch channel after releasing its cache
+lock so the Windows compact/HUD window (`WM_PROBES_REV`) updates its
+auto-hiding Degraded Service indicator dot live without extra polling. Before
+returning, `http::probes`
 passes the results to `AlertEngine::evaluate_probes_and_dispatch` so probe
 outages, recoveries and HTTPS TLS expiry breaches (`<= 14 d` Warning, `<= 3 d`
 Critical) enter `/events` and fire notifications (the compact window and the
