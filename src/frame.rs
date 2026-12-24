@@ -12,25 +12,53 @@
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{
-    DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute,
+    DWMWA_BORDER_COLOR, DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+    MonitorFromRect, MonitorFromWindow, PtInRect,
 };
 use windows_sys::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_SHIFT};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, DestroyIcon, GWL_EXSTYLE, GetClientRect, GetSystemMetrics, GetWindowLongPtrW,
-    GetWindowPlacement, GetWindowRect, HICON, HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL,
-    IsIconic, IsZoomed, LWA_ALPHA, MINMAXINFO, SM_CXICON, SM_CXPADDEDBORDER, SM_CXSIZEFRAME,
-    SM_CXSMICON, SM_CYSIZEFRAME, SPI_GETWORKAREA, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED,
-    SW_SHOWMINIMIZED, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    DefWindowProcW, DestroyIcon, GWL_EXSTYLE, GetClientRect, GetCursorPos, GetForegroundWindow,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, HICON, HWND_NOTOPMOST,
+    HWND_TOPMOST, ICON_BIG, ICON_SMALL, IsIconic, IsWindowVisible, IsZoomed, LWA_ALPHA, MINMAXINFO,
+    SM_CXICON, SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SM_CXSMICON, SM_CYSIZEFRAME, SPI_GETWORKAREA,
+    SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE,
+    SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW,
     SetWindowPlacement, SetWindowPos, ShowWindow, SystemParametersInfoW, WINDOWPLACEMENT,
-    WM_NCCALCSIZE, WM_SETICON, WPF_RESTORETOMAXIMIZED, WS_EX_LAYERED, WS_EX_TRANSPARENT,
+    WM_NCCALCSIZE, WM_SETICON, WPF_RESTORETOMAXIMIZED, WS_EX_APPWINDOW, WS_EX_LAYERED,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
 
 use crate::config::WindowPlace;
+use crate::native::snap;
 use crate::tray::load_icon;
+
+/// Win32 extended-style and opacity settings for the floating HUD strip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OverlayStyle {
+    /// Keep ``WS_EX_LAYERED`` enabled (true whenever configured opacity is
+    /// below 100% or click-through is active, so hover-to-brighten and slider
+    /// drags only touch ``SetLayeredWindowAttributes`` without recreating the
+    /// DWM layered surface).
+    pub layered: bool,
+    /// Enable mouse pass-through (``WS_EX_TRANSPARENT``).
+    pub click_through: bool,
+    /// ``LWA_ALPHA`` byte (``153..=255`` for 60%–100%).
+    pub alpha: u8,
+}
+
+impl OverlayStyle {
+    pub const OPAQUE: Self = Self {
+        layered: false,
+        click_through: false,
+        alpha: 255,
+    };
+}
 
 /// Fixed-height horizontal strip constraints (HUD mode), in logical pixels at
 /// 100% scaling.
@@ -95,30 +123,99 @@ pub fn set_topmost(hwnd: HWND, on: bool) {
     }
 }
 
-/// Enables or disables click-through (mouse pass-through) on the horizontal HUD
-/// strip, applying a subtle 88% translucency visual cue while active and
-/// restoring opaque interactive mode cleanly when disabled.
-pub fn set_click_through(hwnd: HWND, on: bool) {
-    const CLICK_THROUGH_ALPHA: u8 = 224;
-    // SAFETY: extended window style & layered alpha update on this thread's own
-    // live window handle.
+/// Applies layered opacity and click-through (``WS_EX_LAYERED`` /
+/// ``WS_EX_TRANSPARENT``) to the HUD strip without disturbing unrelated
+/// extended styles such as ``WS_EX_TOOLWINDOW`` or ``WS_EX_TOPMOST``.
+///
+/// When ``WS_EX_LAYERED`` is already active and only ``alpha`` changes (for
+/// example during hover-to-brighten or opacity slider drags), updates only
+/// ``SetLayeredWindowAttributes`` with zero ``SWP_FRAMECHANGED`` surface churn.
+pub fn apply_hud_overlay(hwnd: HWND, style: OverlayStyle) {
+    let want_layered = style.layered || style.click_through;
+    let want_transparent = style.click_through;
+    // SAFETY: extended window style & layered alpha updates on this thread's
+    // own live window handle.
     unsafe {
         let current = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-        let flags = WS_EX_LAYERED | WS_EX_TRANSPARENT;
-        if on {
-            let next = current | flags;
-            if next != current {
+        let was_layered = current & WS_EX_LAYERED != 0;
+        let mut next = current & !(WS_EX_LAYERED | WS_EX_TRANSPARENT);
+        if want_layered {
+            next |= WS_EX_LAYERED;
+        }
+        if want_transparent {
+            next |= WS_EX_TRANSPARENT;
+        }
+
+        if want_layered {
+            let style_changed = next != current;
+            if style_changed {
                 SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next as isize);
             }
-            SetLayeredWindowAttributes(hwnd, 0, CLICK_THROUGH_ALPHA, LWA_ALPHA);
-        } else if current & flags != 0 {
-            if current & WS_EX_LAYERED != 0 {
+            // Set alpha immediately after enabling ``WS_EX_LAYERED`` and
+            // before ``SWP_FRAMECHANGED`` so the window never flashes at
+            // uninitialised alpha 0.
+            SetLayeredWindowAttributes(hwnd, 0, style.alpha, LWA_ALPHA);
+            if style_changed {
+                SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
+        } else if next != current {
+            if was_layered {
                 SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
             }
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (current & !flags) as isize);
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next as isize);
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+        }
+    }
+}
+
+/// Returns true when ``hwnd``'s ``WS_EX_TOOLWINDOW`` / ``WS_EX_APPWINDOW``
+/// bits differ from ``want``.
+pub fn tool_window_differs(hwnd: HWND, want: bool) -> bool {
+    // SAFETY: plain style query on this thread's own live window.
+    unsafe {
+        let current = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let next = if want {
+            (current | WS_EX_TOOLWINDOW) & !WS_EX_APPWINDOW
         } else {
+            current & !WS_EX_TOOLWINDOW
+        };
+        next != current
+    }
+}
+
+/// Applies or removes ``WS_EX_TOOLWINDOW`` (clearing ``WS_EX_APPWINDOW`` when
+/// enabled) without changing the window's visibility. Call while the window is
+/// hidden (e.g. during creation or a hide-resize-show mode transition).
+pub fn set_tool_window_hidden(hwnd: HWND, on: bool) {
+    // SAFETY: extended window style update on this thread's own live window.
+    unsafe {
+        let current = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let next = if on {
+            (current | WS_EX_TOOLWINDOW) & !WS_EX_APPWINDOW
+        } else {
+            current & !WS_EX_TOOLWINDOW
+        };
+        if next == current {
             return;
         }
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next as isize);
         SetWindowPos(
             hwnd,
             std::ptr::null_mut(),
@@ -127,6 +224,199 @@ pub fn set_click_through(hwnd: HWND, on: bool) {
             0,
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
+}
+
+/// Applies or removes ``WS_EX_TOOLWINDOW`` so a HUD strip stays off the
+/// Windows taskbar and ``Alt+Tab`` switcher (and floats across Windows 10/11
+/// virtual desktops). Because Explorer caches taskbar participation while a
+/// window is visible, a live visible window is briefly hidden, updated, and
+/// restored without stealing focus (preserving foreground focus if it already
+/// held it), re-asserting ``HWND_TOPMOST`` if pinned.
+pub fn set_tool_window(hwnd: HWND, on: bool) {
+    // SAFETY: plain style and visibility updates on this thread's own live window.
+    unsafe {
+        let current = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let next = if on {
+            (current | WS_EX_TOOLWINDOW) & !WS_EX_APPWINDOW
+        } else {
+            current & !WS_EX_TOOLWINDOW
+        };
+        if next == current {
+            return;
+        }
+        let was_visible = IsWindowVisible(hwnd) != 0;
+        let was_minimized = IsIconic(hwnd) != 0;
+        let was_foreground = GetForegroundWindow() == hwnd;
+        if was_visible {
+            ShowWindow(hwnd, SW_HIDE);
+        }
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next as isize);
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+        if was_visible {
+            let show = if !on && was_minimized {
+                SW_SHOWMINNOACTIVE
+            } else if was_foreground && (next & WS_EX_TRANSPARENT) == 0 {
+                SW_SHOW
+            } else {
+                SW_SHOWNOACTIVATE
+            };
+            ShowWindow(hwnd, show);
+            if was_foreground && !was_minimized && (next & WS_EX_TRANSPARENT) == 0 {
+                SetForegroundWindow(hwnd);
+            }
+            if next & WS_EX_TOPMOST != 0 {
+                set_topmost(hwnd, true);
+            }
+        }
+    }
+}
+
+fn to_snap_rect(r: RECT) -> snap::Rect {
+    snap::Rect::new(r.left, r.top, r.right, r.bottom)
+}
+
+/// Non-negative insets between ``GetWindowRect`` and DWM's visible frame
+/// (``DWMWA_EXTENDED_FRAME_BOUNDS``), returning ``Insets::ZERO`` whenever the
+/// window is hidden, minimised, or DWM returns an invalid rectangle.
+pub(crate) unsafe fn visible_insets(hwnd: HWND) -> snap::Insets {
+    // SAFETY (caller): ``hwnd`` is a live window on this thread.
+    unsafe {
+        if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+            return snap::Insets::ZERO;
+        }
+        let mut outer = RECT::default();
+        if GetWindowRect(hwnd, &mut outer) == 0 {
+            return snap::Insets::ZERO;
+        }
+        let mut visible = RECT::default();
+        let hr = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS as u32,
+            (&raw mut visible).cast(),
+            std::mem::size_of::<RECT>() as u32,
+        );
+        if hr < 0
+            || visible.right <= visible.left
+            || visible.bottom <= visible.top
+            || visible.left < outer.left
+            || visible.top < outer.top
+            || visible.right > outer.right
+            || visible.bottom > outer.bottom
+        {
+            return snap::Insets::ZERO;
+        }
+        snap::Insets::between(to_snap_rect(outer), to_snap_rect(visible))
+    }
+}
+
+/// Work area of the monitor hosting a drag: prefers the cursor's monitor when
+/// the pointer is inside ``rect`` (so multi-monitor drags snap cleanly to the
+/// destination display), falling back to ``MonitorFromRect`` (for keyboard
+/// moves and synthetic tests) and then ``monitor_work_area(hwnd)``.
+unsafe fn monitor_work_area_for_drag(hwnd: HWND, rect: &RECT) -> Option<RECT> {
+    // SAFETY (caller): ``hwnd`` is live; ``info`` is correctly sized.
+    unsafe {
+        let mut cursor = POINT::default();
+        let monitor = if GetCursorPos(&mut cursor) != 0 && PtInRect(rect, cursor) != 0 {
+            MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST)
+        } else {
+            MonitorFromRect(rect, MONITOR_DEFAULTTONEAREST)
+        };
+        if !monitor.is_null() {
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(monitor, &mut info) != 0 {
+                return Some(info.rcWork);
+            }
+        }
+        monitor_work_area(hwnd)
+    }
+}
+
+/// Answers ``WM_MOVING`` by gently snapping the window's visible border to the
+/// target monitor's work-area edges, corners, and top/bottom centre. Holding
+/// ``Shift`` alone temporarily disables snapping for fine placement (while
+/// ``Ctrl+Shift`` keeps snapping active for click-through HUD drags).
+///
+/// # Safety
+/// Call only from the window procedure of ``hwnd`` while handling ``WM_MOVING``.
+pub unsafe fn snap_moving(hwnd: HWND, lparam: LPARAM) {
+    let rect = lparam as *mut RECT;
+    if rect.is_null() {
+        return;
+    }
+    // SAFETY (caller): ``hwnd`` is live and ``rect`` is valid for ``WM_MOVING``.
+    unsafe {
+        // Pure Shift suppresses snapping; Ctrl+Shift keeps snapping active.
+        if GetAsyncKeyState(i32::from(VK_SHIFT)) < 0 && GetAsyncKeyState(i32::from(VK_CONTROL)) >= 0
+        {
+            return;
+        }
+        let proposed = *rect;
+        let Some(work) = monitor_work_area_for_drag(hwnd, &proposed) else {
+            return;
+        };
+        let insets = visible_insets(hwnd);
+        let threshold = snap::scaled_threshold(GetDpiForWindow(hwnd));
+        let snapped = snap::snap_moving(
+            to_snap_rect(proposed),
+            to_snap_rect(work),
+            insets,
+            threshold,
+        );
+        (*rect).left = snapped.left;
+        (*rect).top = snapped.top;
+        (*rect).right = snapped.right;
+        (*rect).bottom = snapped.bottom;
+    }
+}
+
+/// Docks a live, non-minimised window flush to ``anchor`` on its current
+/// monitor's work area, accounting for invisible DWM outer borders.
+///
+/// # Safety
+/// ``hwnd`` must be a live window of this thread.
+pub unsafe fn snap_to_anchor(hwnd: HWND, anchor: snap::SnapAnchor) {
+    // SAFETY (caller): ``hwnd`` is live on this thread.
+    unsafe {
+        if IsIconic(hwnd) != 0 {
+            return;
+        }
+        let mut current = RECT::default();
+        if GetWindowRect(hwnd, &mut current) == 0 {
+            return;
+        }
+        let Some(work) = monitor_work_area(hwnd) else {
+            return;
+        };
+        let outer_w = (current.right - current.left).max(0);
+        let outer_h = (current.bottom - current.top).max(0);
+        let insets = visible_insets(hwnd);
+        let target = snap::anchored_rect(anchor, (outer_w, outer_h), to_snap_rect(work), insets);
+        let mut flags = SWP_NOZORDER | SWP_NOACTIVATE;
+        if target.width() == outer_w && target.height() == outer_h {
+            flags |= SWP_NOSIZE;
+        }
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            target.left,
+            target.top,
+            target.width(),
+            target.height(),
+            flags,
         );
     }
 }
@@ -305,9 +595,14 @@ pub unsafe fn resize_for_mode(
             if let Some(strip) = strip {
                 saved.height = client_to_outer(hwnd, (0, strip.client_height)).1;
             }
+            let show_cmd = if IsWindowVisible(hwnd) != 0 {
+                SW_SHOWNORMAL
+            } else {
+                SW_HIDE
+            };
             let placement = WINDOWPLACEMENT {
                 length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
-                showCmd: SW_SHOWNORMAL as u32,
+                showCmd: show_cmd as u32,
                 rcNormalPosition: RECT {
                     left: saved.x,
                     top: saved.y,
@@ -388,6 +683,8 @@ pub fn bring_forward(hwnd: HWND) {
 ///
 /// # Safety
 /// ``hwnd`` must be a live window of this thread.
+// MinGW builds without the full dashboard leave ``window.rs`` out.
+#[allow(dead_code)]
 pub unsafe fn place(hwnd: HWND, saved: Option<WindowPlace>, default: (i32, i32)) -> bool {
     // SAFETY (caller): forwards the same live ``hwnd``.
     unsafe { place_with_mode(hwnd, saved, default, None) }

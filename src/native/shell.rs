@@ -52,7 +52,7 @@ use crate::tray::wide;
 
 /// Sent to a window when the pointer leaves it, once asked for with
 /// ``TrackMouseEvent``.
-const WM_MOUSELEAVE: u32 = 0x02A3;
+pub(crate) const WM_MOUSELEAVE: u32 = 0x02A3;
 
 /// Runs Slint's clock while something on the window is moving. A window
 /// with timers of its own numbers them from ``FIRST_OWN_TIMER``.

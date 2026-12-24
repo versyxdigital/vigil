@@ -383,6 +383,7 @@ pub fn show(ui: &CompactWindow, snapshot: &Snapshot) {
     let thresholds = &snapshot.usage_thresholds;
     let temp_thresholds = &snapshot.temp_thresholds;
     ui.set_cpu_value(percent(snapshot.cpu.usage).into());
+    ui.set_cpu_share(clamp_share(snapshot.cpu.usage));
     ui.set_cpu_band(reading_band(thresholds.cpu.band(snapshot.cpu.usage)));
     ui.set_cpu_name(snapshot.cpu.name.as_str().into());
     ui.set_cpu_detail(
@@ -410,6 +411,7 @@ pub fn show(ui: &CompactWindow, snapshot: &Snapshot) {
     if let Some(gpu) = &snapshot.gpu {
         let memory = Usage::of(gpu.mem.used, gpu.mem.total, gpu.mem.free);
         ui.set_gpu_value(percent(gpu.usage).into());
+        ui.set_gpu_share(clamp_share(gpu.usage));
         ui.set_gpu_band(reading_band(thresholds.gpu.band(gpu.usage)));
         ui.set_gpu_name(gpu_model(&gpu.name).into());
         let mut gpu_sub = format!("{} / {} {}", memory.used, memory.total, memory.unit);
@@ -419,6 +421,10 @@ pub fn show(ui: &CompactWindow, snapshot: &Snapshot) {
             gpu_sub.push_str(&format!(" · {rpm} RPM"));
         }
         ui.set_gpu_detail(gpu_sub.into());
+        let vram_label = short_vram(gpu.mem.used, gpu.mem.total);
+        ui.set_hud_gpu_vram(vram_label.into());
+        let vram_pct = vram_percent(&gpu.mem);
+        ui.set_hud_gpu_vram_band(reading_band(thresholds.gpu.band(vram_pct)));
         if gpu.temp > 0.0 && gpu.temp.is_finite() {
             ui.set_gpu_temperature(format!("{:.0} °C", gpu.temp).into());
             ui.set_hud_gpu_temp(format!("{:.0}°C", gpu.temp).into());
@@ -428,7 +434,10 @@ pub fn show(ui: &CompactWindow, snapshot: &Snapshot) {
             ui.set_hud_gpu_temp(SharedString::new());
         }
     } else {
+        ui.set_gpu_share(0.0);
         ui.set_hud_gpu_temp(SharedString::new());
+        ui.set_hud_gpu_vram(SharedString::new());
+        ui.set_hud_gpu_vram_band(ReadingBand::Normal);
     }
 
     let memory = Usage::of(snapshot.mem.used, snapshot.mem.total, snapshot.mem.free);
@@ -442,7 +451,7 @@ pub fn show(ui: &CompactWindow, snapshot: &Snapshot) {
         )
         .into(),
     );
-    ui.set_memory_share(snapshot.mem.percent as f32);
+    ui.set_memory_share(clamp_share(snapshot.mem.percent));
     let mem_detail = memory_detail(&memory, snapshot.mem.swap_total, snapshot.mem.swap_used);
     ui.set_memory_detail(mem_detail.into());
 
@@ -476,6 +485,9 @@ pub fn show(ui: &CompactWindow, snapshot: &Snapshot) {
         ui.set_battery_band(battery_band(battery));
         ui.set_battery_detail(battery_detail(battery).into());
         ui.set_battery_share(pct.unwrap_or(0.0) as f32);
+        ui.set_battery_charging(battery.state == "charging");
+    } else {
+        ui.set_battery_charging(false);
     }
 
     let had_gpu_column = ui.get_processes_gpu();
@@ -811,6 +823,76 @@ pub fn show_alerts(ui: &CompactWindow, response: &EventsResponse) {
     if let Some(rows) = changed(&ui.get_alerts(), rows) {
         ui.set_alerts(rows);
     }
+    sync_hud_alert(ui);
+}
+
+/// Computes the HUD strip's auto-hiding alert / degraded service indicator
+/// level (``0`` hidden, ``1`` warning, ``2`` critical) and concise tooltip.
+fn hud_alert_view(
+    active_count: i32,
+    alerts_severity: i32,
+    alerts_summary: &str,
+    services_overall: i32,
+    services_label: &str,
+) -> (i32, String) {
+    let alert_sev = if active_count > 0 {
+        alerts_severity.clamp(0, 2)
+    } else {
+        0
+    };
+    let svc_sev = match services_overall {
+        status::OFFLINE => 2,
+        status::SLOW => 1,
+        _ => 0,
+    };
+    let level = alert_sev.max(svc_sev);
+    if level == 0 {
+        return (0, String::new());
+    }
+    let tip = match (alert_sev > 0, svc_sev > 0) {
+        (true, true) => {
+            let summary = alerts_summary.trim();
+            if summary.is_empty() {
+                format!("Services: {services_label}")
+            } else {
+                format!("{summary} · Services: {services_label}")
+            }
+        }
+        (true, false) => {
+            let summary = alerts_summary.trim();
+            if summary.is_empty() {
+                "Active alert · Click to inspect".into()
+            } else if summary.chars().count() <= 36 {
+                format!("{summary} · Click to inspect")
+            } else {
+                summary.to_string()
+            }
+        }
+        (false, true) => format!("Services: {services_label} · Click to inspect"),
+        (false, false) => String::new(),
+    };
+    (level, tip)
+}
+
+/// Keeps ``hud_alert_level`` and ``hud_alert_tip`` synchronised with active
+/// alerts and degraded/offline service checks, skipping unchanged writes so
+/// idle ticks never cause repaints.
+fn sync_hud_alert(ui: &CompactWindow) {
+    let summary = ui.get_alerts_summary();
+    let svc_label = ui.get_services_label();
+    let (level, tip) = hud_alert_view(
+        ui.get_alerts_active_count(),
+        ui.get_alerts_severity(),
+        summary.as_str(),
+        ui.get_services_overall(),
+        svc_label.as_str(),
+    );
+    if ui.get_hud_alert_level() != level {
+        ui.set_hud_alert_level(level);
+    }
+    if ui.get_hud_alert_tip().as_str() != tip {
+        ui.set_hud_alert_tip(tip.into());
+    }
 }
 
 /// Concise header sentence for the compact alerts banner.
@@ -982,18 +1064,27 @@ fn format_onset_processes(procs: &[IncidentProcess]) -> String {
     format!("At onset: {}", items.join(" · "))
 }
 
-/// Shows what the service checks last found.
+/// Shows what the service checks last found. In HUD mode, updates only the
+/// overall health verdict and auto-hiding alert dot so 30 s probe latency
+/// jitter never rebuilds the hidden compact rows or drops HUD hover state.
 pub fn show_services(ui: &CompactWindow, probes: &[ProbeResult]) {
     let rows: Vec<ServiceRow> = probes.iter().map(service_row).collect();
     let (overall, label) = overall(&rows);
-    ui.set_services_overall(overall);
-    ui.set_services_label(label.into());
-    if let Some(rows) = changed(&ui.get_services(), rows) {
+    if ui.get_services_overall() != overall {
+        ui.set_services_overall(overall);
+    }
+    if ui.get_services_label().as_str() != label {
+        ui.set_services_label(label.into());
+    }
+    if !ui.get_hud()
+        && let Some(rows) = changed(&ui.get_services(), rows)
+    {
         ui.set_services(rows);
         // Service links are rebuilt with the model, so any link that was under
         // the pointer may have gone without sending a hover exit.
         ui.invoke_forget_pointer();
     }
+    sync_hud_alert(ui);
 }
 
 /// How a check stands, as ``ui/compact.slint`` numbers it.
@@ -1270,6 +1361,47 @@ fn percent(value: f64) -> String {
         format!("{value:.1}")
     } else {
         "–".into()
+    }
+}
+
+/// Finite, clamped utilisation share (``0.0..=100.0``) for Slint meters and
+/// HUD 2 px micro-bars.
+fn clamp_share(value: f64) -> f32 {
+    if value.is_finite() {
+        value.clamp(0.0, 100.0) as f32
+    } else {
+        0.0
+    }
+}
+
+/// Compact GPU VRAM readout for the 36 px HUD strip (e.g. ``2.6/8G``,
+/// ``0.8/11.5G``, or ``512/512M`` for sub-GiB cards). Empty when total VRAM
+/// is missing or non-finite.
+fn short_vram(used_gib: f64, total_gib: f64) -> String {
+    if !used_gib.is_finite() || !total_gib.is_finite() || total_gib <= 0.0 {
+        return String::new();
+    }
+    let used = used_gib.max(0.0);
+    if total_gib >= 1.0 {
+        let total_str = if (total_gib - total_gib.round()).abs() < 0.05 {
+            format!("{:.0}", total_gib.round())
+        } else {
+            format!("{total_gib:.1}")
+        };
+        format!("{used:.1}/{total_str}G")
+    } else {
+        format!("{:.0}/{:.0}M", used * 1024.0, total_gib * 1024.0)
+    }
+}
+
+/// Computes GPU VRAM utilisation percentage safely for threshold banding.
+fn vram_percent(mem: &crate::snapshot::GpuMemory) -> f64 {
+    if mem.percent.is_finite() {
+        mem.percent.clamp(0.0, 100.0)
+    } else if mem.used.is_finite() && mem.total.is_finite() && mem.total > 0.0 {
+        (mem.used / mem.total * 100.0).clamp(0.0, 100.0)
+    } else {
+        0.0
     }
 }
 
@@ -2373,6 +2505,97 @@ mod tests {
         assert_eq!(
             process_instances(Some(8), &[4096, 1024, 2048, 3072, 5120]),
             "PIDs 4096, 1024, 2048, 3072, 5120 (+3)"
+        );
+    }
+
+    #[test]
+    fn hud_vram_share_and_alert_view_helpers_handle_edges() {
+        use super::{clamp_share, hud_alert_view, short_vram, status, vram_percent};
+        use crate::snapshot::GpuMemory;
+
+        // ``clamp_share`` guards NaN/Inf and bounds to [0, 100].
+        assert_eq!(clamp_share(f64::NAN), 0.0);
+        assert_eq!(clamp_share(f64::INFINITY), 0.0);
+        assert_eq!(clamp_share(-5.0), 0.0);
+        assert_eq!(clamp_share(42.5), 42.5);
+        assert_eq!(clamp_share(140.0), 100.0);
+
+        // ``short_vram`` handles whole GiB, fractional GiB, sub-GiB MiB, and invalid inputs.
+        assert_eq!(short_vram(2.6, 8.0), "2.6/8G");
+        assert_eq!(short_vram(11.5, 12.0), "11.5/12G");
+        assert_eq!(short_vram(0.8, 11.5), "0.8/11.5G");
+        assert_eq!(short_vram(-0.2, 8.0), "0.0/8G");
+        assert_eq!(short_vram(0.25, 0.5), "256/512M");
+        assert_eq!(short_vram(1.0, 0.0), "");
+        assert_eq!(short_vram(f64::NAN, 8.0), "");
+        assert_eq!(short_vram(1.0, f64::INFINITY), "");
+
+        // ``vram_percent`` prefers finite percent and falls back cleanly to used/total.
+        assert_eq!(
+            vram_percent(&GpuMemory {
+                used: 4.0,
+                total: 8.0,
+                free: 4.0,
+                percent: 52.0,
+            }),
+            52.0
+        );
+        assert_eq!(
+            vram_percent(&GpuMemory {
+                used: 6.0,
+                total: 8.0,
+                free: 2.0,
+                percent: f64::NAN,
+            }),
+            75.0
+        );
+        assert_eq!(
+            vram_percent(&GpuMemory {
+                used: 0.0,
+                total: 0.0,
+                free: 0.0,
+                percent: f64::NAN,
+            }),
+            0.0
+        );
+
+        // ``hud_alert_view`` hides when all clear and escalates to worst severity.
+        assert_eq!(
+            hud_alert_view(0, 0, "All clear", status::ONLINE, "ALL OPERATIONAL"),
+            (0, String::new())
+        );
+        assert_eq!(
+            hud_alert_view(
+                1,
+                1,
+                "1 active · CPU usage",
+                status::ONLINE,
+                "ALL OPERATIONAL"
+            ),
+            (1, "1 active · CPU usage · Click to inspect".into())
+        );
+        assert_eq!(
+            hud_alert_view(0, 0, "All clear", status::SLOW, "DEGRADED"),
+            (1, "Services: DEGRADED · Click to inspect".into())
+        );
+        assert_eq!(
+            hud_alert_view(0, 0, "All clear", status::OFFLINE, "1 DOWN"),
+            (2, "Services: 1 DOWN · Click to inspect".into())
+        );
+        // Combined alert + degraded service picks the max severity and joins both.
+        assert_eq!(
+            hud_alert_view(1, 1, "1 active · CPU usage", status::OFFLINE, "1 DOWN"),
+            (2, "1 active · CPU usage · Services: 1 DOWN".into())
+        );
+        assert_eq!(
+            hud_alert_view(2, 2, "2 active alerts", status::SLOW, "DEGRADED"),
+            (2, "2 active alerts · Services: DEGRADED".into())
+        );
+        // Long summary omits the click suffix so the pill stays crisp.
+        let long_summary = "1 active · Slow service (https://very-long-hostname.example.com)";
+        assert_eq!(
+            hud_alert_view(1, 1, long_summary, status::ONLINE, "ALL OPERATIONAL"),
+            (1, long_summary.into())
         );
     }
 }

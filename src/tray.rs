@@ -147,6 +147,8 @@ const WM_ALERT_STATE: u32 = WM_APP + 5;
 const WM_TRAY_TELEMETRY: u32 = WM_APP + 6;
 /// Identifier registered with ``RegisterHotKey`` for toggling Vigil's window.
 const HOTKEY_ID: i32 = 1;
+/// Identifier registered with ``RegisterHotKey`` for toggling click-through HUD.
+const HOTKEY_CLICK_THROUGH_ID: i32 = 2;
 /// Maximum queued desktop alert notifications waiting for the tray thread.
 const MAX_PENDING_ALERTS: usize = 8;
 /// Held by the running copy, whatever its mode. ``Global\`` makes it one
@@ -819,6 +821,8 @@ struct State {
     tray_meter: bool,
     hotkey: String,
     hotkey_registered: bool,
+    click_through_hotkey: String,
+    click_through_hotkey_registered: bool,
     requests: UnboundedSender<Request>,
     taskbar_created: u32,
     connections: Arc<AtomicUsize>,
@@ -1071,6 +1075,41 @@ pub(crate) struct LiveDesktopState {
     pub tray_meter: bool,
     pub hotkey: String,
     pub hotkey_registered: bool,
+    pub click_through_hotkey: String,
+    pub click_through_hotkey_registered: bool,
+}
+
+/// Pure fallback desktop state derived from ``window.json`` when the tray
+/// window is not active (such as in headless tests or non-tray runs).
+fn fallback_desktop_state(prefs: &config::DesktopPrefs) -> LiveDesktopState {
+    let canonical = parse_hotkey(&prefs.hotkey)
+        .ok()
+        .flatten()
+        .map(|hk| hk.canonical)
+        .unwrap_or_default();
+    let registered = !canonical.is_empty();
+    let ct_canonical = parse_hotkey(&prefs.click_through_hotkey)
+        .ok()
+        .flatten()
+        .map(|hk| hk.canonical)
+        .unwrap_or_default();
+    let ct_registered = !ct_canonical.is_empty() && ct_canonical != canonical;
+    LiveDesktopState {
+        tray_meter: prefs.tray_meter,
+        hotkey: canonical,
+        hotkey_registered: registered,
+        click_through_hotkey: ct_canonical,
+        click_through_hotkey_registered: ct_registered,
+    }
+}
+
+/// Rejects assigning the same non-empty hotkey chord to both the show/hide
+/// shortcut and the Click-through HUD shortcut.
+fn check_hotkey_collision(canonical: &str, other: &str, other_label: &str) -> Result<(), String> {
+    if !canonical.is_empty() && canonical == other {
+        return Err(format!("That shortcut is already used {other_label}."));
+    }
+    Ok(())
 }
 
 pub(crate) fn live_desktop_state() -> LiveDesktopState {
@@ -1080,21 +1119,23 @@ pub(crate) fn live_desktop_state() -> LiveDesktopState {
                 tray_meter: s.tray_meter,
                 hotkey: s.hotkey.clone(),
                 hotkey_registered: s.hotkey_registered,
+                click_through_hotkey: s.click_through_hotkey.clone(),
+                click_through_hotkey_registered: s.click_through_hotkey_registered,
             }
         } else {
-            let prefs = config::desktop_prefs();
-            let canonical = parse_hotkey(&prefs.hotkey)
-                .ok()
-                .flatten()
-                .map(|hk| hk.canonical)
-                .unwrap_or_default();
-            let registered = !canonical.is_empty();
-            LiveDesktopState {
-                tray_meter: prefs.tray_meter,
-                hotkey: canonical,
-                hotkey_registered: registered,
-            }
+            fallback_desktop_state(&config::desktop_prefs())
         }
+    })
+}
+
+/// Active global click-through hotkey chord when successfully registered,
+/// used to annotate the HUD context menu with its live shortcut hint.
+pub(crate) fn active_click_through_hotkey() -> Option<String> {
+    STATE.with_borrow(|s| {
+        s.as_ref().and_then(|s| {
+            (s.click_through_hotkey_registered && !s.click_through_hotkey.is_empty())
+                .then(|| s.click_through_hotkey.clone())
+        })
     })
 }
 
@@ -1127,15 +1168,32 @@ pub(crate) fn set_hotkey(chord: &str) -> Result<String, String> {
         .map(|hk| hk.canonical.clone())
         .unwrap_or_default();
 
-    let (hwnd, previous_hotkey, had_hotkey, ending) = STATE.with_borrow(|s| {
-        s.as_ref()
-            .map_or((std::ptr::null_mut(), String::new(), false, false), |s| {
-                (s.hwnd, s.hotkey.clone(), s.hotkey_registered, s.ending)
-            })
+    let (hwnd, previous_hotkey, had_hotkey, other_hotkey, ending) = STATE.with_borrow(|s| {
+        s.as_ref().map_or_else(
+            || {
+                let prefs = config::desktop_prefs();
+                let other = parse_hotkey(&prefs.click_through_hotkey)
+                    .ok()
+                    .flatten()
+                    .map(|hk| hk.canonical)
+                    .unwrap_or_default();
+                (std::ptr::null_mut(), String::new(), false, other, false)
+            },
+            |s| {
+                (
+                    s.hwnd,
+                    s.hotkey.clone(),
+                    s.hotkey_registered,
+                    s.click_through_hotkey.clone(),
+                    s.ending,
+                )
+            },
+        )
     });
     if ending {
         return Err("Vigil is closing.".into());
     }
+    check_hotkey_collision(&canonical, &other_hotkey, "for Click-through HUD")?;
     if hwnd.is_null() {
         let mut prefs = config::desktop_prefs();
         prefs.hotkey = canonical.clone();
@@ -1179,6 +1237,90 @@ pub(crate) fn set_hotkey(chord: &str) -> Result<String, String> {
     });
     let mut prefs = config::desktop_prefs();
     prefs.hotkey = canonical.clone();
+    config::remember_desktop_prefs(&prefs);
+    Ok(canonical)
+}
+
+/// Registers, updates, or clears the dedicated global hotkey that toggles
+/// Click-through HUD from any app, rejecting collisions with the show/hide
+/// hotkey and persisting to ``window.json`` only if registration succeeds.
+pub(crate) fn set_click_through_hotkey(chord: &str) -> Result<String, String> {
+    let parsed = parse_hotkey(chord)?;
+    let canonical = parsed
+        .as_ref()
+        .map(|hk| hk.canonical.clone())
+        .unwrap_or_default();
+
+    let (hwnd, previous_hotkey, had_hotkey, other_hotkey, ending) = STATE.with_borrow(|s| {
+        s.as_ref().map_or_else(
+            || {
+                let prefs = config::desktop_prefs();
+                let other = parse_hotkey(&prefs.hotkey)
+                    .ok()
+                    .flatten()
+                    .map(|hk| hk.canonical)
+                    .unwrap_or_default();
+                (std::ptr::null_mut(), String::new(), false, other, false)
+            },
+            |s| {
+                (
+                    s.hwnd,
+                    s.click_through_hotkey.clone(),
+                    s.click_through_hotkey_registered,
+                    s.hotkey.clone(),
+                    s.ending,
+                )
+            },
+        )
+    });
+    if ending {
+        return Err("Vigil is closing.".into());
+    }
+    check_hotkey_collision(&canonical, &other_hotkey, "to toggle the Vigil window")?;
+    if hwnd.is_null() {
+        let mut prefs = config::desktop_prefs();
+        prefs.click_through_hotkey = canonical.clone();
+        config::remember_desktop_prefs(&prefs);
+        return Ok(canonical);
+    }
+
+    if previous_hotkey != canonical || (!had_hotkey && parsed.is_some()) {
+        // SAFETY: unregistering/registering a hotkey owned by this thread's
+        // live tray window.
+        unsafe {
+            let _ = UnregisterHotKey(hwnd, HOTKEY_CLICK_THROUGH_ID);
+            if let Some(hk) = &parsed
+                && RegisterHotKey(hwnd, HOTKEY_CLICK_THROUGH_ID, hk.mods, hk.vk) == 0
+            {
+                let err = GetLastError();
+                if had_hotkey && let Ok(Some(prev)) = parse_hotkey(&previous_hotkey) {
+                    let restored =
+                        RegisterHotKey(hwnd, HOTKEY_CLICK_THROUGH_ID, prev.mods, prev.vk) != 0;
+                    STATE.with_borrow_mut(|s| {
+                        if let Some(s) = s.as_mut() {
+                            s.click_through_hotkey_registered = restored;
+                        }
+                    });
+                }
+                if err == ERROR_HOTKEY_ALREADY_REGISTERED {
+                    return Err(format!(
+                        "{} is already used by another program.",
+                        hk.canonical
+                    ));
+                }
+                return Err(format!("Couldn't register {} (error {err}).", hk.canonical));
+            }
+        }
+    }
+
+    STATE.with_borrow_mut(|state| {
+        if let Some(state) = state.as_mut() {
+            state.click_through_hotkey = canonical.clone();
+            state.click_through_hotkey_registered = parsed.is_some();
+        }
+    });
+    let mut prefs = config::desktop_prefs();
+    prefs.click_through_hotkey = canonical.clone();
     config::remember_desktop_prefs(&prefs);
     Ok(canonical)
 }
@@ -1244,6 +1386,7 @@ fn session_ending(hwnd: HWND) {
     // SAFETY: plain calls for this thread's own window and its icon.
     unsafe {
         let _ = UnregisterHotKey(hwnd, HOTKEY_ID);
+        let _ = UnregisterHotKey(hwnd, HOTKEY_CLICK_THROUGH_ID);
         KillTimer(hwnd, ICON_TIMER);
         Shell_NotifyIconW(NIM_DELETE, &icon);
     }
@@ -1365,6 +1508,34 @@ fn run(
             }
         }
 
+        let mut ct_hotkey_registered = false;
+        let mut canonical_ct_hotkey = String::new();
+        match parse_hotkey(&desktop_prefs.click_through_hotkey) {
+            Ok(Some(hk)) => {
+                canonical_ct_hotkey = hk.canonical.clone();
+                if canonical_ct_hotkey == canonical_hotkey {
+                    tracing::warn!(
+                        "Ignoring click-through hotkey {}: already assigned to toggle Vigil",
+                        hk.canonical
+                    );
+                } else if RegisterHotKey(hwnd, HOTKEY_CLICK_THROUGH_ID, hk.mods, hk.vk) != 0 {
+                    ct_hotkey_registered = true;
+                } else {
+                    tracing::warn!(
+                        "Click-through hotkey {} is already used by another program",
+                        hk.canonical
+                    );
+                }
+            }
+            Ok(None) => {}
+            Err(why) => {
+                tracing::warn!(
+                    "Ignoring saved click-through hotkey {:?}: {why}",
+                    desktop_prefs.click_through_hotkey
+                );
+            }
+        }
+
         STATE.set(Some(State {
             hwnd,
             icon,
@@ -1377,6 +1548,8 @@ fn run(
             tray_meter: desktop_prefs.tray_meter,
             hotkey: canonical_hotkey,
             hotkey_registered,
+            click_through_hotkey: canonical_ct_hotkey,
+            click_through_hotkey_registered: ct_hotkey_registered,
             requests,
             taskbar_created,
             connections,
@@ -1500,7 +1673,10 @@ unsafe fn show_menu(hwnd: HWND) {
     let snooze_2h = wide("Mute alerts (2 hrs)");
     let snooze_resume = wide("Resume alerts");
     let hud_click_through = config::window_look().hud_click_through;
-    let hud_click_through_label = wide("Click-through HUD");
+    let hud_click_through_label = match active_click_through_hotkey() {
+        Some(chord) => wide(format!("Click-through HUD\t{chord}")),
+        None => wide("Click-through HUD"),
+    };
     let address = wide(url.unwrap_or_default());
     let toggle = wide(if serving {
         "Stop serving"
@@ -1736,11 +1912,11 @@ fn snooze_alerts(minutes: u32) {
     }
 }
 
-/// Toggles click-through on the horizontal HUD strip from the tray menu so the
-/// user can always recover interactivity even while the strip passes clicks.
-fn toggle_hud_click_through() {
-    let next = !config::window_look().hud_click_through;
-    compact::set_hud_click_through(next);
+/// Toggles click-through on the horizontal HUD strip from the tray menu or
+/// dedicated global hotkey so the user can always recover interactivity even
+/// while the strip passes clicks.
+fn toggle_hud_click_through(with_toast: bool) {
+    compact::toggle_hud_click_through(with_toast);
 }
 
 /// Shows Settings: Vigil's own window. If that can't be opened, the
@@ -2073,6 +2249,10 @@ unsafe extern "system" fn window_proc(
                 toggle_vigil();
                 0
             }
+            WM_HOTKEY if wparam as i32 == HOTKEY_CLICK_THROUGH_ID => {
+                toggle_hud_click_through(true);
+                0
+            }
             WM_COMMAND => {
                 match wparam & 0xFFFF {
                     ID_RESTART => send(Request::Restart(None)),
@@ -2104,7 +2284,7 @@ unsafe extern "system" fn window_proc(
                     ID_SNOOZE_30M => snooze_alerts(30),
                     ID_SNOOZE_2H => snooze_alerts(120),
                     ID_SNOOZE_RESUME => snooze_alerts(0),
-                    ID_HUD_CLICK_THROUGH => toggle_hud_click_through(),
+                    ID_HUD_CLICK_THROUGH => toggle_hud_click_through(false),
                     _ => {}
                 }
                 0
@@ -2143,6 +2323,7 @@ unsafe extern "system" fn window_proc(
             }
             WM_DESTROY => {
                 let _ = UnregisterHotKey(hwnd, HOTKEY_ID);
+                let _ = UnregisterHotKey(hwnd, HOTKEY_CLICK_THROUGH_ID);
                 let icon = STATE.with_borrow(|s| s.as_ref().map(|s| s.icon));
                 if let Some(icon) = icon {
                     Shell_NotifyIconW(NIM_DELETE, &icon);
@@ -2367,5 +2548,41 @@ mod tests {
             update_menu_label(&mgr.snapshot()),
             "Install update (v1.3.0)"
         );
+    }
+
+    #[test]
+    fn hotkey_collision_and_fallback_desktop_state_reject_duplicates() {
+        use super::{check_hotkey_collision, fallback_desktop_state};
+        use crate::config::DesktopPrefs;
+
+        // Disjoint or empty chords are allowed; matching non-empty chords fail.
+        assert!(check_hotkey_collision("", "", "for Click-through HUD").is_ok());
+        assert!(
+            check_hotkey_collision("Ctrl+Shift+V", "Ctrl+Shift+X", "for Click-through HUD").is_ok()
+        );
+        let err = check_hotkey_collision("Ctrl+Shift+V", "Ctrl+Shift+V", "for Click-through HUD")
+            .unwrap_err();
+        assert_eq!(err, "That shortcut is already used for Click-through HUD.");
+
+        // Fallback desktop state canonicalises chords and marks colliding click-through unregistered.
+        let distinct = fallback_desktop_state(&DesktopPrefs {
+            tray_meter: true,
+            hotkey: "ctrl+shift+v".into(),
+            click_through_hotkey: "ctrl+shift+x".into(),
+        });
+        assert!(distinct.tray_meter);
+        assert_eq!(distinct.hotkey, "Ctrl+Shift+V");
+        assert!(distinct.hotkey_registered);
+        assert_eq!(distinct.click_through_hotkey, "Ctrl+Shift+X");
+        assert!(distinct.click_through_hotkey_registered);
+
+        let colliding = fallback_desktop_state(&DesktopPrefs {
+            tray_meter: false,
+            hotkey: "Ctrl+Shift+V".into(),
+            click_through_hotkey: "ctrl+shift+v".into(),
+        });
+        assert!(colliding.hotkey_registered);
+        assert_eq!(colliding.click_through_hotkey, "Ctrl+Shift+V");
+        assert!(!colliding.click_through_hotkey_registered);
     }
 }

@@ -943,8 +943,10 @@ fn thresholds_and_alerts_can_be_saved_and_tested() {
 
 #[test]
 fn desktop_and_tray_controls_emit_requests_and_render_cleanly() {
-    let mut shown = Shown::new(420, 740, 1.0, true, CONNECTIONS);
-    shown.view.show_desktop(true, true, "Ctrl+Shift+V", true);
+    let mut shown = Shown::new(420, 1080, 1.0, true, CONNECTIONS);
+    shown
+        .view
+        .show_desktop(true, true, "Ctrl+Shift+V", true, "Ctrl+Shift+X", true);
     shown.paint();
     shown.save("settings-connections-full");
 
@@ -952,16 +954,20 @@ fn desktop_and_tray_controls_emit_requests_and_render_cleanly() {
     assert!(form.get_start_with_windows());
     assert!(form.get_tray_meter());
     assert_eq!(form.get_hotkey(), "Ctrl+Shift+V");
+    assert_eq!(form.get_click_through_hotkey(), "Ctrl+Shift+X");
+    assert!(form.get_click_through_hotkey_registered());
 
     form.invoke_set_start_with_windows(false);
     form.invoke_set_tray_meter(false);
     form.invoke_set_hotkey("Ctrl+Alt+V".into());
+    form.invoke_set_click_through_hotkey("Ctrl+Alt+X".into());
     assert_eq!(
         shown.asked(),
         vec![
             Request::StartWithWindows(false),
             Request::TrayMeter(false),
             Request::Hotkey("Ctrl+Alt+V".into()),
+            Request::ClickThroughHotkey("Ctrl+Alt+X".into()),
         ]
     );
 
@@ -1220,34 +1226,190 @@ fn alerts_snooze_renders_muted_state_and_emits_requests() {
 
 #[test]
 fn hud_strip_preferences_render_and_emit_requests() {
-    let mut shown = Shown::new(420, 820, 1.0, true, CONNECTIONS);
-    shown.view.show_hud_prefs(false, true, true, false);
+    use crate::config::HudPrefs;
+
+    let mut shown = Shown::new(420, 1080, 1.0, true, CONNECTIONS);
+    let initial = HudPrefs {
+        opacity: 85,
+        hover_brighten: true,
+        show_vram: true,
+        show_battery: true,
+        ..HudPrefs::default()
+    };
+    shown.view.show_hud_prefs(initial);
     shown.paint();
     shown.save("settings-connections-hud");
 
     let form = shown.form();
     assert!(!form.get_hud_click_through());
+    assert!(!form.get_hud_hide_taskbar());
+    assert_eq!(form.get_hud_opacity(), 85);
+    assert!(form.get_hud_hover_brighten());
     assert!(form.get_hud_show_temps());
+    assert!(form.get_hud_show_vram());
     assert!(form.get_hud_show_net());
     assert!(!form.get_hud_show_disk());
+    assert!(form.get_hud_show_battery());
 
     form.invoke_set_hud_click_through(true);
+    form.invoke_set_hud_hide_taskbar(true);
+    form.invoke_preview_hud_opacity(72);
+    form.invoke_set_hud_opacity(72);
     form.invoke_set_hud_show_disk(true);
     form.invoke_set_hud_show_net(false);
+    // Out-of-range opacity values clamp safely to 60..=100.
+    form.invoke_preview_hud_opacity(20);
+    form.invoke_set_hud_opacity(150);
+
+    let step1 = HudPrefs {
+        click_through: true,
+        ..initial
+    };
+    let step2 = HudPrefs {
+        hide_taskbar: true,
+        ..step1
+    };
+    let step3 = HudPrefs {
+        opacity: 72,
+        ..step2
+    };
+    let step4 = HudPrefs {
+        show_disk: true,
+        ..step3
+    };
+    let step5 = HudPrefs {
+        show_net: false,
+        ..step4
+    };
+    let step6 = HudPrefs {
+        opacity: 100,
+        ..step5
+    };
     assert_eq!(
         shown.asked(),
         vec![
-            Request::HudClickThrough(true),
-            Request::HudItems {
-                temps: true,
-                net: true,
-                disk: true,
-            },
-            Request::HudItems {
-                temps: true,
-                net: false,
-                disk: true,
-            },
+            Request::HudPrefs(step1),
+            Request::HudPrefs(step2),
+            Request::PreviewHudOpacity(72),
+            Request::HudPrefs(step3),
+            Request::HudPrefs(step4),
+            Request::HudPrefs(step5),
+            Request::PreviewHudOpacity(60),
+            Request::HudPrefs(step6),
         ]
+    );
+}
+
+#[test]
+fn opacity_slider_drag_preview_commit_and_capture_loss() {
+    use crate::config::HudPrefs;
+
+    let initial = HudPrefs {
+        hide_taskbar: true,
+        opacity: 80,
+        hover_brighten: true,
+        show_vram: true,
+        show_battery: true,
+        ..HudPrefs::default()
+    };
+
+    // Full Connections tab previews (dark + light) showing all HUD overlay controls
+    // and both global hotkey pickers unclipped.
+    let mut dark = Shown::new(420, 1080, 1.0, true, CONNECTIONS);
+    dark.view.show_hud_prefs(initial);
+    dark.view
+        .show_desktop(true, true, "Ctrl+Shift+V", true, "Ctrl+Shift+X", true);
+    dark.paint();
+    dark.save("settings-connections-hud-overlay-dark");
+
+    let mut light = Shown::new(420, 1080, 1.0, false, CONNECTIONS);
+    light.view.show_hud_prefs(initial);
+    light
+        .view
+        .show_desktop(true, true, "Ctrl+Shift+V", true, "Ctrl+Shift+X", true);
+    light.paint();
+    light.save("settings-connections-hud-overlay-light");
+
+    // Locate the OpacitySlider track vertically by scanning at x = 120 (well
+    // past the left-aligned Toggle pills) inside LivePanel (y in 520..760).
+    let violet = [0x8b_u8, 0x5c, 0xf6];
+    let slider_y = (520..760)
+        .find(|&y| {
+            let p = dark.at(120.0, y as f32);
+            p[0].abs_diff(violet[0]) < 20
+                && p[1].abs_diff(violet[1]) < 20
+                && p[2].abs_diff(violet[2]) < 20
+        })
+        .expect("OpacitySlider violet fill bar should be visible on Connections tab")
+        as f32;
+
+    // 1) Press near left end -> preview only; drag to middle -> preview; release -> single commit.
+    let left_pos = LogicalPosition::new(25.0, slider_y);
+    let mid_pos = LogicalPosition::new(190.0, slider_y);
+    let button = PointerEventButton::Left;
+    dark.surface
+        .send(WindowEvent::PointerMoved { position: left_pos });
+    dark.surface.send(WindowEvent::PointerPressed {
+        position: left_pos,
+        button,
+    });
+    dark.paint();
+    let after_down = dark.asked();
+    assert!(
+        matches!(after_down.as_slice(), [Request::PreviewHudOpacity(v)] if *v <= 63),
+        "expected left-edge preview near 60%, got {after_down:?}"
+    );
+
+    // Simulated LOOK_TIMER poll while previewing preserves Form.hud_opacity while
+    // syncing other prefs cleanly.
+    dark.view.show_hud_prefs_with_opacity(
+        HudPrefs {
+            opacity: 100,
+            show_disk: true,
+            ..initial
+        },
+        false,
+    );
+    assert!(dark.form().get_hud_show_disk());
+    assert!(dark.form().get_hud_opacity() <= 63);
+
+    dark.surface
+        .send(WindowEvent::PointerMoved { position: mid_pos });
+    dark.paint();
+    let after_move = dark.asked();
+    assert!(
+        matches!(after_move.as_slice(), [Request::PreviewHudOpacity(v)] if (75..=85).contains(v)),
+        "expected mid-track preview around 80%, got {after_move:?}"
+    );
+
+    dark.surface.send(WindowEvent::PointerReleased {
+        position: mid_pos,
+        button,
+    });
+    dark.paint();
+    let after_up = dark.asked();
+    assert!(
+        matches!(after_up.as_slice(), [Request::HudPrefs(p)] if (75..=85).contains(&p.opacity) && p.show_disk),
+        "expected single committed HudPrefs preserving show_disk, got {after_up:?}"
+    );
+
+    // 2) Capture loss (PointerExited without PointerReleased, matching
+    // Shell::lose_capture()) commits the dragged opacity cleanly once.
+    let right_pos = LogicalPosition::new(340.0, slider_y);
+    dark.surface.send(WindowEvent::PointerMoved {
+        position: right_pos,
+    });
+    dark.surface.send(WindowEvent::PointerPressed {
+        position: right_pos,
+        button,
+    });
+    dark.paint();
+    let _ = dark.asked();
+    dark.surface.send(WindowEvent::PointerExited);
+    dark.paint();
+    let on_loss = dark.asked();
+    assert!(
+        matches!(on_loss.as_slice(), [Request::HudPrefs(p)] if p.opacity >= 95),
+        "expected capture-loss commit near 100%, got {on_loss:?}"
     );
 }

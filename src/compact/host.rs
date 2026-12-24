@@ -27,23 +27,28 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_INSUFFICIENT_BUFFER, GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT,
     RECT, WPARAM,
 };
-use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, PtInRect, ScreenToClient};
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::Threading::{
     OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetCapture, GetKeyState};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, GetCapture, GetKeyState, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT,
+    TrackMouseEvent,
+};
 use windows_sys::Win32::UI::Shell::{
     ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems, ShellExecuteW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DefWindowProcW, DestroyMenu, GetClientRect, GetCursorPos,
-    HTCAPTION, HTCLIENT, IDC_HAND, IsIconic, IsWindowVisible, KillTimer, LoadCursorW, MF_CHECKED,
-    MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, PostMessageW, SW_MINIMIZE, SW_SHOWNORMAL,
+    GetForegroundWindow, GetWindowRect, HMENU, HTCAPTION, HTCLIENT, IDC_HAND, IsIconic,
+    IsWindowVisible, KillTimer, LoadCursorW, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR,
+    MF_STRING, PostMessageW, SW_HIDE, SW_MINIMIZE, SW_SHOW, SW_SHOWNOACTIVATE, SW_SHOWNORMAL,
     SetCursor, SetForegroundWindow, SetTimer, ShowWindow, TPM_NONOTIFY, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DPICHANGED, WM_KEYDOWN,
-    WM_NCRBUTTONUP, WM_NULL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_TIMER,
-    WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW,
+    TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DPICHANGED,
+    WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_MOUSEMOVE, WM_MOVING, WM_NCMOUSELEAVE,
+    WM_NCMOUSEMOVE, WM_NCRBUTTONUP, WM_NULL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE,
+    WM_TIMER, WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW, WindowFromPoint,
 };
 
 use super::shortcuts::{self, Modifiers, Shortcut};
@@ -51,11 +56,13 @@ use super::spark::HISTORY;
 use super::view::{self, History};
 use crate::alerts::AlertEngine;
 use crate::config::{
-    self, ProcessSort as ConfigProcessSort, WindowKind, WindowLook, WindowPlace, is_web_address,
+    self, HudPrefs, ProcessSort as ConfigProcessSort, WindowKind, WindowLook, WindowPlace,
+    is_web_address,
 };
 use crate::frame;
 use crate::history::HistoryStore;
-use crate::native::shell::{self, BarHit, FIRST_OWN_TIMER, Make, Shell};
+use crate::native::shell::{self, BarHit, FIRST_OWN_TIMER, Make, Shell, WM_MOUSELEAVE};
+use crate::native::snap::{self, SnapAnchor};
 use crate::native::surface;
 use crate::native::ui::{Charts, CompactWindow, Host, ProcessSort as UiProcessSort, Theme};
 use crate::sampler::{SamplerDemand, SamplerStats};
@@ -78,8 +85,10 @@ const HUD_MIN_SIZE: (i32, i32) = (320, HUD_HEIGHT);
 const HUD_BASE_WIDTH: i32 = 288;
 const HUD_GPU_WIDTH: i32 = 80;
 const HUD_TEMP_WIDTH: i32 = 32;
+const HUD_VRAM_WIDTH: i32 = 88;
 const HUD_NET_WIDTH: i32 = 108;
 const HUD_DISK_WIDTH: i32 = 88;
+const HUD_BATTERY_WIDTH: i32 = 72;
 /// How much taller the first size is on a machine with a graphics card,
 /// which has a card more to fit: the card and the gap under it.
 const GPU_CARD_HEIGHT: i32 = 46 + 6;
@@ -107,6 +116,9 @@ const WM_UPDATE: u32 = WM_APP + 4;
 const WM_ALERTS: u32 = WM_APP + 5;
 /// Posted when the supervisor's public server ``Status`` changes.
 const WM_SERVER_STATUS: u32 = WM_APP + 6;
+/// Posted when the shared ``ProbeRunner`` commits a fresh probe sweep (so HUD
+/// mode's auto-hiding Degraded Service dot stays live from background sweeps).
+const WM_PROBES_REV: u32 = WM_APP + 7;
 const SERVICES_TIMER: usize = FIRST_OWN_TIMER;
 /// Brings the readings up to date now and then while they aren't being
 /// followed live.
@@ -115,6 +127,11 @@ const PAUSED_TIMER: usize = FIRST_OWN_TIMER + 1;
 /// kills itself immediately on expiry so idle timer count stays zero.
 const TOAST_TIMER: usize = FIRST_OWN_TIMER + 2;
 const TOAST_FOR_MS: u32 = 2_500;
+/// Lightweight poll timer active *only* while ``hud && hud_click_through`` is
+/// open, enabling a zero-hook momentary ``Ctrl+Shift`` hover bypass so users
+/// can drag, click, or right-click a click-through HUD strip.
+const CLICK_THROUGH_BYPASS_TIMER: usize = FIRST_OWN_TIMER + 3;
+const CLICK_THROUGH_BYPASS_POLL_MS: u32 = 80;
 
 /// Virtual-key codes for modifier state queries during keyboard shortcuts.
 const VK_SHIFT: i32 = 0x10;
@@ -151,6 +168,8 @@ enum Ask {
     EnterHud,
     /// Expand back from the HUD strip to the vertical compact card stack.
     LeaveHud,
+    /// Exit HUD mode and jump to the compact Alerts or Services panel.
+    OpenAlerts,
     /// Persist compact UI panel state (Services / Top Processes expansion).
     SaveLook,
     /// Open Settings directly on the About / Updates tab.
@@ -194,6 +213,7 @@ impl Ask {
             Ask::Pin,
             Ask::EnterHud,
             Ask::LeaveHud,
+            Ask::OpenAlerts,
             Ask::SaveLook,
             Ask::Updates,
             Ask::Live,
@@ -269,6 +289,21 @@ enum ChromeMenuCmd {
     OpenBrowser = 12,
     OpenSettings = 13,
     HideToTray = 14,
+    ToggleHudHideTaskbar = 15,
+    ToggleHudVram = 16,
+    ToggleHudBattery = 17,
+    Opacity100 = 18,
+    Opacity90 = 19,
+    Opacity80 = 20,
+    Opacity70 = 21,
+    Opacity60 = 22,
+    ToggleHudHoverBrighten = 23,
+    SnapTopLeft = 24,
+    SnapTopCentre = 25,
+    SnapTopRight = 26,
+    SnapBottomLeft = 27,
+    SnapBottomCentre = 28,
+    SnapBottomRight = 29,
 }
 
 impl ChromeMenuCmd {
@@ -288,6 +323,21 @@ impl ChromeMenuCmd {
             ChromeMenuCmd::OpenBrowser,
             ChromeMenuCmd::OpenSettings,
             ChromeMenuCmd::HideToTray,
+            ChromeMenuCmd::ToggleHudHideTaskbar,
+            ChromeMenuCmd::ToggleHudVram,
+            ChromeMenuCmd::ToggleHudBattery,
+            ChromeMenuCmd::Opacity100,
+            ChromeMenuCmd::Opacity90,
+            ChromeMenuCmd::Opacity80,
+            ChromeMenuCmd::Opacity70,
+            ChromeMenuCmd::Opacity60,
+            ChromeMenuCmd::ToggleHudHoverBrighten,
+            ChromeMenuCmd::SnapTopLeft,
+            ChromeMenuCmd::SnapTopCentre,
+            ChromeMenuCmd::SnapTopRight,
+            ChromeMenuCmd::SnapBottomLeft,
+            ChromeMenuCmd::SnapBottomCentre,
+            ChromeMenuCmd::SnapBottomRight,
         ]
         .into_iter()
         .find(|cmd| *cmd as u32 == id)
@@ -375,6 +425,8 @@ struct Open {
     alerts_forward: JoinHandle<()>,
     /// The task that posts ``WM_SERVER_STATUS`` when server status changes.
     status_forward: JoinHandle<()>,
+    /// The task that posts ``WM_PROBES_REV`` when cached probe results update.
+    probes_forward: JoinHandle<()>,
     /// Where finished service checks arrive, and the end handed to each
     /// run of them.
     checked: std_mpsc::Receiver<Vec<ProbeResult>>,
@@ -395,6 +447,24 @@ struct Open {
     /// Guards against re-entrant ``TrackPopupMenu`` calls inside its nested
     /// modal message loop.
     menu_open: Cell<bool>,
+    /// HUD overlay preferences owned by the Win32 host (kept alongside the
+    /// Slint flags so ``current_look`` never drops unsynced fields).
+    hud_hide_taskbar: Cell<bool>,
+    hud_opacity: Cell<u8>,
+    /// Transient opacity preview while Settings' opacity slider is being
+    /// dragged; never persisted to ``window.json``.
+    preview_opacity: Cell<Option<u8>>,
+    hud_hover_brighten: Cell<bool>,
+    /// Whether the pointer is currently over the HUD strip (client or caption).
+    hud_hovered: Cell<bool>,
+    /// Whether ``TrackMouseEvent(TME_LEAVE | TME_NONCLIENT)`` is armed.
+    watching_nc_leave: Cell<bool>,
+    /// True while ``Ctrl+Shift`` momentarily lifts click-through pass-through.
+    click_through_bypass: Cell<bool>,
+    /// True between ``WM_ENTERSIZEMOVE`` and ``WM_EXITSIZEMOVE``.
+    in_size_move: Cell<bool>,
+    /// Last ``OverlayStyle`` pushed to Win32, avoiding redundant style calls.
+    applied_overlay: Cell<Option<frame::OverlayStyle>>,
     /// The address a pressed link wants opened (see ``Ask::Link``).
     link: Rc<RefCell<Option<String>>>,
     /// Process row queued for a context menu, clipboard copy, or Explorer reveal.
@@ -527,8 +597,10 @@ fn raise(feed: &Feed, look: WindowLook, place: Option<WindowPlace>) -> Result<Rc
     ui.set_hud(look.hud);
     ui.set_hud_click_through(look.hud_click_through);
     ui.set_hud_show_temps(look.hud_show_temps);
+    ui.set_hud_show_vram(look.hud_show_vram);
     ui.set_hud_show_net(look.hud_show_net);
     ui.set_hud_show_disk(look.hud_show_disk);
+    ui.set_hud_show_battery(look.hud_show_battery);
     ui.set_cpu_cores_open(look.cpu_cores_open);
     ui.set_net_interfaces_open(look.net_interfaces_open);
     ui.set_services_open(look.services_open);
@@ -567,11 +639,11 @@ fn raise(feed: &Feed, look: WindowLook, place: Option<WindowPlace>) -> Result<Rc
         )?
     };
     frame::apply_chrome(hwnd, look.dark);
+    if look.hud && look.hud_hide_taskbar {
+        frame::set_tool_window_hidden(hwnd, true);
+    }
     if look.always_on_top {
         frame::set_topmost(hwnd, true);
-    }
-    if look.hud && look.hud_click_through {
-        frame::set_click_through(hwnd, true);
     }
     let link = Rc::new(RefCell::new(None));
     let process_target = Rc::new(RefCell::new(None));
@@ -630,6 +702,19 @@ fn raise(feed: &Feed, look: WindowLook, place: Option<WindowPlace>) -> Result<Rc
             }
         }
     });
+    let probes_forward = feed.runtime.spawn({
+        let mut probe_rev = feed.probes.subscribe_revision();
+        let hwnd = hwnd as usize;
+        async move {
+            while probe_rev.changed().await.is_ok() {
+                // SAFETY: posting to a window from another thread is allowed;
+                // once the window has gone it fails and this task ends.
+                if unsafe { PostMessageW(hwnd as HWND, WM_PROBES_REV, 0, 0) } == 0 {
+                    break;
+                }
+            }
+        }
+    });
     let (report, checked) = std_mpsc::channel();
     let open = Rc::new(Open {
         shell: Shell::new(hwnd, surface),
@@ -640,6 +725,7 @@ fn raise(feed: &Feed, look: WindowLook, place: Option<WindowPlace>) -> Result<Rc
         updater_forward,
         alerts_forward,
         status_forward,
+        probes_forward,
         checked,
         report,
         checking: Cell::new(false),
@@ -648,6 +734,15 @@ fn raise(feed: &Feed, look: WindowLook, place: Option<WindowPlace>) -> Result<Rc
         last_ws: Cell::new(usize::MAX),
         menu_at: Cell::new(None),
         menu_open: Cell::new(false),
+        hud_hide_taskbar: Cell::new(look.hud_hide_taskbar),
+        hud_opacity: Cell::new(config::clamp_hud_opacity(look.hud_opacity)),
+        preview_opacity: Cell::new(None),
+        hud_hover_brighten: Cell::new(look.hud_hover_brighten),
+        hud_hovered: Cell::new(false),
+        watching_nc_leave: Cell::new(false),
+        click_through_bypass: Cell::new(false),
+        in_size_move: Cell::new(false),
+        applied_overlay: Cell::new(None),
         link,
         process_target,
     });
@@ -656,8 +751,13 @@ fn raise(feed: &Feed, look: WindowLook, place: Option<WindowPlace>) -> Result<Rc
     open.feed.demand.set_compact_processes(!look.hud);
 
     open.fit();
+    open.sync_hud_overlay();
+    open.sync_bypass_timer();
     view::show_update(&open.ui, &open.feed.updater.snapshot());
     open.show_alerts();
+    if let Some(cached) = open.feed.probes.cached_if_present() {
+        view::show_services(&open.ui, &cached);
+    }
     open.show_server_status();
     let initial = open.feed.readings.borrow().clone();
     let seeded = open
@@ -695,8 +795,17 @@ fn first_size(readings: &Snapshot) -> (i32, i32) {
     )
 }
 
+fn gpu_has_vram(readings: &Snapshot) -> bool {
+    readings
+        .gpu
+        .as_ref()
+        .is_some_and(|g| g.mem.used.is_finite() && g.mem.total.is_finite() && g.mem.total > 0.0)
+}
+
 fn hud_default_size(readings: &Snapshot, look: WindowLook) -> (i32, i32) {
     let gpu = readings.gpu.is_some();
+    let vram = look.hud_show_vram && gpu_has_vram(readings);
+    let battery = look.hud_show_battery && readings.battery.is_some();
     let mut width = HUD_BASE_WIDTH;
     if gpu {
         width += HUD_GPU_WIDTH;
@@ -704,11 +813,17 @@ fn hud_default_size(readings: &Snapshot, look: WindowLook) -> (i32, i32) {
     if look.hud_show_temps {
         width += HUD_TEMP_WIDTH * if gpu { 2 } else { 1 };
     }
+    if vram {
+        width += HUD_VRAM_WIDTH;
+    }
     if look.hud_show_net {
         width += HUD_NET_WIDTH;
     }
     if look.hud_show_disk {
         width += HUD_DISK_WIDTH;
+    }
+    if battery {
+        width += HUD_BATTERY_WIDTH;
     }
     (width.max(HUD_MIN_SIZE.0), HUD_HEIGHT)
 }
@@ -717,18 +832,22 @@ fn hud_default_size(readings: &Snapshot, look: WindowLook) -> (i32, i32) {
 /// segment (mirrors ``ui/compact.slint`` ``HudBar`` thresholds).
 fn hud_min_fit_width(readings: &Snapshot, look: WindowLook) -> i32 {
     let gpu = readings.gpu.is_some();
+    let vram = look.hud_show_vram && gpu_has_vram(readings);
+    let battery = look.hud_show_battery && readings.battery.is_some();
     let temps = if look.hud_show_temps {
         if gpu { 2 } else { 1 }
     } else {
         0
     };
-    let core = 266 + if gpu { 74 } else { 0 } + temps * 28;
-    let needed = if look.hud_show_disk {
+    let core = 266 + if gpu { 74 } else { 0 } + temps * 28 + if vram { 78 } else { 0 };
+    let needed = if battery {
+        core + if look.hud_show_net { 92 } else { 0 } + if look.hud_show_disk { 82 } else { 0 } + 64
+    } else if look.hud_show_disk {
         core + if look.hud_show_net { 174 } else { 78 }
     } else if look.hud_show_net {
         core + 92
     } else {
-        HUD_MIN_SIZE.0
+        core
     };
     needed.max(HUD_MIN_SIZE.0)
 }
@@ -790,6 +909,7 @@ fn listen(
     host.on_set_hud(move |hud| {
         ask(if hud { Ask::EnterHud } else { Ask::LeaveHud });
     });
+    host.on_open_alerts(move || ask(Ask::OpenAlerts));
     host.on_set_alerts_open(move |_| ask(Ask::AlertsOpen));
     host.on_snooze_alerts(move |minutes| {
         let choice = match minutes {
@@ -843,108 +963,113 @@ fn listen(
     host.on_open_task_manager(move || ask(Ask::OpenTaskManager));
 }
 
-fn current_look(ui: &CompactWindow) -> WindowLook {
-    WindowLook {
-        dark: ui.global::<Theme>().get_dark(),
-        live: ui.get_live(),
-        always_on_top: ui.get_pinned(),
-        hud: ui.get_hud(),
-        hud_click_through: ui.get_hud_click_through(),
-        hud_show_temps: ui.get_hud_show_temps(),
-        hud_show_net: ui.get_hud_show_net(),
-        hud_show_disk: ui.get_hud_show_disk(),
-        cpu_cores_open: ui.get_cpu_cores_open(),
-        net_interfaces_open: ui.get_net_interfaces_open(),
-        services_open: ui.get_services_open(),
-        processes_all: ui.get_processes_all(),
-        process_sort: ui_to_config_sort(ui.get_process_sort()),
+/// Pure calculation of the Win32 ``OverlayStyle`` for the compact/HUD window.
+/// ``layered`` depends only on configured opacity (< 100%) or click-through
+/// (not on ``hovered`` or ``bypass``), so hover-to-brighten and momentary
+/// bypass only adjust ``LWA_ALPHA`` / ``WS_EX_TRANSPARENT`` without thrashing
+/// DWM's layered surface.
+fn compute_hud_overlay(
+    hud: bool,
+    click_through: bool,
+    bypass: bool,
+    opacity: u8,
+    hover_brighten: bool,
+    hovered: bool,
+) -> frame::OverlayStyle {
+    if !hud {
+        return frame::OverlayStyle::OPAQUE;
+    }
+    let clamped = config::clamp_hud_opacity(opacity);
+    let effective_click_through = click_through && !bypass;
+    let layered = click_through || clamped < config::HUD_OPACITY_MAX;
+    let alpha = if !effective_click_through && hover_brighten && hovered {
+        255
+    } else {
+        snap::opacity_to_alpha(clamped)
+    };
+    frame::OverlayStyle {
+        layered,
+        click_through: effective_click_through,
+        alpha,
     }
 }
 
-fn remember_look(ui: &CompactWindow) {
-    config::remember_window_look(current_look(ui));
+/// Pure state transition for the momentary ``Ctrl+Shift`` click-through hover
+/// bypass. Latches ``was_bypass`` while an active drag, capture, or popup menu
+/// is in progress so releasing ``Ctrl+Shift`` mid-interaction never re-locks
+/// click-through underneath the user.
+fn next_bypass_state(
+    was_bypass: bool,
+    modifier_held: bool,
+    cursor_over_hud: bool,
+    latched_interaction: bool,
+) -> bool {
+    if latched_interaction {
+        return was_bypass;
+    }
+    modifier_held && cursor_over_hud
 }
 
-/// Enables or disables click-through on the horizontal HUD strip (persisted in
-/// ``window.json``). Never makes the vertical compact card stack unclickable.
-pub fn set_hud_click_through(on: bool) {
-    let look = match open() {
+/// Applies updated HUD overlay and segment preferences to an open compact
+/// window (persisting to ``window.json``) or directly to ``window.json`` when
+/// closed, mirroring the canonical values back to Settings.
+pub fn set_hud_prefs(mut prefs: HudPrefs) {
+    prefs.opacity = config::clamp_hud_opacity(prefs.opacity);
+    let effective = match open() {
         Some(open) => {
-            open.ui.set_hud_click_through(on);
-            frame::set_click_through(open.shell.hwnd, open.ui.get_hud() && on);
-            let look = current_look(&open.ui);
-            config::remember_window_look(look);
-            look
+            open.preview_opacity.set(None);
+            open.apply_hud_prefs_live(prefs);
+            open.remember_look();
+            open.current_look().hud_prefs()
         }
         None => {
-            let look = WindowLook {
-                hud_click_through: on,
-                ..config::window_look()
-            };
+            let look = config::window_look().with_hud_prefs(prefs);
             config::remember_window_look(look);
-            look
+            look.hud_prefs()
         }
     };
-    crate::settings::hud_prefs_changed(
-        look.hud_click_through,
-        look.hud_show_temps,
-        look.hud_show_net,
-        look.hud_show_disk,
-    );
+    crate::settings::hud_prefs_changed(effective);
 }
 
-/// Updates optional HUD segments on an open compact window and resizes the
-/// live HUD strip if needed (without writing to ``window.json``).
-fn apply_hud_items(open: &Open, show_temps: bool, show_net: bool, show_disk: bool) {
-    let old_look = current_look(&open.ui);
-    open.ui.set_hud_show_temps(show_temps);
-    open.ui.set_hud_show_net(show_net);
-    open.ui.set_hud_show_disk(show_disk);
-    let new_look = current_look(&open.ui);
-    if open.ui.get_hud() {
-        let readings = open.feed.readings.borrow().clone();
-        let old_default = hud_default_size(&readings, old_look).0;
-        let new_default = hud_default_size(&readings, new_look).0;
-        if let Some((current_w, _)) = frame::client_logical_size(open.shell.hwnd)
-            && let Some(target_w) = hud_resized_width(current_w, old_default, new_default)
-        {
-            // SAFETY: ``open.shell.hwnd`` is this thread's live window.
-            unsafe {
-                frame::resize_hud_width(open.shell.hwnd, target_w, HUD_HEIGHT);
-            }
-            open.fit();
-        }
+/// Live-previews a new HUD opacity while Settings' opacity slider is dragged
+/// without writing ``window.json`` on every pointer move.
+pub fn preview_hud_opacity(opacity: u8) {
+    if let Some(open) = open() {
+        open.preview_opacity
+            .set(Some(config::clamp_hud_opacity(opacity)));
+        open.sync_hud_overlay();
     }
 }
 
-/// Updates which optional metric segments (temperatures, network, disk I/O)
-/// appear on the slim horizontal HUD strip, resizing an open HUD strip when
-/// needed so newly enabled items fit cleanly alongside existing ones.
-pub fn set_hud_items(show_temps: bool, show_net: bool, show_disk: bool) {
-    let look = match open() {
-        Some(open) => {
-            apply_hud_items(&open, show_temps, show_net, show_disk);
-            let look = current_look(&open.ui);
-            config::remember_window_look(look);
-            look
-        }
-        None => {
-            let look = WindowLook {
-                hud_show_temps: show_temps,
-                hud_show_net: show_net,
-                hud_show_disk: show_disk,
-                ..config::window_look()
-            };
-            config::remember_window_look(look);
-            look
-        }
+/// Clears any uncommitted HUD opacity slider preview (e.g. if Settings closes
+/// mid-drag) and restores the persisted HUD opacity.
+pub fn clear_hud_opacity_preview() {
+    if let Some(open) = open()
+        && open.preview_opacity.replace(None).is_some()
+    {
+        open.sync_hud_overlay();
+    }
+}
+
+/// Toggles click-through on the horizontal HUD strip (from the tray menu or
+/// dedicated global hotkey), optionally displaying a brief confirmation toast.
+pub fn toggle_hud_click_through(with_toast: bool) {
+    let mut prefs = match open() {
+        Some(open) => open.current_look().hud_prefs(),
+        None => config::window_look().hud_prefs(),
     };
-    crate::settings::hud_prefs_changed(
-        look.hud_click_through,
-        look.hud_show_temps,
-        look.hud_show_net,
-        look.hud_show_disk,
-    );
+    prefs.click_through = !prefs.click_through;
+    let enabled = prefs.click_through;
+    set_hud_prefs(prefs);
+    if with_toast && let Some(open) = open() {
+        let msg = match (open.ui.get_hud(), enabled) {
+            (true, true) => "Click-through on · hold Ctrl+Shift to interact",
+            (true, false) => "Click-through off",
+            (false, true) => "HUD click-through on",
+            (false, false) => "HUD click-through off",
+        };
+        open.show_toast(msg, false);
+    }
 }
 
 /// The full dashboard changed the theme: follow it, here and next time.
@@ -956,7 +1081,7 @@ pub fn theme_changed(dark: bool) {
         Some(open) => {
             open.ui.global::<Theme>().set_dark(dark);
             frame::apply_chrome(open.shell.hwnd, dark);
-            remember_look(&open.ui);
+            open.remember_look();
         }
         None => config::remember_window_look(WindowLook {
             dark,
@@ -1002,6 +1127,7 @@ fn shut() -> Option<WindowPlace> {
     open.updater_forward.abort();
     open.alerts_forward.abort();
     open.status_forward.abort();
+    open.probes_forward.abort();
     open.shell.destroy()
 }
 
@@ -1014,6 +1140,270 @@ pub fn services_changed() {
 }
 
 impl Open {
+    fn current_look(&self) -> WindowLook {
+        WindowLook {
+            dark: self.ui.global::<Theme>().get_dark(),
+            live: self.ui.get_live(),
+            always_on_top: self.ui.get_pinned(),
+            hud: self.ui.get_hud(),
+            hud_click_through: self.ui.get_hud_click_through(),
+            hud_hide_taskbar: self.hud_hide_taskbar.get(),
+            hud_opacity: config::clamp_hud_opacity(self.hud_opacity.get()),
+            hud_hover_brighten: self.hud_hover_brighten.get(),
+            hud_show_temps: self.ui.get_hud_show_temps(),
+            hud_show_vram: self.ui.get_hud_show_vram(),
+            hud_show_net: self.ui.get_hud_show_net(),
+            hud_show_disk: self.ui.get_hud_show_disk(),
+            hud_show_battery: self.ui.get_hud_show_battery(),
+            cpu_cores_open: self.ui.get_cpu_cores_open(),
+            net_interfaces_open: self.ui.get_net_interfaces_open(),
+            services_open: self.ui.get_services_open(),
+            processes_all: self.ui.get_processes_all(),
+            process_sort: ui_to_config_sort(self.ui.get_process_sort()),
+        }
+    }
+
+    fn remember_look(&self) {
+        #[cfg(not(test))]
+        config::remember_window_look(self.current_look());
+    }
+
+    /// Recomputes and applies the HUD strip's Win32 overlay style (opacity and
+    /// click-through), skipping Win32 calls whenever the style is unchanged.
+    fn sync_hud_overlay(&self) {
+        let opacity = self
+            .preview_opacity
+            .get()
+            .unwrap_or_else(|| self.hud_opacity.get());
+        let style = compute_hud_overlay(
+            self.ui.get_hud(),
+            self.ui.get_hud_click_through(),
+            self.click_through_bypass.get(),
+            opacity,
+            self.hud_hover_brighten.get(),
+            self.hud_hovered.get(),
+        );
+        if self.applied_overlay.get() != Some(style) {
+            frame::apply_hud_overlay(self.shell.hwnd, style);
+            self.applied_overlay.set(Some(style));
+        }
+        let bypass = self.click_through_bypass.get();
+        if self.ui.get_hud_click_through_bypass() != bypass {
+            self.ui.set_hud_click_through_bypass(bypass);
+        }
+    }
+
+    /// Starts the lightweight ``Ctrl+Shift`` hover-bypass timer only while
+    /// ``hud && hud_click_through`` is active, and kills it immediately
+    /// otherwise so idle timer overhead is zero.
+    fn sync_bypass_timer(&self) {
+        let active = self.ui.get_hud() && self.ui.get_hud_click_through();
+        // SAFETY: plain timer control on this thread's own live window.
+        unsafe {
+            if active {
+                SetTimer(
+                    self.shell.hwnd,
+                    CLICK_THROUGH_BYPASS_TIMER,
+                    CLICK_THROUGH_BYPASS_POLL_MS,
+                    None,
+                );
+            } else {
+                KillTimer(self.shell.hwnd, CLICK_THROUGH_BYPASS_TIMER);
+            }
+        }
+        if !active && self.click_through_bypass.replace(false) {
+            self.sync_hud_overlay();
+        }
+    }
+
+    /// Updates all HUD overlay and segment preferences on this live window
+    /// without writing ``window.json`` (used by ``set_hud_prefs`` and tests).
+    fn apply_hud_prefs_live(&self, prefs: HudPrefs) {
+        let old_look = self.current_look();
+        let hud = self.ui.get_hud();
+        let was_click_through = self.ui.get_hud_click_through();
+        let clamped_opacity = config::clamp_hud_opacity(prefs.opacity);
+
+        self.ui.set_hud_click_through(prefs.click_through);
+        self.hud_hide_taskbar.set(prefs.hide_taskbar);
+        self.hud_opacity.set(clamped_opacity);
+        self.hud_hover_brighten.set(prefs.hover_brighten);
+        self.ui.set_hud_show_temps(prefs.show_temps);
+        self.ui.set_hud_show_vram(prefs.show_vram);
+        self.ui.set_hud_show_net(prefs.show_net);
+        self.ui.set_hud_show_disk(prefs.show_disk);
+        self.ui.set_hud_show_battery(prefs.show_battery);
+
+        if hud {
+            frame::set_tool_window(self.shell.hwnd, prefs.hide_taskbar);
+            if prefs.click_through {
+                self.hud_hovered.set(false);
+                self.watching_nc_leave.set(false);
+                if !was_click_through {
+                    self.shell.send(WindowEvent::PointerExited);
+                }
+            }
+        }
+        self.sync_bypass_timer();
+        if hud && was_click_through && !prefs.click_through {
+            self.refresh_hud_hover();
+            if self.hud_hovered.get() {
+                self.arm_hud_hover_leave();
+            }
+        }
+        self.sync_hud_overlay();
+
+        let new_look = self.current_look();
+        if hud {
+            let readings = self.feed.readings.borrow().clone();
+            let old_default = hud_default_size(&readings, old_look).0;
+            let new_default = hud_default_size(&readings, new_look).0;
+            if let Some((current_w, _)) = frame::client_logical_size(self.shell.hwnd)
+                && let Some(target_w) = hud_resized_width(current_w, old_default, new_default)
+            {
+                // SAFETY: ``self.shell.hwnd`` is this thread's live window.
+                unsafe {
+                    frame::resize_hud_width(self.shell.hwnd, target_w, HUD_HEIGHT);
+                }
+                self.fit();
+            }
+        }
+    }
+
+    /// Marks the HUD strip hovered from client-area mouse movement.
+    fn note_hud_hover_client(&self) {
+        if self.ui.get_hud() && !self.hud_hovered.replace(true) {
+            self.sync_hud_overlay();
+        }
+    }
+
+    /// Marks the HUD strip hovered from non-client (``HTCAPTION`` / resize
+    /// edge) movement and arms ``WM_NCMOUSELEAVE`` tracking.
+    fn note_hud_hover_nc(&self) {
+        if !self.ui.get_hud() {
+            return;
+        }
+        if !self.watching_nc_leave.replace(true) {
+            let mut track = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE | TME_NONCLIENT,
+                hwndTrack: self.shell.hwnd,
+                dwHoverTime: 0,
+            };
+            // SAFETY: correctly sized structure for this thread's own window.
+            unsafe { TrackMouseEvent(&mut track) };
+        }
+        if !self.hud_hovered.replace(true) {
+            self.sync_hud_overlay();
+        }
+    }
+
+    /// Re-arms Win32 mouse-leave tracking for whichever HUD region (non-client
+    /// caption metrics vs client controls) the pointer currently occupies, so
+    /// hover-to-brighten cannot stick at 100% after a drag, popup menu, or
+    /// turning click-through off during bypass.
+    fn arm_hud_hover_leave(&self) {
+        if !self.ui.get_hud() || self.ui.get_hud_click_through() {
+            return;
+        }
+        let hwnd = self.shell.hwnd;
+        let mut pt = POINT::default();
+        // SAFETY: plain coordinate query and ``TrackMouseEvent`` on this
+        // thread's own live window.
+        unsafe {
+            if GetCursorPos(&mut pt) == 0 || ScreenToClient(hwnd, &mut pt) == 0 {
+                return;
+            }
+            let scale = self.shell.scale().max(0.5);
+            let over_nc = (pt.x as f32 / scale) < self.ui.get_caption_until();
+            let flags = if over_nc {
+                self.watching_nc_leave.set(true);
+                TME_LEAVE | TME_NONCLIENT
+            } else {
+                TME_LEAVE
+            };
+            let mut track = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: flags,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
+            TrackMouseEvent(&mut track);
+        }
+    }
+
+    /// Re-verifies whether the cursor is still over this window, preventing
+    /// hover-brighten flicker when crossing between ``HTCAPTION`` metrics and
+    /// ``HTCLIENT`` buttons and clearing stuck hover after modal menus/drags.
+    fn refresh_hud_hover(&self) {
+        if !self.ui.get_hud() || self.shell.minimized() {
+            if self.hud_hovered.replace(false) {
+                self.sync_hud_overlay();
+            }
+            self.watching_nc_leave.set(false);
+            return;
+        }
+        if self.in_size_move.get() {
+            return;
+        }
+        let over = cursor_over_window(self.shell.hwnd);
+        if self.hud_hovered.replace(over) != over {
+            self.sync_hud_overlay();
+        }
+    }
+
+    /// Polls ``Ctrl+Shift`` (excluding ``AltGr``) while click-through HUD is
+    /// active to momentarily lift ``WS_EX_TRANSPARENT`` when hovering the HUD.
+    fn poll_click_through_bypass(&self) {
+        if !self.ui.get_hud() || !self.ui.get_hud_click_through() {
+            if self.click_through_bypass.replace(false) {
+                self.sync_hud_overlay();
+            }
+            return;
+        }
+        let hwnd = self.shell.hwnd;
+        // SAFETY: plain queries on this thread's own live window.
+        let hidden_or_min =
+            self.shell.minimized() || unsafe { IsIconic(hwnd) != 0 || IsWindowVisible(hwnd) == 0 };
+        if hidden_or_min {
+            if self.click_through_bypass.replace(false) {
+                self.sync_hud_overlay();
+            }
+            return;
+        }
+        // SAFETY: non-blocking async key and cursor/rect queries.
+        let (modifier_held, cursor_over_hud) = unsafe {
+            let mods = GetAsyncKeyState(VK_CONTROL) < 0
+                && GetAsyncKeyState(VK_SHIFT) < 0
+                && GetAsyncKeyState(VK_MENU) >= 0;
+            let mut pt = POINT::default();
+            let mut rect = RECT::default();
+            let inside = GetCursorPos(&mut pt) != 0
+                && GetWindowRect(hwnd, &mut rect) != 0
+                && PtInRect(&rect, pt) != 0;
+            (mods, inside)
+        };
+        let latched = self.in_size_move.get()
+            || self.menu_open.get()
+            || self.menu_at.get().is_some()
+            || self.shell.has_capture();
+        let prev = self.click_through_bypass.get();
+        let next = next_bypass_state(prev, modifier_held, cursor_over_hud, latched);
+        if next != prev {
+            self.click_through_bypass.set(next);
+            if !next {
+                self.hud_hovered.set(false);
+                self.watching_nc_leave.set(false);
+                // Clear any button hover highlight or tooltip before
+                // ``WS_EX_TRANSPARENT`` stops mouse-leave delivery.
+                self.shell.send(WindowEvent::PointerExited);
+            } else if cursor_over_hud {
+                self.hud_hovered.set(true);
+            }
+            self.sync_hud_overlay();
+        }
+    }
+
     /// Tells the layout and its sparklines the scaling the window has now.
     fn fit(&self) {
         self.ui.global::<Charts>().set_scale(self.shell.scale());
@@ -1029,7 +1419,7 @@ impl Open {
         if !was_live && live {
             self.shell.send(WindowEvent::PointerExited);
         }
-        remember_look(&self.ui);
+        self.remember_look();
         if notify_settings {
             crate::settings::live_changed(live);
         }
@@ -1230,10 +1620,26 @@ impl Open {
                         view::show_net_interfaces(&self.ui, &readings);
                     }
                 }
-                remember_look(&self.ui);
+                self.remember_look();
             }
             Ask::EnterHud | Ask::LeaveHud => {
                 self.set_hud_mode(matches!(ask, Ask::EnterHud));
+            }
+            Ask::OpenAlerts => {
+                if self.ui.get_hud() {
+                    self.set_hud_mode(false);
+                }
+                if self.ui.get_alerts_active_count() > 0 {
+                    self.ui.set_alerts_open(true);
+                    self.ui.set_scroll_y(0.0);
+                    self.show_alerts();
+                } else {
+                    self.ui.set_services_open(true);
+                    self.remember_look();
+                    surface::tick();
+                    self.ui.invoke_scroll_to_edge(true);
+                }
+                frame::bring_forward(self.shell.hwnd);
             }
         }
     }
@@ -1242,12 +1648,13 @@ impl Open {
         if self.ui.get_hud() == now_hud {
             return;
         }
+        let hwnd = self.shell.hwnd;
         let previous_kind = if now_hud {
             WindowKind::Compact
         } else {
             WindowKind::Hud
         };
-        if let Some(place) = frame::placement(self.shell.hwnd) {
+        if let Some(place) = frame::placement(hwnd) {
             config::remember_window_place(
                 previous_kind,
                 WindowPlace {
@@ -1257,15 +1664,18 @@ impl Open {
             );
         }
         self.ui.set_hud(now_hud);
+        self.hud_hovered.set(false);
+        self.watching_nc_leave.set(false);
+        self.click_through_bypass.set(false);
         self.feed.demand.set_compact_processes(!now_hud);
-        remember_look(&self.ui);
+        self.remember_look();
         let target_kind = if now_hud {
             WindowKind::Hud
         } else {
             WindowKind::Compact
         };
         let readings = self.feed.readings.borrow().clone();
-        let look = current_look(&self.ui);
+        let look = self.current_look();
         let (default_size, strip) = if now_hud {
             (
                 hud_default_size(&readings, look),
@@ -1274,25 +1684,50 @@ impl Open {
         } else {
             (first_size(&readings), None)
         };
-        // SAFETY: ``self.shell.hwnd`` is this thread's live window.
+        let want_tool = now_hud && self.hud_hide_taskbar.get();
+        let need_tool_swap = frame::tool_window_differs(hwnd, want_tool);
+        // SAFETY: ``hwnd`` is this thread's live window.
+        let (was_visible, was_foreground) =
+            unsafe { (IsWindowVisible(hwnd) != 0, GetForegroundWindow() == hwnd) };
+        let hid_for_swap = need_tool_swap && was_visible;
+        if hid_for_swap {
+            // Hide once before swapping ``WS_EX_TOOLWINDOW`` and resizing so
+            // Explorer updates the taskbar cleanly with zero intermediate size
+            // or taskbar-button flicker.
+            // SAFETY: plain call on this thread's own live window.
+            unsafe { ShowWindow(hwnd, SW_HIDE) };
+        }
+        if need_tool_swap {
+            frame::set_tool_window_hidden(hwnd, want_tool);
+        }
+        // SAFETY: ``hwnd`` is this thread's live window.
         unsafe {
-            frame::resize_for_mode(
-                self.shell.hwnd,
-                config::window_place(target_kind),
-                default_size,
-                strip,
-            );
+            frame::resize_for_mode(hwnd, config::window_place(target_kind), default_size, strip);
+        }
+        self.sync_bypass_timer();
+        self.sync_hud_overlay();
+        if hid_for_swap {
+            let activate = was_foreground && !(now_hud && self.ui.get_hud_click_through());
+            // SAFETY: plain calls on this thread's own live window.
+            unsafe {
+                ShowWindow(hwnd, if activate { SW_SHOW } else { SW_SHOWNOACTIVATE });
+                if activate {
+                    SetForegroundWindow(hwnd);
+                }
+            }
         }
         if self.ui.get_pinned() {
-            frame::set_topmost(self.shell.hwnd, true);
+            frame::set_topmost(hwnd, true);
         }
-        frame::set_click_through(self.shell.hwnd, now_hud && self.ui.get_hud_click_through());
         self.ui.invoke_forget_pointer();
         self.fit();
         if !now_hud {
             self.show_readings(&readings);
             self.show_server_status();
             self.show_alerts();
+            if let Some(cached) = self.feed.probes.cached_if_present() {
+                view::show_services(&self.ui, &cached);
+            }
             self.check_services();
             // Flush Slint change trackers immediately so ``scroll-max`` and
             // clamped ``scroll-y`` reflect the restored compact size before
@@ -1304,7 +1739,7 @@ impl Open {
     fn apply_theme(&self, dark: bool, persist: bool) {
         self.ui.global::<Theme>().set_dark(dark);
         if persist {
-            remember_look(&self.ui);
+            self.remember_look();
         }
         frame::apply_chrome(self.shell.hwnd, dark);
         crate::window::set_theme(dark);
@@ -1315,7 +1750,7 @@ impl Open {
         self.ui.set_pinned(pinned);
         frame::set_topmost(self.shell.hwnd, pinned);
         if persist {
-            remember_look(&self.ui);
+            self.remember_look();
         }
     }
 
@@ -1350,8 +1785,9 @@ impl Open {
         }
         let _guard = MenuOpenGuard(&self.menu_open);
 
-        let look = current_look(&self.ui);
+        let look = self.current_look();
         let browser_ready = can_open_browser(&self.feed.status.borrow());
+        let ct_hotkey = crate::tray::active_click_through_hotkey();
         let pt = self.menu_at.take().unwrap_or_else(|| {
             let mut cursor = POINT { x: 0, y: 0 };
             // SAFETY: plain query into a valid out-pointer.
@@ -1363,42 +1799,88 @@ impl Open {
 
         // SAFETY: ``hwnd`` is this thread's live window and no ``RefCell``
         // borrow is held across ``TrackPopupMenu``.
-        let chosen = unsafe { popup_chrome_menu(hwnd, pt, look, browser_ready) };
+        let chosen =
+            unsafe { popup_chrome_menu(hwnd, pt, look, browser_ready, ct_hotkey.as_deref()) };
         drop(_guard);
-        let Some(cmd) = chosen else {
-            return;
-        };
         // Re-check liveness: ``close`` or ``WM_ENDSESSION`` may have run inside
         // ``TrackPopupMenu``'s nested message loop.
         let Some(current) = open().filter(|o| o.shell.hwnd == hwnd) else {
             return;
         };
-        current.run_chrome_menu_cmd(cmd);
+        // Re-synchronise hover-brighten and click-through bypass right after
+        // the modal popup returns (even if dismissed with Esc / outside click),
+        // re-arming leave tracking if the cursor still rests on the HUD.
+        current.refresh_hud_hover();
+        if current.hud_hovered.get() {
+            current.arm_hud_hover_leave();
+        }
+        current.poll_click_through_bypass();
+        if let Some(cmd) = chosen {
+            current.run_chrome_menu_cmd(cmd);
+        }
+    }
+
+    fn snap_hud(&self, anchor: SnapAnchor) {
+        // SAFETY: ``self.shell.hwnd`` is this thread's live window.
+        unsafe { frame::snap_to_anchor(self.shell.hwnd, anchor) };
+        if let Some(place) = frame::placement(self.shell.hwnd) {
+            let kind = if self.ui.get_hud() {
+                WindowKind::Hud
+            } else {
+                WindowKind::Compact
+            };
+            config::remember_window_place(
+                kind,
+                WindowPlace {
+                    maximized: false,
+                    ..place
+                },
+            );
+        }
     }
 
     fn run_chrome_menu_cmd(&self, cmd: ChromeMenuCmd) {
+        let update_hud_prefs = |mutate: fn(&mut HudPrefs)| {
+            let mut prefs = self.current_look().hud_prefs();
+            mutate(&mut prefs);
+            set_hud_prefs(prefs);
+        };
         match cmd {
             ChromeMenuCmd::TogglePin => self.asked(Ask::Pin),
             ChromeMenuCmd::ToggleHud => self.set_hud_mode(!self.ui.get_hud()),
-            ChromeMenuCmd::ToggleClickThrough => {
-                let next = !self.ui.get_hud_click_through();
-                set_hud_click_through(next);
-                if next && self.ui.get_hud() {
-                    self.show_toast("Click-through on · toggle via tray", false);
-                }
+            ChromeMenuCmd::ToggleClickThrough => toggle_hud_click_through(true),
+            ChromeMenuCmd::ToggleHudHideTaskbar => {
+                update_hud_prefs(|p| p.hide_taskbar = !p.hide_taskbar);
             }
             ChromeMenuCmd::ToggleHudTemps => {
-                let look = current_look(&self.ui);
-                set_hud_items(!look.hud_show_temps, look.hud_show_net, look.hud_show_disk);
+                update_hud_prefs(|p| p.show_temps = !p.show_temps);
+            }
+            ChromeMenuCmd::ToggleHudVram => {
+                update_hud_prefs(|p| p.show_vram = !p.show_vram);
             }
             ChromeMenuCmd::ToggleHudNet => {
-                let look = current_look(&self.ui);
-                set_hud_items(look.hud_show_temps, !look.hud_show_net, look.hud_show_disk);
+                update_hud_prefs(|p| p.show_net = !p.show_net);
             }
             ChromeMenuCmd::ToggleHudDisk => {
-                let look = current_look(&self.ui);
-                set_hud_items(look.hud_show_temps, look.hud_show_net, !look.hud_show_disk);
+                update_hud_prefs(|p| p.show_disk = !p.show_disk);
             }
+            ChromeMenuCmd::ToggleHudBattery => {
+                update_hud_prefs(|p| p.show_battery = !p.show_battery);
+            }
+            ChromeMenuCmd::Opacity100 => update_hud_prefs(|p| p.opacity = 100),
+            ChromeMenuCmd::Opacity90 => update_hud_prefs(|p| p.opacity = 90),
+            ChromeMenuCmd::Opacity80 => update_hud_prefs(|p| p.opacity = 80),
+            ChromeMenuCmd::Opacity70 => update_hud_prefs(|p| p.opacity = 70),
+            ChromeMenuCmd::Opacity60 => update_hud_prefs(|p| p.opacity = 60),
+            ChromeMenuCmd::ToggleHudHoverBrighten => {
+                update_hud_prefs(|p| p.hover_brighten = !p.hover_brighten);
+            }
+            ChromeMenuCmd::SnapTopLeft => self.snap_hud(SnapAnchor::TopLeft),
+            ChromeMenuCmd::SnapTopCentre => self.snap_hud(SnapAnchor::TopCentre),
+            ChromeMenuCmd::SnapTopRight => self.snap_hud(SnapAnchor::TopRight),
+            ChromeMenuCmd::SnapBottomLeft => self.snap_hud(SnapAnchor::BottomLeft),
+            ChromeMenuCmd::SnapBottomCentre => self.snap_hud(SnapAnchor::BottomCentre),
+            ChromeMenuCmd::SnapBottomRight => self.snap_hud(SnapAnchor::BottomRight),
             ChromeMenuCmd::ToggleLive => {
                 let next = !self.ui.get_live();
                 self.apply_live(next, true);
@@ -1844,6 +2326,14 @@ fn is_keyboard_context_menu(lparam: LPARAM) -> bool {
     pt.x == -1 && pt.y == -1
 }
 
+/// Returns true when the cursor is currently over ``hwnd`` (including its
+/// caption/non-client area, and excluding overlapping windows).
+fn cursor_over_window(hwnd: HWND) -> bool {
+    let mut pt = POINT::default();
+    // SAFETY: plain queries on this thread's own live window.
+    unsafe { GetCursorPos(&mut pt) != 0 && WindowFromPoint(pt) == hwnd }
+}
+
 /// Builds and displays the native Win32 right-click context menu for both the
 /// compact title bar and the horizontal HUD strip, returning the selected
 /// ``ChromeMenuCmd`` (or ``None`` if dismissed).
@@ -1856,6 +2346,7 @@ unsafe fn popup_chrome_menu(
     pt: POINT,
     look: WindowLook,
     browser_ready: bool,
+    ct_hotkey: Option<&str>,
 ) -> Option<ChromeMenuCmd> {
     let check = |on: bool| if on { MF_CHECKED } else { 0 };
     // SAFETY (caller): plain Win32 menu calls on this thread's live window;
@@ -1872,6 +2363,16 @@ unsafe fn popup_chrome_menu(
         let sep = |target| {
             AppendMenuW(target, MF_SEPARATOR, 0, std::ptr::null());
         };
+        let add_submenu = |parent: HMENU, label: &str, fill: &dyn Fn(HMENU)| {
+            let sub = CreatePopupMenu();
+            if !sub.is_null() {
+                fill(sub);
+                let title = wide(label);
+                if AppendMenuW(parent, MF_POPUP, sub as usize, title.as_ptr()) == 0 {
+                    DestroyMenu(sub);
+                }
+            }
+        };
 
         add(
             menu,
@@ -1885,62 +2386,92 @@ unsafe fn popup_chrome_menu(
             ChromeMenuCmd::ToggleHud,
             "HUD strip\tH",
         );
+        let ct_label = match ct_hotkey {
+            Some(chord) if !chord.is_empty() => format!("Click-through HUD\t{chord}"),
+            _ => "Click-through HUD".into(),
+        };
         add(
             menu,
             check(look.hud_click_through),
             ChromeMenuCmd::ToggleClickThrough,
-            "Click-through HUD",
+            &ct_label,
         );
-
-        // In HUD mode keep segment toggles at top level; in compact mode group
-        // them cleanly under a submenu.
         if look.hud {
-            sep(menu);
             add(
                 menu,
+                check(look.hud_hide_taskbar),
+                ChromeMenuCmd::ToggleHudHideTaskbar,
+                "Hide from taskbar && Alt+Tab",
+            );
+            sep(menu);
+            add_submenu(menu, "Snap to", &|sub| {
+                add(sub, 0, ChromeMenuCmd::SnapTopLeft, "Top-Left");
+                add(sub, 0, ChromeMenuCmd::SnapTopCentre, "Top-Centre");
+                add(sub, 0, ChromeMenuCmd::SnapTopRight, "Top-Right");
+                sep(sub);
+                add(sub, 0, ChromeMenuCmd::SnapBottomLeft, "Bottom-Left");
+                add(sub, 0, ChromeMenuCmd::SnapBottomCentre, "Bottom-Centre");
+                add(sub, 0, ChromeMenuCmd::SnapBottomRight, "Bottom-Right");
+            });
+            add_submenu(menu, "Opacity", &|sub| {
+                let opacity = config::clamp_hud_opacity(look.hud_opacity);
+                let presets = [
+                    (100u8, ChromeMenuCmd::Opacity100, "100%"),
+                    (90, ChromeMenuCmd::Opacity90, "90%"),
+                    (80, ChromeMenuCmd::Opacity80, "80%"),
+                    (70, ChromeMenuCmd::Opacity70, "70%"),
+                    (60, ChromeMenuCmd::Opacity60, "60%"),
+                ];
+                if !presets.iter().any(|(p, _, _)| *p == opacity) {
+                    let custom = wide(format!("Current ({opacity}%)"));
+                    AppendMenuW(sub, MF_STRING | MF_GRAYED | MF_CHECKED, 0, custom.as_ptr());
+                    sep(sub);
+                }
+                for (pct, cmd, label) in presets {
+                    add(sub, check(opacity == pct), cmd, label);
+                }
+                sep(sub);
+                add(
+                    sub,
+                    check(look.hud_hover_brighten),
+                    ChromeMenuCmd::ToggleHudHoverBrighten,
+                    "Brighten on hover",
+                );
+            });
+        }
+
+        add_submenu(menu, "HUD segments", &|sub| {
+            add(
+                sub,
                 check(look.hud_show_temps),
                 ChromeMenuCmd::ToggleHudTemps,
                 "Show temperatures",
             );
             add(
-                menu,
+                sub,
+                check(look.hud_show_vram),
+                ChromeMenuCmd::ToggleHudVram,
+                "Show GPU VRAM",
+            );
+            add(
+                sub,
                 check(look.hud_show_net),
                 ChromeMenuCmd::ToggleHudNet,
                 "Show network",
             );
             add(
-                menu,
+                sub,
                 check(look.hud_show_disk),
                 ChromeMenuCmd::ToggleHudDisk,
                 "Show disk I/O",
             );
-        } else {
-            let sub = CreatePopupMenu();
-            if !sub.is_null() {
-                add(
-                    sub,
-                    check(look.hud_show_temps),
-                    ChromeMenuCmd::ToggleHudTemps,
-                    "Show temperatures",
-                );
-                add(
-                    sub,
-                    check(look.hud_show_net),
-                    ChromeMenuCmd::ToggleHudNet,
-                    "Show network",
-                );
-                add(
-                    sub,
-                    check(look.hud_show_disk),
-                    ChromeMenuCmd::ToggleHudDisk,
-                    "Show disk I/O",
-                );
-                let label = wide("HUD segments");
-                if AppendMenuW(menu, MF_POPUP, sub as usize, label.as_ptr()) == 0 {
-                    DestroyMenu(sub);
-                }
-            }
-        }
+            add(
+                sub,
+                check(look.hud_show_battery),
+                ChromeMenuCmd::ToggleHudBattery,
+                "Show battery",
+            );
+        });
 
         sep(menu);
         // ``Space`` and ``R`` are compact-card shortcuts only; omit their key
@@ -2162,6 +2693,40 @@ unsafe extern "system" fn window_proc(
             }
             return 0;
         }
+        // Magnetic monitor-edge, corner, and top/bottom-centre snapping during
+        // drag (both the HUD strip and the compact card window).
+        if msg == WM_MOVING {
+            frame::snap_moving(hwnd, lparam);
+            return 1;
+        }
+        if msg == WM_ENTERSIZEMOVE {
+            open.in_size_move.set(true);
+            return 0;
+        }
+        if msg == WM_EXITSIZEMOVE {
+            open.in_size_move.set(false);
+            open.refresh_hud_hover();
+            if open.hud_hovered.get() {
+                open.arm_hud_hover_leave();
+            }
+            open.poll_click_through_bypass();
+            return 0;
+        }
+        // Observe both client and non-client pointer movement/leave BEFORE
+        // ``Shell::handle_with_mode`` consumes ``WM_MOUSEMOVE``/``WM_MOUSELEAVE``,
+        // driving flicker-free hover-to-brighten across metrics and controls.
+        if open.ui.get_hud() {
+            match msg {
+                WM_MOUSEMOVE => open.note_hud_hover_client(),
+                WM_NCMOUSEMOVE => open.note_hud_hover_nc(),
+                WM_MOUSELEAVE => open.refresh_hud_hover(),
+                WM_NCMOUSELEAVE => {
+                    open.watching_nc_leave.set(false);
+                    open.refresh_hud_hover();
+                }
+                _ => {}
+            }
+        }
         let bar = BarHit {
             height: open.ui.get_bar_height(),
             caption_until: open.ui.get_caption_until(),
@@ -2191,10 +2756,17 @@ unsafe extern "system" fn window_proc(
                             open.show_server_status();
                         }
                         open.show_alerts();
+                        if let Some(cached) = open.feed.probes.cached_if_present() {
+                            view::show_services(&open.ui, &cached);
+                        }
                         open.check_services();
                     }
                 } else if open.shell.minimized() {
                     open.feed.demand.set_compact_processes(false);
+                    open.hud_hovered.set(false);
+                    open.watching_nc_leave.set(false);
+                    open.click_through_bypass.set(false);
+                    open.sync_hud_overlay();
                     open.shell.send(WindowEvent::PointerExited);
                 }
                 0
@@ -2211,7 +2783,11 @@ unsafe extern "system" fn window_proc(
             }
             WM_TIMER => {
                 match wparam {
-                    SERVICES_TIMER if !open.shell.minimized() && !open.ui.get_hud() => {
+                    SERVICES_TIMER
+                        if !open.shell.minimized()
+                            && (!open.ui.get_hud()
+                                || open.feed.probes.is_stale(Duration::from_secs(28))) =>
+                    {
                         open.check_services()
                     }
                     PAUSED_TIMER if !open.ui.get_live() => open.take_readings(),
@@ -2219,6 +2795,7 @@ unsafe extern "system" fn window_proc(
                         KillTimer(hwnd, TOAST_TIMER);
                         open.clear_toast();
                     }
+                    CLICK_THROUGH_BYPASS_TIMER => open.poll_click_through_bypass(),
                     _ => {}
                 }
                 0
@@ -2264,6 +2841,14 @@ unsafe extern "system" fn window_proc(
                 }
                 0
             }
+            WM_PROBES_REV => {
+                if !open.shell.minimized()
+                    && let Some(cached) = open.feed.probes.cached_if_present()
+                {
+                    view::show_services(&open.ui, &cached);
+                }
+                0
+            }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
     }
@@ -2287,8 +2872,9 @@ mod tests {
 
     use super::super::tests::{snapshot, without_a_graphics_card};
     use super::{
-        Ask, Feed, HUD_HEIGHT, WindowLook, WindowPlace, apply_hud_items, hud_default_size,
-        hud_min_fit_width, hud_resized_width, link_to_open, open, raise, shut,
+        Ask, Feed, HUD_HEIGHT, HudPrefs, WindowLook, WindowPlace, compute_hud_overlay,
+        hud_default_size, hud_min_fit_width, hud_resized_width, link_to_open, next_bypass_state,
+        open, raise, shut,
     };
     use crate::frame;
     use crate::native::shell::{lparam, pump};
@@ -2297,28 +2883,51 @@ mod tests {
     #[test]
     fn hud_default_width_always_fits_all_enabled_segments() {
         for has_gpu in [false, true] {
-            let readings = if has_gpu {
-                snapshot(0)
-            } else {
-                without_a_graphics_card(0)
-            };
-            for temps in [false, true] {
-                for net in [false, true] {
-                    for disk in [false, true] {
-                        let look = WindowLook {
-                            hud: true,
-                            hud_show_temps: temps,
-                            hud_show_net: net,
-                            hud_show_disk: disk,
-                            ..WindowLook::default()
-                        };
-                        let (default_w, default_h) = hud_default_size(&readings, look);
-                        let min_fit = hud_min_fit_width(&readings, look);
-                        assert_eq!(default_h, HUD_HEIGHT);
-                        assert!(
-                            default_w >= min_fit,
-                            "gpu={has_gpu} temps={temps} net={net} disk={disk}: default {default_w} < min_fit {min_fit}"
-                        );
+            for has_battery in [false, true] {
+                let mut readings = if has_gpu {
+                    snapshot(0)
+                } else {
+                    without_a_graphics_card(0)
+                };
+                if has_battery {
+                    readings.battery = Some(crate::snapshot::Battery {
+                        percent: 78.0,
+                        state: "charging".into(),
+                        ac_plugged: true,
+                        time_remaining_mins: Some(40),
+                    });
+                }
+                for temps in [false, true] {
+                    for vram in [false, true] {
+                        for net in [false, true] {
+                            for disk in [false, true] {
+                                for battery in [false, true] {
+                                    let look = WindowLook {
+                                        hud: true,
+                                        hud_show_temps: temps,
+                                        hud_show_vram: vram,
+                                        hud_show_net: net,
+                                        hud_show_disk: disk,
+                                        hud_show_battery: battery,
+                                        ..WindowLook::default()
+                                    };
+                                    let (default_w, default_h) = hud_default_size(&readings, look);
+                                    let min_fit = hud_min_fit_width(&readings, look);
+                                    assert_eq!(default_h, HUD_HEIGHT);
+                                    assert!(
+                                        default_w >= min_fit,
+                                        "gpu={has_gpu} bat_hw={has_battery} temps={temps} vram={vram} net={net} disk={disk} bat={battery}: default {default_w} < min_fit {min_fit}"
+                                    );
+                                    // Must also fit with the 24 px auto-hiding Alert dot visible.
+                                    assert!(
+                                        default_w >= min_fit + 24
+                                            || min_fit == super::HUD_MIN_SIZE.0,
+                                        "gpu={has_gpu} bat_hw={has_battery} temps={temps} vram={vram} net={net} disk={disk} bat={battery}: default {default_w} < min_fit+alert {}",
+                                        min_fit + 24
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -2386,6 +2995,7 @@ mod tests {
             Ask::Pin,
             Ask::EnterHud,
             Ask::LeaveHud,
+            Ask::OpenAlerts,
             Ask::SaveLook,
             Ask::Updates,
             Ask::Live,
@@ -2529,11 +3139,53 @@ mod tests {
             ChromeMenuCmd::OpenBrowser,
             ChromeMenuCmd::OpenSettings,
             ChromeMenuCmd::HideToTray,
+            ChromeMenuCmd::ToggleHudHideTaskbar,
+            ChromeMenuCmd::ToggleHudVram,
+            ChromeMenuCmd::ToggleHudBattery,
+            ChromeMenuCmd::Opacity100,
+            ChromeMenuCmd::Opacity90,
+            ChromeMenuCmd::Opacity80,
+            ChromeMenuCmd::Opacity70,
+            ChromeMenuCmd::Opacity60,
+            ChromeMenuCmd::ToggleHudHoverBrighten,
+            ChromeMenuCmd::SnapTopLeft,
+            ChromeMenuCmd::SnapTopCentre,
+            ChromeMenuCmd::SnapTopRight,
+            ChromeMenuCmd::SnapBottomLeft,
+            ChromeMenuCmd::SnapBottomCentre,
+            ChromeMenuCmd::SnapBottomRight,
         ] {
             assert_eq!(ChromeMenuCmd::from_id(cmd as u32), Some(cmd));
         }
         assert_eq!(ChromeMenuCmd::from_id(0), None);
         assert_eq!(ChromeMenuCmd::from_id(99), None);
+
+        // ``compute_hud_overlay`` keeps ``WS_EX_LAYERED`` stable across hover
+        // and bypass transitions and always clears in compact card mode.
+        assert_eq!(
+            compute_hud_overlay(false, true, false, 70, true, true),
+            frame::OverlayStyle::OPAQUE
+        );
+        assert_eq!(
+            compute_hud_overlay(true, false, false, 100, true, false),
+            frame::OverlayStyle::OPAQUE
+        );
+        let rest_80 = compute_hud_overlay(true, false, false, 80, true, false);
+        let hover_80 = compute_hud_overlay(true, false, false, 80, true, true);
+        assert!(rest_80.layered && !rest_80.click_through && rest_80.alpha == 204);
+        assert!(hover_80.layered && !hover_80.click_through && hover_80.alpha == 255);
+        // Click-through never brightens on hover unless bypass is active.
+        let ct_75 = compute_hud_overlay(true, true, false, 75, true, true);
+        assert!(ct_75.layered && ct_75.click_through && ct_75.alpha == 191);
+        let bypass_75 = compute_hud_overlay(true, true, true, 75, true, true);
+        assert!(bypass_75.layered && !bypass_75.click_through && bypass_75.alpha == 255);
+
+        // ``next_bypass_state`` requires modifier+hover to enter and latches across drags/menus.
+        assert!(!next_bypass_state(false, true, false, false));
+        assert!(next_bypass_state(false, true, true, false));
+        assert!(next_bypass_state(true, false, false, true));
+        assert!(!next_bypass_state(false, true, true, true));
+        assert!(!next_bypass_state(true, false, true, false));
 
         // ``can_open_browser`` requires serving AND a valid HTTP(S) URL.
         assert!(can_open_browser(&Status {
@@ -2679,7 +3331,7 @@ mod tests {
         let open = raise(&feed, look, None).expect("the window opens");
         assert_eq!(open.ui.get_process_sort(), super::UiProcessSort::Memory);
         assert_eq!(
-            super::current_look(&open.ui).process_sort,
+            open.current_look().process_sort,
             super::ConfigProcessSort::Memory
         );
         open.ui.set_process_sort(super::UiProcessSort::Cpu);
@@ -3125,7 +3777,11 @@ mod tests {
             .expect("logical size")
             .0;
         assert!((before_w - 540).abs() <= 2, "initial HUD width {before_w}");
-        apply_hud_items(&hud_open, true, true, true);
+        let with_disk = HudPrefs {
+            show_disk: true,
+            ..HudPrefs::default()
+        };
+        hud_open.apply_hud_prefs_live(with_disk);
         let widened_w = frame::client_logical_size(hud_hwnd)
             .expect("logical size")
             .0;
@@ -3133,7 +3789,7 @@ mod tests {
             widened_w >= 626,
             "enabling disk should widen HUD to ~628 px, got {widened_w}"
         );
-        apply_hud_items(&hud_open, true, true, false);
+        hud_open.apply_hud_prefs_live(HudPrefs::default());
         let trimmed_w = frame::client_logical_size(hud_hwnd)
             .expect("logical size")
             .0;
@@ -3171,6 +3827,186 @@ mod tests {
         drop(rescued);
         assert!(shut().is_some());
 
+        let _ = stop.send(());
+        collector.join().expect("the runtime's thread ends");
+    }
+
+    #[test]
+    fn hud_overlay_toolwindow_and_snapping_work_live() {
+        use crate::native::snap::SnapAnchor;
+        use windows_sys::Win32::Foundation::RECT;
+        use windows_sys::Win32::Graphics::Gdi::{
+            GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GWL_EXSTYLE, GetLayeredWindowAttributes, GetWindowLongPtrW, GetWindowRect,
+            WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+        };
+
+        let (handle_tx, handle_rx) = std_mpsc::channel();
+        let (stop, stopped) = oneshot::channel::<()>();
+        let collector = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("a runtime");
+            handle_tx
+                .send(runtime.handle().clone())
+                .expect("a listener");
+            runtime.block_on(async {
+                let _ = stopped.await;
+            });
+        });
+        let (_readings_tx, readings) = watch::channel(Arc::new(snapshot(0)));
+        let (_status_tx, status) = watch::channel(crate::supervisor::Status::default());
+        let feed = Feed {
+            readings,
+            history: Arc::new(crate::history::HistoryStore::default()),
+            alerts: Arc::new(crate::alerts::AlertEngine::new(
+                Default::default(),
+                Default::default(),
+                Default::default(),
+            )),
+            probes: Arc::new(ProbeRunner::new(
+                crate::server::probes_client().expect("probes client"),
+            )),
+            updater: crate::updater::UpdateManager::for_tests(),
+            demand: Arc::new(crate::sampler::SamplerDemand::new()),
+            status,
+            active_ws: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            stats: Arc::new(crate::sampler::SamplerStats::default()),
+            runtime: handle_rx.recv().expect("runtime handle"),
+        };
+
+        let look = WindowLook {
+            hud: true,
+            always_on_top: true,
+            ..WindowLook::default()
+        };
+        let live = raise(&feed, look, None).expect("HUD opens");
+        let hwnd = live.shell.hwnd;
+
+        let ex_style = || -> u32 {
+            // SAFETY: plain read on this thread's own live window.
+            unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 }
+        };
+        let layered_alpha = || -> Option<u8> {
+            let mut alpha = 0u8;
+            // SAFETY: plain read on this thread's own live window.
+            let ok = unsafe {
+                GetLayeredWindowAttributes(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    &mut alpha,
+                    std::ptr::null_mut(),
+                )
+            };
+            (ok != 0).then_some(alpha)
+        };
+
+        // Default HUD: opaque, interactive, normal taskbar style.
+        assert_eq!(ex_style() & WS_EX_TOOLWINDOW, 0);
+        assert_eq!(ex_style() & (WS_EX_LAYERED | WS_EX_TRANSPARENT), 0);
+
+        // Toggle WS_EX_TOOLWINDOW on and back off in HUD mode while preserving WS_EX_TOPMOST.
+        assert_ne!(ex_style() & WS_EX_TOPMOST, 0);
+        live.apply_hud_prefs_live(HudPrefs {
+            hide_taskbar: true,
+            ..HudPrefs::default()
+        });
+        assert_ne!(ex_style() & WS_EX_TOOLWINDOW, 0);
+        assert_eq!(ex_style() & WS_EX_APPWINDOW, 0);
+        assert_ne!(ex_style() & WS_EX_TOPMOST, 0);
+        live.apply_hud_prefs_live(HudPrefs::default());
+        assert_eq!(ex_style() & WS_EX_TOOLWINDOW, 0);
+        assert_ne!(ex_style() & WS_EX_TOPMOST, 0);
+
+        // Configurable opacity (75% -> alpha 191) + hover-to-brighten (255) + preview.
+        live.apply_hud_prefs_live(HudPrefs {
+            opacity: 75,
+            hover_brighten: true,
+            ..HudPrefs::default()
+        });
+        assert_ne!(ex_style() & WS_EX_LAYERED, 0);
+        assert_eq!(ex_style() & WS_EX_TRANSPARENT, 0);
+        assert_eq!(layered_alpha(), Some(191));
+
+        live.note_hud_hover_client();
+        assert_ne!(ex_style() & WS_EX_LAYERED, 0);
+        assert_eq!(layered_alpha(), Some(255));
+        live.hud_hovered.set(false);
+        live.sync_hud_overlay();
+        assert_eq!(layered_alpha(), Some(191));
+
+        super::preview_hud_opacity(65);
+        assert_eq!(layered_alpha(), Some(166));
+        super::clear_hud_opacity_preview();
+        assert_eq!(layered_alpha(), Some(191));
+
+        // Click-through + momentary bypass toggling WS_EX_TRANSPARENT while
+        // keeping WS_EX_LAYERED stable.
+        live.apply_hud_prefs_live(HudPrefs {
+            click_through: true,
+            opacity: 75,
+            hover_brighten: true,
+            ..HudPrefs::default()
+        });
+        assert_ne!(ex_style() & WS_EX_LAYERED, 0);
+        assert_ne!(ex_style() & WS_EX_TRANSPARENT, 0);
+        assert_eq!(layered_alpha(), Some(191));
+
+        live.click_through_bypass.set(true);
+        live.hud_hovered.set(true);
+        live.sync_hud_overlay();
+        assert_ne!(ex_style() & WS_EX_LAYERED, 0);
+        assert_eq!(ex_style() & WS_EX_TRANSPARENT, 0);
+        assert!(live.ui.get_hud_click_through_bypass());
+        assert_eq!(layered_alpha(), Some(255));
+
+        live.click_through_bypass.set(false);
+        live.hud_hovered.set(false);
+        live.apply_hud_prefs_live(HudPrefs::default());
+        assert_eq!(ex_style() & (WS_EX_LAYERED | WS_EX_TRANSPARENT), 0);
+
+        // ``snap_to_anchor`` places the HUD flush against the monitor's work area,
+        // and ``WM_MOVING`` snaps a proposed rect within 12 logical px to top-left.
+        // SAFETY: plain queries and synthetic message on this thread's own window.
+        unsafe {
+            frame::snap_to_anchor(hwnd, SnapAnchor::TopRight);
+            let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..std::mem::zeroed()
+            };
+            assert_ne!(GetMonitorInfoW(mon, &mut info), 0);
+            let work = info.rcWork;
+            let mut rect = RECT::default();
+            assert_ne!(GetWindowRect(hwnd, &mut rect), 0);
+            let insets = frame::visible_insets(hwnd);
+            assert_eq!(rect.right - insets.right, work.right);
+            assert_eq!(rect.top + insets.top, work.top);
+
+            let w = rect.right - rect.left;
+            let h = rect.bottom - rect.top;
+            let mut moving = RECT {
+                left: work.left - insets.left + 6,
+                top: work.top - insets.top + 5,
+                right: work.left - insets.left + 6 + w,
+                bottom: work.top - insets.top + 5 + h,
+            };
+            let handled =
+                SendMessageW(hwnd, super::WM_MOVING, 0, &mut moving as *mut RECT as isize);
+            assert_eq!(handled, 1);
+            // Only assert snapped coordinates when the operator isn't holding
+            // Shift locally while running tests (Shift intentionally bypasses snap).
+            if super::GetAsyncKeyState(super::VK_SHIFT) >= 0 {
+                assert_eq!(moving.left + insets.left, work.left);
+                assert_eq!(moving.top + insets.top, work.top);
+            }
+        }
+
+        drop(live);
+        assert!(shut().is_some());
         let _ = stop.send(());
         collector.join().expect("the runtime's thread ends");
     }

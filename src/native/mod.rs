@@ -8,6 +8,7 @@
 //!
 //! - ``surface`` is where Slint paints: a block of pixels in memory.
 //! - ``bar`` says which part of a window the pointer is over.
+//! - ``snap`` computes magnetic edge/corner snapping and HUD opacity maths.
 //! - ``keys`` turns Windows' key presses into Slint's.
 //! - ``clipboard`` is what Copy and Paste in a text field use.
 //! - ``shell`` (Windows only) is the window those pixels are shown in.
@@ -18,6 +19,7 @@
 pub mod bar;
 pub mod clipboard;
 pub mod keys;
+pub mod snap;
 pub mod surface;
 
 #[cfg(windows)]

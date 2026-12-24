@@ -57,9 +57,9 @@ src/
 │                        atomic save; utilisation & temperature thresholds, alert settings,
 │                        optional api_token; MIN_/MAX_PROBE_TIMEOUT;
 │                        window.json (private port, Compact/HUD/Full/Settings places,
-│                        theme, live, always-on-top pin, HUD mode, click-through & strip item
-│                        toggles, expanded panel states, process sort order, tray meter,
-│                        hotkey, and updater prefs)
+│                        theme, live, always-on-top pin, HUD mode, HudPrefs overlay/opacity/
+│                        taskbar/segment toggles, expanded panel states, process sort order,
+│                        tray meter, show/hide & click-through hotkeys, and updater prefs)
 ├── desktop.rs           Windows desktop & tray helpers: global hotkey parser, HKCU Run
 │                        startup registry helper, live tray tooltip formatter, 8-step
 │                        quantised CPU/RAM tray meter icon & alert badge renderer
@@ -76,12 +76,15 @@ src/
 │                        alert badges, mute/resume & click-through HUD toggles, NIF_INFO
 │                        notifications, alert balloon click-through to compact Alerts drawer,
 │                        WM_POWERBROADCAST wake guard, update menu item & balloon
-│                        click-through, global hotkey, menu, message loop) that opens and
-│                        owns every window, and what each opener falls back to; retries an
-│                        icon the taskbar can't take; holds a sign-out until Vigil stops
+│                        click-through, global show/hide & click-through hotkeys, menu,
+│                        message loop) that opens and owns every window, and what each
+│                        opener falls back to; retries an icon the taskbar can't take;
+│                        holds a sign-out until Vigil stops
 ├── frame.rs             Windows: what all the windows share (no title bar, remembered
-│                        place, always-on-top pin, HUD click-through transparency, mode
-│                        switching, track bounds, DPI changes, taskbar icons)
+│                        place, always-on-top pin, HUD layered opacity & click-through
+│                        overlay, WS_EX_TOOLWINDOW taskbar/Alt+Tab hiding, DWM visible-frame
+│                        magnetic snapping & SnapAnchor docking, mode switching, track
+│                        bounds, DPI changes, taskbar icons)
 ├── history.rs           bounded in-memory ring buffer (900 samples, columnar, including
 │                        CPU/GPU temps) feeding GET /history and seeding compact sparklines
 ├── window.rs            Windows: the full dashboard's window, a WebView2 control;
@@ -96,6 +99,8 @@ src/
 │   ├── bar.rs           which part of a window's top drags it or resizes it
 │   ├── keys.rs          Windows' key presses as Slint's
 │   ├── clipboard.rs     what Copy and Paste in a text field use
+│   ├── snap.rs          platform-neutral magnetic monitor-edge/corner snapping geometry,
+│   │                    DWM inset maths, SnapAnchor docking and HUD opacity-to-alpha helper
 │   └── shell.rs         Windows: the Win32 window those pixels are shown in (painting,
 │                        mouse, keyboard, hit testing, Slint's clock)
 ├── compact/             the Vigil window: a compact dashboard
@@ -172,7 +177,8 @@ src/
     │                    (also the control API's token)
     └── probes.rs        shared single-flight ProbeRunner (15 s TTL cache, parallel HTTP/HTTPS
                          HEAD->GET and tcp://host:port probes, hourly-cached TLS leaf DER
-                         expiry inspection, 60-sample rolling uptime/latency ring)
+                         expiry inspection, 60-sample rolling uptime/latency ring, revision
+                         watch channel for live HUD degraded-service notifications)
 
 ui/                      the native windows' layouts, in Slint's language
 ├── vigil.slint          the one file build.rs compiles; re-exports the others
@@ -896,12 +902,19 @@ renderer, with no WebView2, no GPU and no windowing library.
   auto-cleared by a one-shot `TOAST_TIMER` after 2.5 s) confirm actions such
   as copying diagnostics, copying process info, or rechecking services in
   both compact and HUD modes.
+  A fifth watch forwarder subscribes to `ProbeRunner::subscribe_revision()`
+  and posts `WM_PROBES_REV`, keeping the HUD strip's auto-hiding Alert /
+  Degraded Service indicator dot live whenever background probe sweeps or
+  `/probes` calls complete without extra polling or rebuilding hidden
+  compact service rows in HUD mode.
   Service checks run on the runtime thread through the shared
   `Arc<ProbeRunner>` (15 s TTL single-flight cache, reading the settings file
-  on the blocking pool), at once on opening and then every 30 seconds, and
+  on the blocking pool), at once on opening and then every 30 seconds (in HUD
+  mode only when cached probes are stale), and
   come back over a channel and `WM_SERVICES`. The layout's buttons post
   `WM_ASKED` with an `Ask` (minimise, full dashboard, Settings, live/pause
-  toggle, Alerts drawer toggle, quick alert snooze/resume, server status,
+  toggle, Alerts drawer toggle, HUD alert-dot jump to Alerts/Services, quick
+  alert snooze/resume, server status,
   diagnostics copy, manual service recheck, context menus, process copy/locate,
   Task Manager launch, a link, the theme, or persisting look/sort state)
   rather than acting at once, because a press arrives while Slint is
@@ -949,8 +962,12 @@ renderer, with no WebView2, no GPU and no windowing library.
   compact title bar or HUD strip (`WM_NCRBUTTONUP` on `HTCAPTION`,
   `WM_RBUTTONUP` on chrome controls, or keyboard `Shift+F10` / `VK_APPS`
   `WM_CONTEXTMENU`) opens a native Win32 `TrackPopupMenu` for Pin, HUD mode,
-  Click-through HUD, HUD segment toggles (top-level in HUD, submenu in
-  compact), Pause/Resume, Recheck services, Dark theme, Copy diagnostics
+  Click-through HUD (annotated with its live global hotkey when registered),
+  *Hide from taskbar & Alt+Tab* (in HUD mode), **Snap to ▸** (six monitor
+  work-area anchors in HUD mode), **Opacity ▸** (`100%`–`60%` plus *Brighten
+  on hover* in HUD mode), **HUD segments ▸** (`Temperatures`, `GPU VRAM`,
+  `Network`, `Disk I/O`, `Battery`), Pause/Resume, Recheck services, Dark
+  theme, Copy diagnostics
   (reusing `diagnostics::build_markdown`), Full dashboard, Open in browser
   (greyed when not serving), Settings, and Hide to tray. Both popup menus
   guard against re-entrancy (`menu_open`), release all `RefCell` borrows
@@ -994,22 +1011,44 @@ renderer, with no WebView2, no GPU and no windowing library.
   compact mode while the bare bar drags, and in HUD strip mode (`hud_part_at`)
   vertical edges are disabled while left/right edges resize horizontally and
   everything left of the controls drags.
-- **Always-on-top pin and HUD strip.** The pin button in the title bar
-  (`Ask::Pin`) toggles `HWND_TOPMOST` and saves `always_on_top` in
-  `window.json`. The compress/expand buttons (`Ask::EnterHud` /
+- **Always-on-top pin, HUD overlay and magnetic snapping.** The pin button in
+  the title bar (`Ask::Pin`) toggles `HWND_TOPMOST` and saves `always_on_top`
+  in `window.json`. The compress/expand buttons (`Ask::EnterHud` /
   `Ask::LeaveHud`) persist the outgoing mode's `WindowPlace`, flip `hud_mode`,
-  and resize into the 36-logical-px horizontal HUD strip (live CPU, GPU, RAM,
-  optional temperatures, compact network rates and optional disk I/O) or back
-  to the vertical card stack. Optional **Click-through HUD** mode
-  (`frame::set_click_through`) adds `WS_EX_LAYERED | WS_EX_TRANSPARENT` at 88%
-  opacity (with a subtle violet border cue) strictly while in HUD mode,
-  always restoring opaque interactive mode when switched off or leaving HUD
-  mode, and can always be toggled back off from the tray menu or Settings →
-  Connections. While in HUD mode (or minimised/closed), the compact window
-  marks `SamplerDemand::set_compact_processes(false)` and pauses its 30 s
-  service-check timer (the background probe monitor handles alerting if
-  enabled). The tray's global hotkey (`WM_HOTKEY`) calls `compact::toggle` to
-  show/restore or hide the window.
+  and resize into the 36-logical-px horizontal HUD strip or back to the
+  vertical card stack. In HUD mode, `HudBar` renders CPU, GPU and RAM with
+  subtle 2 px coloured utilisation underline bars (`HudMetric`) at zero extra
+  horizontal width, optional **Temperatures**, **GPU VRAM** (e.g. `2.6/8G`),
+  **Network**, **Disk I/O** and **Battery %** (with charging bolt glyph)
+  segments that hide monotonically right-to-left when manually narrowed, plus
+  an auto-hiding clickable **Alert / Degraded Service dot** pill (`Ask::OpenAlerts`)
+  whenever an alert is active or a service probe is slow/offline.
+  Opt-in **Hide from taskbar & Alt+Tab** (`hud_hide_taskbar`) applies
+  `WS_EX_TOOLWINDOW` (clearing `WS_EX_APPWINDOW`) strictly in HUD mode so the
+  floating strip stays off the taskbar and `Alt+Tab` while remaining visible
+  across Windows 10/11 virtual desktops, performing a single hidden swap on
+  mode transitions to eliminate flicker.
+  Configurable **HUD opacity** (`hud_opacity`, `60..=100`, live-previewed
+  while dragging Settings' `OpacitySlider`), optional **Brighten on hover**
+  (`hud_hover_brighten`, tracking both `HTCAPTION` and `HTCLIENT` without
+  flicker), and **Click-through HUD** (`hud_click_through`) all drive
+  `frame::apply_hud_overlay` (`OverlayStyle`), keeping `WS_EX_LAYERED` stable
+  across hover and bypass transitions and restoring opaque interactive mode
+  when leaving HUD mode. While click-through HUD is active, an 80 ms Win32
+  timer (`CLICK_THROUGH_BYPASS_TIMER`) enables a zero-hook momentary
+  `Ctrl+Shift` hover override (excluding `AltGr`, latching through drags,
+  capture and popup menus, and clearing Slint hover state on re-lock), paired
+  with a dedicated global hotkey (`HOTKEY_CLICK_THROUGH_ID = 2`, persisted as
+  `click_through_hotkey`) and tray menu toggle.
+  Both the HUD strip and the compact window handle `WM_MOVING` through
+  `frame::snap_moving` and `native/snap.rs`, gently snapping visible DWM
+  frame bounds (`DWMWA_EXTENDED_FRAME_BOUNDS`) to any monitor's work-area
+  edges, corners and top/bottom horizontal centre (suppressed when holding
+  `Shift` alone), alongside six quick *Snap to* context-menu actions
+  (`frame::snap_to_anchor`). While in HUD mode (or minimised/closed), the
+  compact window marks `SamplerDemand::set_compact_processes(false)`. The
+  tray's show/hide global hotkey (`WM_HOTKEY` id 1) calls `compact::toggle`
+  and its click-through hotkey (id 2) calls `compact::toggle_hud_click_through`.
 - **Shared with Settings.** Everything above that isn't about readings is
   in [src/native/](../src/native/mod.rs) and frame.rs: `surface.rs`,
   `bar.rs`, `keys.rs`, `clipboard.rs`, and `shell.rs`, the
@@ -1023,7 +1062,8 @@ renderer, with no WebView2, no GPU and no windowing library.
   compact window’s title bar uses the mark and controls (including the
   Live/Pause toggle pill), and the Settings
   title bar reads **Settings**. On `WM_SETCURSOR`, the compact window shows
-  the pointing hand over the title-bar server status dot, the Alerts banner
+  the pointing hand over the title-bar server status dot, the HUD alert /
+  degraded-service dot pill, the Alerts banner
   header and quick mute/resume pills, expandable CPU and Network cards, the
   update banner, service links, the Services header, "View all", enabled
   process sort headings, process rows, and inline process action pills. The expandable CPU per-core grid and per-interface network list
@@ -1113,13 +1153,17 @@ jobs; without one the tray opens the settings file instead.
   `settings.json` with `config::peek_settings`, which never creates, moves
   or rewrites the file (a missing one shows the defaults); a save goes
   through `Panel::change`, which reads it with `read_settings` and writes
-  it. Three local desktop controls skip `Panel`: the "Live readings" switch on
-  the Connections tab goes straight to the compact window (`compact::set_live`,
-  kept in `window.json`), the Desktop & Tray controls on that tab update
+  it. Three local desktop controls skip `Panel`: the **Compact window**
+  controls on the Connections tab (`Live readings`, HUD segment toggles,
+  *Hide from taskbar & Alt+Tab*, *Click-through HUD*, the continuous
+  `60%–100%` `OpacitySlider` with live preview and capture-loss commit, and
+  *Brighten on hover*) go straight to the compact window (`compact::set_live`,
+  `compact::set_hud_prefs`, `compact::preview_hud_opacity`, kept in
+  `window.json`), the Desktop & Tray controls on that tab update
   Windows sign-in startup (`desktop::set_startup_enabled`, HKCU Run) and live
-  tray state (`tray::set_tray_meter` / `tray::set_hotkey`, kept in
-  `window.json`), and the About tab's links open in the browser only when they
-  start with `https://`.
+  tray state (`tray::set_tray_meter`, `tray::set_hotkey`,
+  `tray::set_click_through_hotkey`, kept in `window.json`), and the About
+  tab's links open in the browser only when they start with `https://`.
 - **The rules are the page's.** `form.rs` works out, for each form, what
   differs, what is wrong, and the JSON to send, with the page's wording; a
   check's address must pass `config::is_probe_address` (`http://`, `https://`
@@ -1180,7 +1224,7 @@ Windows; under systemd, the `HOME` of the unit's `User=`):
 | File | Holds |
 |---|---|
 | `~/.vigil/settings.json` | the settings below |
-| `~/.vigil/window.json` | Windows (and updater prefs on every platform): where the windows (including HUD strip) were, the private listener's port, the compact window's theme, live mode, always-on-top pin, HUD mode and expanded panel states, tray meter and global hotkey preferences, and updater preferences (`no_update_check`, `skipped_update`) |
+| `~/.vigil/window.json` | Windows (and updater prefs on every platform): where the windows (including HUD strip) were, the private listener's port, the compact window's theme, live mode, always-on-top pin, HUD mode, overlay/opacity/taskbar/segment preferences and expanded panel states, tray meter and global show/hide & click-through hotkey preferences, and updater preferences (`no_update_check`, `skipped_update`) |
 | `~/.vigil/updates/` | Verified staged update downloads (`v<version>/vigil.exe`) and temporary `.part` staging files; pruned automatically on startup once superseded |
 | `~/.vigil-logs/app.log` | the log |
 | `%LOCALAPPDATA%\Vigil\WebView2` | Windows, builds with the full dashboard's window, once it has been opened: that window's WebView2 profile (its cache, and the page's `localStorage`, kept per origin: the theme and the live/static mode) |
@@ -1272,10 +1316,15 @@ can't read counts as empty.
 | `paused` | `true` while the compact window is static (written only while true) |
 | `always_on_top` | `true` while the compact/HUD window is pinned above other windows (written only while true) |
 | `hud_mode` | `true` while the compact window is collapsed into the 36 px HUD strip (written only while true) |
-| `hud_click_through` | `true` when HUD strip click-through transparency is enabled (written only while true) |
+| `hud_click_through` | `true` when HUD strip click-through pass-through is enabled (written only while true) |
+| `hud_hide_taskbar` | `true` when the HUD strip hides from the Windows taskbar and `Alt+Tab` via `WS_EX_TOOLWINDOW` (written only while true) |
+| `hud_opacity` | configured HUD strip opacity percent in `60..=100` (clamped leniently on read; omitted when at the default `100`) |
+| `hud_hover_brighten` | `true` when hovering an interactive HUD strip temporarily raises opacity to `100%` (written only while true) |
 | `hud_hide_temps` | `true` when CPU/GPU temperatures are hidden in the HUD strip (written only while true) |
+| `hud_show_vram` | `true` when the compact GPU VRAM readout is shown in the HUD strip (written only while true) |
 | `hud_hide_net` | `true` when network rates are hidden in the HUD strip (written only while true) |
 | `hud_show_disk` | `true` when the compact disk I/O pill is shown in the HUD strip (written only while true) |
+| `hud_show_battery` | `true` when the compact Battery % readout (with charging bolt) is shown in the HUD strip (written only while true) |
 | `cpu_cores_open` | `true` while the compact window's CPU card per-core grid is expanded (written only while true) |
 | `net_interfaces_open` | `true` while the compact window's Network card interface list is expanded (written only while true) |
 | `services_open` | `true` while the compact window's Services panel is expanded (written only while true) |
@@ -1283,6 +1332,7 @@ can't read counts as empty.
 | `process_sort` | `"gpu"` or `"memory"` for Top Processes sort order (omitted when `"cpu"`, unknown values fall back to CPU) |
 | `tray_meter` | `true` when the opt-in 8-step CPU/RAM tray meter icon is enabled (written only while true) |
 | `hotkey` | canonical global show/hide hotkey chord such as `"Ctrl+Shift+V"` (omitted when empty) |
+| `click_through_hotkey` | canonical global Click-through HUD hotkey chord such as `"Ctrl+Shift+X"` (omitted when empty) |
 | `no_update_check` | `true` when automatic startup GitHub Releases checks are turned off (written only while true) |
 | `skipped_update` | normalised version string (e.g. `"1.3.0"`) skipped for automatic update notices (omitted when unset) |
 
@@ -1358,8 +1408,8 @@ collector.
 | Where | Runs on | Covers |
 |---|---|---|
 | `compact/tests.rs`, `settings/tests.rs` | every platform | draw the windows without a screen and check pixels; Settings' also type and press. `VIGIL_PREVIEW_DIR` saves the pictures |
-| `compact/view.rs`, `compact/spark.rs`, `compact/shortcuts.rs`, `desktop.rs`, `settings/form.rs`, `settings/log.rs`, `native/{surface,bar,keys,clipboard}.rs`, `ico.rs` | every platform | the wording, compact server status and process drill-down metadata, compact HUD rates, non-finite process guards, disk and history rules, sparkline curves and HiDPI tint padding, keyboard shortcut/modifier/HUD/auto-repeat mapping, hotkey parsing, startup command quoting, live tray tooltips, 8-step meter icon and badge rendering, form verdicts, log folding, pixel blending, hit-test parts (compact, status-dot exclusion and HUD), key mapping, bounded UTF-16 clipboard decoding, icon picking (including the real favicon.ico) |
-| `compact/host.rs`, `settings/host.rs` | Windows | the real windows: open, paint, mouse, keyboard shortcuts/scrolling, context menu commands, process image lookup/sanitisation, keys (Settings, with a stand-in supervisor), close, and close again; which service links open (`link_to_open`) |
+| `compact/view.rs`, `compact/spark.rs`, `compact/shortcuts.rs`, `desktop.rs`, `settings/form.rs`, `settings/log.rs`, `native/{surface,bar,keys,clipboard,snap}.rs`, `ico.rs` | every platform | the wording, compact server status, HUD VRAM/share/alert-dot and process drill-down metadata, compact HUD rates, non-finite process guards, disk and history rules, sparkline curves and HiDPI tint padding, keyboard shortcut/modifier/HUD/auto-repeat mapping, magnetic monitor-edge/corner snapping, DWM inset maths and opacity-to-alpha conversion, hotkey parsing, startup command quoting, live tray tooltips, 8-step meter icon and badge rendering, form verdicts, log folding, pixel blending, hit-test parts (compact, status-dot exclusion and HUD), key mapping, bounded UTF-16 clipboard decoding, icon picking (including the real favicon.ico) |
+| `compact/host.rs`, `settings/host.rs` | Windows | the real windows: open, paint, mouse, keyboard shortcuts/scrolling, HUD `WS_EX_TOOLWINDOW` / `OverlayStyle` opacity & bypass / `WM_MOVING` magnetic snapping / `snap_to_anchor`, context menu commands, process image lookup/sanitisation, keys (Settings, with a stand-in supervisor), close, and close again; which service links open (`link_to_open`) |
 | `tray.rs`, `window.rs`, `frame.rs`, `native/shell.rs` | Windows | the menu's status words, tooltip, colour-code stripping, the menu's dot, `PendingUrl` coalescing, the sign-out wait (`ShutDown`); the page's words and theme script, theme canvas colour (`canvas_colorref`), coordinate packing, which links leave, closing again or mid-borrow, a quit while the control is made (`not_made`); the place check; position decoding, right-button capture and lost mouse capture (`WM_CAPTURECHANGED`, `WM_CANCELMODE`) |
 | `sampler.rs`, `history.rs`, `systemd.rs` | every platform | the tick's range; the `Clock` taking on a new period (from the last tick, no burst, ending with its `Sampler`); `set_interval` passing on only real changes; the real sampler starting at an interval set while stopped, and retimed without starting again; `SamplerDemand` dormant/active wake-up rules; lazy `CachedJson` on-demand serialisation and generation reuse; `SamplerStats` EMA, self-footprint and `is_healthy` staleness window; `HistoryStore` ring capping (including CPU/GPU temperatures), per-mount alignment/pruning, single-disk zero-rate fallback and `f32` overflow clamping; `systemd::parse_watchdog_usec` |
 | `supervisor.rs` | every platform | binds real `127.0.0.1` ports: stop and start, moving ports, a taken port leaving the server as it was, a live cap change, a CLI port holding until one is chosen, `run` answering commands; a server that stops by itself ending a run nothing else can end, and not one that stays up; in a searching copy, choosing the configured port or the one in use, and a new address keeping the port found; the same address by another name. It never starts the sampler |

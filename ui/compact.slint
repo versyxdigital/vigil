@@ -31,6 +31,8 @@ export global Host {
     callback set-dark(bool);
     callback set-pinned(bool);
     callback set-hud(bool);
+    // Exit HUD mode and jump straight to the active Alerts or Services panel.
+    callback open-alerts();
     callback set-alerts-open(bool);
     // 30 or 120 minutes to mute alert notifications; 0 resumes immediately.
     callback snooze-alerts(int);
@@ -1756,12 +1758,85 @@ component TitleBar inherits BarBack {
 // One 36 px draggable bar of live metrics, ideal when pinned above a
 // terminal, IDE or game.
 
-component HudDivider inherits Text {
-    text: "·";
-    font-family: Type.mono;
-    font-size: 10px;
-    color: Theme.muted.with-alpha(0.45);
-    vertical-alignment: center;
+component HudDivider inherits VerticalLayout {
+    padding-bottom: 2px;
+    alignment: center;
+    Text {
+        text: "·";
+        font-family: Type.mono;
+        font-size: 10px;
+        color: Theme.muted.with-alpha(0.45);
+        vertical-alignment: center;
+    }
+}
+
+// One primary HUD readout (CPU, GPU, or RAM) with a subtle 2 px coloured
+// utilisation underline bar underneath for peripheral-vision spike detection
+// at zero extra horizontal width.
+component HudMetric inherits Rectangle {
+    in property <string> label;
+    in property <string> value: "–";
+    in property <float> share;
+    in property <ReadingBand> band;
+    in property <string> temp;
+    in property <ReadingBand> temp-band;
+    in property <bool> show-temp;
+
+    property <color> band-color: root.band == ReadingBand.critical ? Theme.crit
+        : root.band == ReadingBand.warning ? Theme.warn : Theme.accent;
+
+    width: row.preferred-width;
+
+    row := HorizontalLayout {
+        x: 0;
+        y: 0;
+        width: self.preferred-width;
+        height: root.height;
+        padding-bottom: 2px;
+        spacing: 4px;
+        Text {
+            text: root.label;
+            font-family: Type.mono-semibold;
+            font-size: 9px;
+            letter-spacing: 0.7px;
+            color: Theme.dim;
+            vertical-alignment: center;
+        }
+        Text {
+            text: root.value == "–" ? "–" : root.value + "%";
+            font-family: Type.mono-semibold;
+            font-size: 11px;
+            color: root.band == ReadingBand.critical ? Theme.crit
+                : root.band == ReadingBand.warning ? Theme.warn : Theme.text;
+            vertical-alignment: center;
+        }
+        if root.show-temp && root.temp != "": Text {
+            text: root.temp;
+            font-family: Type.mono;
+            font-size: 10px;
+            color: root.temp-band == ReadingBand.critical ? Theme.crit
+                : root.temp-band == ReadingBand.warning ? Theme.warn : Theme.ok;
+            vertical-alignment: center;
+        }
+    }
+
+    if root.value != "–": Rectangle {
+        x: 0;
+        y: round((root.height - 5px) / 1px) * 1px;
+        width: root.width;
+        height: 2px;
+        border-radius: 1px;
+        background: Theme.track.with-alpha(0.5);
+        clip: true;
+        Rectangle {
+            x: 0;
+            y: 0;
+            width: parent.width * clamp(root.share, 0, 100) / 100;
+            height: parent.height;
+            border-radius: 1px;
+            background: root.band-color;
+        }
+    }
 }
 
 component HudBar inherits Rectangle {
@@ -1769,41 +1844,76 @@ component HudBar inherits Rectangle {
     in property <bool> pinned;
     in property <bool> click-through;
     in property <bool> show-temps: true;
+    in property <bool> allow-vram: false;
     in property <bool> allow-net: true;
     in property <bool> allow-disk: false;
+    in property <bool> allow-battery: false;
     in property <string> cpu-value: "–";
+    in property <float> cpu-share;
     in property <ReadingBand> cpu-band;
     in property <string> cpu-temp;
     in property <ReadingBand> cpu-temp-band;
     in property <bool> gpu-shown;
     in property <string> gpu-value: "–";
+    in property <float> gpu-share;
     in property <ReadingBand> gpu-band;
     in property <string> gpu-temp;
     in property <ReadingBand> gpu-temp-band;
+    in property <string> gpu-vram;
+    in property <ReadingBand> gpu-vram-band;
     in property <string> mem-value: "–";
+    in property <float> mem-share;
     in property <ReadingBand> mem-band;
     in property <string> net-down;
     in property <string> net-up;
     in property <string> disk-io;
+    in property <bool> battery-shown;
+    in property <string> battery-value: "–";
+    in property <ReadingBand> battery-band;
+    in property <bool> battery-charging;
+    // 0 hidden, 1 warning amber, 2 critical red.
+    in property <int> alert-level;
+    in property <string> alert-tip;
     in property <string> toast-text;
     in property <bool> toast-error;
 
+    property <bool> alert-hovered: false;
+    changed alert-level => {
+        if self.alert-level == 0 {
+            self.alert-hovered = false;
+            Pointer.over-link = 0;
+        }
+    }
+
     property <bool> cpu-temp-shown: root.show-temps && root.cpu-temp != "";
     property <bool> gpu-temp-shown: root.gpu-shown && root.show-temps && root.gpu-temp != "";
+    property <bool> gpu-vram-shown: root.gpu-shown && root.allow-vram && root.gpu-vram != "";
     property <bool> net-wanted: root.allow-net && (root.net-down != "" || root.net-up != "");
-    // Minimum strip width where CPU (+ optional GPU & temps) + RAM leave room
-    // for optional I/O segments without clipping them mid-label.
+    property <bool> disk-wanted: root.allow-disk && root.disk-io != "";
+    property <bool> battery-wanted: root.battery-shown
+        && root.allow-battery
+        && root.battery-value != ""
+        && root.battery-value != "–";
+    // Minimum strip width where CPU (+ optional GPU, temps, VRAM & alert pill)
+    // + RAM leave room for optional trailing segments without mid-label clipping.
     property <length> core-width: 266px
         + (root.gpu-shown ? 74px : 0px)
         + (root.cpu-temp-shown ? 28px : 0px)
-        + (root.gpu-temp-shown ? 28px : 0px);
+        + (root.gpu-temp-shown ? 28px : 0px)
+        + (root.gpu-vram-shown ? 78px : 0px)
+        + (root.alert-level > 0 ? 24px : 0px);
     property <bool> show-net: root.net-wanted
         && root.width >= root.core-width + 92px;
-    property <bool> show-disk: root.allow-disk
-        && root.disk-io != ""
+    property <bool> show-disk: root.disk-wanted
         && root.width >= root.core-width + (root.net-wanted ? 174px : 78px);
+    property <bool> show-battery: root.battery-wanted
+        && root.width >= root.core-width
+            + (root.net-wanted ? 92px : 0px)
+            + (root.disk-wanted ? 82px : 0px)
+            + 64px;
     property <string> hover-tip:
-        pin.has-hover ? (root.pinned ? "Unpin (P)" : "Pin on top (P)")
+        root.alert-hovered && root.alert-level > 0 ? root.alert-tip
+        : pin.has-hover ? (root.pinned ? "Unpin (P)" : "Pin on top (P)")
         : expand-btn.has-hover ? "Compact view (H)"
         : close-btn.has-hover ? "Hide to tray (Esc)"
         : "";
@@ -1850,41 +1960,36 @@ component HudBar inherits Rectangle {
             alignment: start;
             spacing: 6px;
 
-            // CPU
-            HorizontalLayout {
-                spacing: 4px;
-                Text {
-                    text: "CPU";
-                    font-family: Type.mono-semibold;
-                    font-size: 9px;
-                    letter-spacing: 0.7px;
-                    color: Theme.dim;
-                    vertical-alignment: center;
-                }
-                Text {
-                    text: root.cpu-value == "–" ? "–" : root.cpu-value + "%";
-                    font-family: Type.mono-semibold;
-                    font-size: 11px;
-                    color: root.cpu-band == ReadingBand.critical ? Theme.crit
-                        : root.cpu-band == ReadingBand.warning ? Theme.warn : Theme.text;
-                    vertical-alignment: center;
-                }
-                if root.show-temps && root.cpu-temp != "": Text {
-                    text: root.cpu-temp;
-                    font-family: Type.mono;
-                    font-size: 10px;
-                    color: root.cpu-temp-band == ReadingBand.critical ? Theme.crit
-                        : root.cpu-temp-band == ReadingBand.warning ? Theme.warn : Theme.ok;
-                    vertical-alignment: center;
-                }
+            // CPU + 2 px peripheral micro-bar
+            HudMetric {
+                label: "CPU";
+                value: root.cpu-value;
+                share: root.cpu-share;
+                band: root.cpu-band;
+                temp: root.cpu-temp;
+                temp-band: root.cpu-temp-band;
+                show-temp: root.show-temps;
             }
 
-            // GPU (when available)
+            // GPU (when available) + 2 px peripheral micro-bar
             if root.gpu-shown: HudDivider { }
-            if root.gpu-shown: HorizontalLayout {
+            if root.gpu-shown: HudMetric {
+                label: "GPU";
+                value: root.gpu-value;
+                share: root.gpu-share;
+                band: root.gpu-band;
+                temp: root.gpu-temp;
+                temp-band: root.gpu-temp-band;
+                show-temp: root.show-temps;
+            }
+
+            // Optional GPU VRAM (when GPU reports dedicated memory)
+            if root.gpu-vram-shown: HudDivider { }
+            if root.gpu-vram-shown: HorizontalLayout {
+                padding-bottom: 2px;
                 spacing: 4px;
                 Text {
-                    text: "GPU";
+                    text: "VRAM";
                     font-family: Type.mono-semibold;
                     font-size: 9px;
                     letter-spacing: 0.7px;
@@ -1892,48 +1997,28 @@ component HudBar inherits Rectangle {
                     vertical-alignment: center;
                 }
                 Text {
-                    text: root.gpu-value == "–" ? "–" : root.gpu-value + "%";
+                    text: root.gpu-vram;
                     font-family: Type.mono-semibold;
-                    font-size: 11px;
-                    color: root.gpu-band == ReadingBand.critical ? Theme.crit
-                        : root.gpu-band == ReadingBand.warning ? Theme.warn : Theme.text;
-                    vertical-alignment: center;
-                }
-                if root.show-temps && root.gpu-temp != "": Text {
-                    text: root.gpu-temp;
-                    font-family: Type.mono;
-                    font-size: 10px;
-                    color: root.gpu-temp-band == ReadingBand.critical ? Theme.crit
-                        : root.gpu-temp-band == ReadingBand.warning ? Theme.warn : Theme.ok;
+                    font-size: 10.5px;
+                    color: root.gpu-vram-band == ReadingBand.critical ? Theme.crit
+                        : root.gpu-vram-band == ReadingBand.warning ? Theme.warn : Theme.text;
                     vertical-alignment: center;
                 }
             }
 
-            // RAM
+            // RAM + 2 px peripheral micro-bar
             HudDivider { }
-            HorizontalLayout {
-                spacing: 4px;
-                Text {
-                    text: "RAM";
-                    font-family: Type.mono-semibold;
-                    font-size: 9px;
-                    letter-spacing: 0.7px;
-                    color: Theme.dim;
-                    vertical-alignment: center;
-                }
-                Text {
-                    text: root.mem-value == "–" ? "–" : root.mem-value + "%";
-                    font-family: Type.mono-semibold;
-                    font-size: 11px;
-                    color: root.mem-band == ReadingBand.critical ? Theme.crit
-                        : root.mem-band == ReadingBand.warning ? Theme.warn : Theme.text;
-                    vertical-alignment: center;
-                }
+            HudMetric {
+                label: "RAM";
+                value: root.mem-value;
+                share: root.mem-share;
+                band: root.mem-band;
             }
 
             // Compact network rates when there is width to spare.
             if root.show-net: HudDivider { }
             if root.show-net: HorizontalLayout {
+                padding-bottom: 2px;
                 spacing: 5px;
                 Text {
                     text: root.net-down;
@@ -1951,9 +2036,10 @@ component HudBar inherits Rectangle {
                 }
             }
 
-            // Optional disk I/O throughput when enabled in Settings.
+            // Optional disk I/O throughput when enabled.
             if root.show-disk: HudDivider { }
             if root.show-disk: HorizontalLayout {
+                padding-bottom: 2px;
                 spacing: 4px;
                 Text {
                     text: "DISK";
@@ -1969,6 +2055,37 @@ component HudBar inherits Rectangle {
                     font-size: 10px;
                     color: Theme.text;
                     vertical-alignment: center;
+                }
+            }
+
+            // Optional battery percentage on laptops / UPS-backed hosts.
+            if root.show-battery: HudDivider { }
+            if root.show-battery: HorizontalLayout {
+                padding-bottom: 2px;
+                spacing: 4px;
+                Text {
+                    text: "BAT";
+                    font-family: Type.mono-semibold;
+                    font-size: 9px;
+                    letter-spacing: 0.7px;
+                    color: Theme.dim;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: root.battery-value + "%";
+                    font-family: Type.mono-semibold;
+                    font-size: 10.5px;
+                    color: root.battery-band == ReadingBand.critical ? Theme.crit
+                        : root.battery-band == ReadingBand.warning ? Theme.warn : Theme.text;
+                    vertical-alignment: center;
+                }
+                if root.battery-charging: VerticalLayout {
+                    alignment: center;
+                    Icon {
+                        glyph: Icons.bolt;
+                        size: 8px;
+                        fill: Theme.ok;
+                    }
                 }
             }
         }
@@ -2040,6 +2157,37 @@ component HudBar inherits Rectangle {
         width: self.preferred-width;
         height: parent.height;
         spacing: 4px;
+        // Auto-hiding alert / degraded service indicator pill: 0 px width when
+        // all clear; clicking exits HUD mode to inspect the Alerts or Services panel.
+        if root.alert-level > 0: VerticalLayout {
+            alignment: center;
+            Rectangle {
+                property <color> tone: root.alert-level == 2 ? Theme.crit : Theme.warn;
+                width: 20px;
+                height: 20px;
+                border-radius: 10px;
+                background: self.tone.with-alpha(alert-btn.has-hover ? 0.28 : 0.16);
+                border-width: 1px;
+                border-color: self.tone.with-alpha(alert-btn.has-hover ? 0.65 : 0.42);
+                alert-btn := TouchArea {
+                    changed has-hover => {
+                        root.alert-hovered = self.has-hover;
+                        Pointer.over-link = max(0, Pointer.over-link + (self.has-hover ? 1 : -1));
+                    }
+                    clicked => {
+                        Host.open-alerts();
+                    }
+                }
+                Rectangle {
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    width: 7px;
+                    height: 7px;
+                    border-radius: 3.5px;
+                    background: parent.tone;
+                }
+            }
+        }
         VerticalLayout {
             alignment: center;
             Rectangle {
@@ -2131,9 +2279,21 @@ export component CompactWindow inherits Window {
         }
     }
     in-out property <bool> hud-click-through;
+    // Temporarily true while Ctrl+Shift momentarily lifts click-through on HUD.
+    in property <bool> hud-click-through-bypass: false;
     in-out property <bool> hud-show-temps: true;
+    in-out property <bool> hud-show-vram;
     in-out property <bool> hud-show-net: true;
     in-out property <bool> hud-show-disk;
+    in-out property <bool> hud-show-battery;
+    // 0 hidden, 1 warning amber, 2 critical red (active alert or degraded service).
+    in property <int> hud-alert-level;
+    in property <string> hud-alert-tip;
+    changed hud-alert-level => {
+        if self.hud-alert-level == 0 {
+            Pointer.over-link = 0;
+        }
+    }
     in-out property <bool> cpu-cores-open;
     in-out property <bool> net-interfaces-open;
     in-out property <bool> services-open;
@@ -2210,6 +2370,7 @@ export component CompactWindow inherits Window {
     in property <string> uptime: "–";
 
     in property <string> cpu-value: "–";
+    in property <float> cpu-share;
     in property <ReadingBand> cpu-band;
     in property <string> cpu-name;
     in property <string> cpu-detail;
@@ -2223,12 +2384,15 @@ export component CompactWindow inherits Window {
     // The graphics card, on a machine that has one Vigil can read.
     in property <bool> gpu-shown;
     in property <string> gpu-value: "–";
+    in property <float> gpu-share;
     in property <ReadingBand> gpu-band;
     in property <string> gpu-name;
     in property <string> gpu-detail;
     in property <string> gpu-temperature;
     in property <ReadingBand> gpu-temperature-band;
     in property <string> hud-gpu-temp;
+    in property <string> hud-gpu-vram;
+    in property <ReadingBand> hud-gpu-vram-band;
 
     in property <string> memory-value: "–";
     in property <ReadingBand> memory-band;
@@ -2253,6 +2417,7 @@ export component CompactWindow inherits Window {
     in property <ReadingBand> battery-band;
     in property <string> battery-detail;
     in property <float> battery-share;
+    in property <bool> battery-charging;
 
     in property <[ServiceRow]> services;
     in property <int> services-overall;
@@ -2267,8 +2432,10 @@ export component CompactWindow inherits Window {
     // from the left it is bare (see TitleBar / HudBar).
     out property <length> bar-height: root.hud ? root.height : 33px;
     // Matches the exact right-side button clusters in TitleBar (280 px live
-    // or narrow, 320 px with PAUSED label) and HudBar (84 px).
-    out property <length> caption-until: root.hud ? root.width - 84px
+    // or narrow, 320 px with PAUSED label) and HudBar (84 px, or 108 px when
+    // the auto-hiding alert / degraded service pill is visible).
+    out property <length> caption-until: root.hud
+        ? root.width - (root.hud-alert-level > 0 ? 108px : 84px)
         : root.width - (!root.live && root.width >= 390px ? 320px : 280px);
     // Horizontal span of the quiet server status dot button inside TitleBar,
     // kept interactive (HTCLIENT) while the surrounding bar drags the window.
@@ -2296,24 +2463,37 @@ export component CompactWindow inherits Window {
         height: root.height;
         live: root.live;
         pinned: root.pinned;
-        click-through: root.hud-click-through;
+        click-through: root.hud-click-through && !root.hud-click-through-bypass;
         show-temps: root.hud-show-temps;
+        allow-vram: root.hud-show-vram;
         allow-net: root.hud-show-net;
         allow-disk: root.hud-show-disk;
+        allow-battery: root.hud-show-battery;
         cpu-value: root.cpu-value;
+        cpu-share: root.cpu-share;
         cpu-band: root.cpu-band;
         cpu-temp: root.hud-cpu-temp;
         cpu-temp-band: root.cpu-temperature-band;
         gpu-shown: root.gpu-shown;
         gpu-value: root.gpu-value;
+        gpu-share: root.gpu-share;
         gpu-band: root.gpu-band;
         gpu-temp: root.hud-gpu-temp;
         gpu-temp-band: root.gpu-temperature-band;
+        gpu-vram: root.hud-gpu-vram;
+        gpu-vram-band: root.hud-gpu-vram-band;
         mem-value: root.memory-value;
+        mem-share: root.memory-share;
         mem-band: root.memory-band;
         net-down: root.hud-net-down;
         net-up: root.hud-net-up;
         disk-io: root.hud-disk-io;
+        battery-shown: root.battery-shown;
+        battery-value: root.battery-value;
+        battery-band: root.battery-band;
+        battery-charging: root.battery-charging;
+        alert-level: root.hud-alert-level;
+        alert-tip: root.hud-alert-tip;
         toast-text: root.toast-text;
         toast-error: root.toast-error;
     }

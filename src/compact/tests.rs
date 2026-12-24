@@ -2080,3 +2080,214 @@ fn process_sort_persistence_row_expansion_and_safe_actions() {
     assert_eq!(light.ui.get_selected_process().as_str(), "chrome");
     light.save("compact-process-expanded-light");
 }
+
+#[test]
+fn hud_expanded_segments_micro_bars_and_alert_dot() {
+    use crate::alerts::{AlertSeverity, EventsResponse, Incident};
+    use crate::native::ui::ReadingBand;
+    use crate::snapshot::Battery;
+    use std::cell::Cell;
+
+    const VIOLET: [u8; 3] = [0xa7, 0x8b, 0xfa];
+    const EMERALD: [u8; 3] = [0x34, 0xd3, 0x99];
+
+    fn laptop_gpu(second: u32) -> Snapshot {
+        let mut s = snapshot(second);
+        s.cpu.usage = 42.0; // normal -> violet micro-bar
+        s.cpu.temp = 58.0;
+        if let Some(gpu) = s.gpu.as_mut() {
+            gpu.usage = 88.0; // >= 85% warning -> amber micro-bar
+            gpu.temp = 74.0;
+            gpu.mem.used = 6.2;
+            gpu.mem.total = 8.0;
+            gpu.mem.free = 1.8;
+            gpu.mem.percent = 77.5;
+        }
+        s.mem.percent = 96.2; // >= 95% critical -> red micro-bar
+        s.mem.used = 30.7;
+        s.mem.free = 1.2;
+        s.battery = Some(Battery {
+            percent: 78.0,
+            state: "charging".into(),
+            ac_plugged: true,
+            time_remaining_mins: Some(40),
+        });
+        s
+    }
+
+    let enable_all = |ui: &CompactWindow| {
+        ui.set_hud(true);
+        ui.set_hud_show_temps(true);
+        ui.set_hud_show_vram(true);
+        ui.set_hud_show_net(true);
+        ui.set_hud_show_disk(true);
+        ui.set_hud_show_battery(true);
+    };
+
+    // Full expanded strip (788 x 36) renders CPU/GPU/RAM 2 px micro-bars in
+    // violet/amber/red, GPU VRAM, Network, Disk I/O, and charging Battery bolt.
+    let mut shown = Shown::of(laptop_gpu, 788, 36, 1.0, true);
+    enable_all(&shown.ui);
+    shown.paint();
+    shown.save("compact-hud-expanded-dark");
+
+    assert_eq!(shown.ui.get_hud_gpu_vram().as_str(), "6.2/8G");
+    assert_eq!(shown.ui.get_hud_gpu_vram_band(), ReadingBand::Normal);
+    assert!(shown.ui.get_battery_charging());
+    assert_eq!(shown.ui.get_hud_alert_level(), 0);
+    assert_eq!(shown.ui.get_caption_until(), 788.0 - 84.0);
+
+    // The 2 px micro-bars sit at y = 31..=32 beneath CPU (violet), GPU (amber),
+    // and RAM (red).
+    let bar_has = |shown: &Shown, x0: u32, x1: u32, colour: [u8; 3]| -> bool {
+        (x0..x1).any(|x| (31..=32).any(|y| apart(shown.at(x as f32, y as f32), colour) < 45))
+    };
+    assert!(
+        bar_has(&shown, 33, 140, VIOLET),
+        "CPU violet micro-bar missing"
+    );
+    assert!(
+        bar_has(&shown, 120, 260, AMBER),
+        "GPU amber micro-bar missing"
+    );
+    assert!(bar_has(&shown, 310, 460, RED), "RAM red micro-bar missing");
+    // Emerald charging bolt renders in the trailing BAT segment.
+    let has_bolt =
+        (560..700).any(|x| (10..26).any(|y| apart(shown.at(x as f32, y as f32), EMERALD) < 45));
+    assert!(has_bolt, "charging bolt glyph missing in HUD BAT segment");
+
+    // Light theme & 150% DPI expanded previews.
+    shown.ui.global::<Theme>().set_dark(false);
+    shown.paint();
+    shown.save("compact-hud-expanded-light");
+    shown.ui.global::<Theme>().set_dark(true);
+    shown.paint();
+
+    let mut hidpi = Shown::of(laptop_gpu, 788, 36, 1.5, true);
+    enable_all(&hidpi.ui);
+    hidpi.paint();
+    hidpi.save("compact-hud-expanded-150");
+    assert_eq!((hidpi.frame.width, hidpi.frame.height), (1182, 54));
+
+    // Monotonic responsive hiding: at 650 px (below 712 px for all 5 optional
+    // segments, above 648 px for Net+Disk), BAT hides cleanly while Net+Disk stay.
+    let mut mid = Shown::of(laptop_gpu, 660, 36, 1.0, true);
+    enable_all(&mid.ui);
+    mid.ui.set_hud_show_battery(false);
+    mid.paint();
+    let without_bat = mid.frame.pixels.clone();
+    mid.ui.set_hud_show_battery(true);
+    mid.paint();
+    assert_eq!(
+        without_bat, mid.frame.pixels,
+        "BAT should stay hidden monotonically at 660 px when it doesn't fit"
+    );
+
+    // Click-through bypass visibly switches the border cue back from violet.
+    shown.ui.set_hud_click_through(true);
+    shown.paint();
+    let ct_border = shown.at(200.0, 0.0);
+    shown.ui.set_hud_click_through_bypass(true);
+    shown.paint();
+    let bypass_border = shown.at(200.0, 0.0);
+    assert_ne!(
+        ct_border, bypass_border,
+        "Ctrl+Shift bypass should visually drop the click-through violet border"
+    );
+    shown.ui.set_hud_click_through(false);
+    shown.ui.set_hud_click_through_bypass(false);
+    shown.paint();
+
+    // Auto-hiding Alert / Degraded Service dot:
+    // 1) Slow service -> warning (level 1), expands right control reserve to 108 px.
+    let alerts_opened = Rc::new(Cell::new(0usize));
+    shown.ui.global::<Host>().on_open_alerts({
+        let count = alerts_opened.clone();
+        move || count.set(count.get() + 1)
+    });
+    let mut slow_probes = probes(true);
+    slow_probes[0].latency_ms = 1200;
+    view::show_services(&shown.ui, &slow_probes);
+    assert!(shown.paint());
+    assert_eq!(shown.ui.get_hud_alert_level(), 1);
+    assert_eq!(shown.ui.get_caption_until(), 788.0 - 108.0);
+    assert!(
+        shown.ui.get_hud_alert_tip().as_str().contains("DEGRADED"),
+        "unexpected tip: {}",
+        shown.ui.get_hud_alert_tip()
+    );
+    // Repeating ``show_services`` in HUD mode with unchanged overall status
+    // (even with different probe latency) skips hidden row rebuilds -> zero repaints.
+    slow_probes[0].latency_ms = 1350;
+    view::show_services(&shown.ui, &slow_probes);
+    assert!(
+        !shown.paint(),
+        "HUD show_services with unchanged status should paint nothing"
+    );
+
+    // 2) Active critical alert -> critical red dot (level 2), hover shows tooltip
+    // and hand cursor, click fires Host.open-alerts, and resolving clears over-link.
+    let now = 1_700_000_600_000u64;
+    let active_alert = EventsResponse {
+        now_ms: now,
+        active_count: 1,
+        severity: "critical",
+        snoozed_until_ms: None,
+        events: vec![Incident {
+            id: 1,
+            metric: "memory".into(),
+            target: String::new(),
+            severity: AlertSeverity::Critical,
+            active: true,
+            started_ms: now - 90_000,
+            resolved_ms: None,
+            peak: 96.2,
+            threshold: 95.0,
+            unit: "%".into(),
+            message: "Memory reached 96.2% (critical >= 95%)".into(),
+            top_processes: Vec::new(),
+        }],
+    };
+    view::show_alerts(&shown.ui, &active_alert);
+    assert!(shown.paint());
+    assert_eq!(shown.ui.get_hud_alert_level(), 2);
+    // Dot sits inside the 20x20 pill right before Pin (x = 788 - 4 - 80 - 20 = 684..704).
+    let has_red_dot =
+        (684..704).any(|x| (8..28).any(|y| apart(shown.at(x as f32, y as f32), RED) < 35));
+    assert!(
+        has_red_dot,
+        "critical red alert dot missing from HUD controls"
+    );
+    shown.save("compact-hud-alert-dot");
+
+    shown.point(694.0, 18.0);
+    assert!(
+        shown.ui.get_over_link(),
+        "alert dot should set over-link on hover"
+    );
+    shown.click(694.0, 18.0);
+    assert_eq!(alerts_opened.get(), 1);
+
+    // Park pointer on the alert dot and resolve both alerts and services:
+    // ``over-link`` must clear immediately when the dot auto-hides.
+    shown.point(694.0, 18.0);
+    assert!(shown.ui.get_over_link());
+    view::show_services(&shown.ui, &probes(true));
+    view::show_alerts(
+        &shown.ui,
+        &EventsResponse {
+            now_ms: now,
+            active_count: 0,
+            severity: "ok",
+            snoozed_until_ms: None,
+            events: Vec::new(),
+        },
+    );
+    shown.paint();
+    assert_eq!(shown.ui.get_hud_alert_level(), 0);
+    assert_eq!(shown.ui.get_caption_until(), 788.0 - 84.0);
+    assert!(
+        !shown.ui.get_over_link(),
+        "resolving alert while pointer sits over dot must clear over-link"
+    );
+}
