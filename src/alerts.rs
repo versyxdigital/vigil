@@ -2108,7 +2108,7 @@ impl EngineInner {
                 return None;
             }
             let rate_per_min = dropped / (span_ms as f64 / 60_000.0);
-            (rate_per_min > 0.0).then(|| disk.free / rate_per_min)
+            (rate_per_min > 0.0).then_some(disk.free / rate_per_min)
         });
 
         let key = RuleKey {
