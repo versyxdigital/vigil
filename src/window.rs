@@ -48,7 +48,7 @@ use wry::raw_window_handle::{
 };
 use wry::{NewWindowResponse, WebContext, WebView, WebViewBuilder};
 
-use crate::config::{self, WindowKind, is_web_address};
+use crate::config::{self, ThemeMode, WindowKind, is_web_address};
 use crate::frame;
 use crate::tray::{open_external, wide};
 
@@ -75,8 +75,8 @@ fn canvas_colorref(dark: bool) -> u32 {
 /// arrives inside a WebView2 callback, which is no place to move, resize
 /// or close the window that control lives in.
 const WM_PAGE_ASKED: u32 = WM_APP + 1;
-/// Posted when the page's theme switch is used, with whether it is now
-/// dark in ``wparam``.
+/// Posted when the page's theme switch is used, with the encoded ``ThemeMode``
+/// in ``wparam`` (``0`` = dark, ``1`` = light, ``2`` = auto).
 const WM_PAGE_THEME: u32 = WM_APP + 2;
 /// What the page sends before the theme's name when its switch is used.
 const THEME_PREFIX: &str = "theme:";
@@ -144,30 +144,49 @@ impl Ask {
     }
 }
 
-/// The page's name for a theme.
-fn theme_word(dark: bool) -> &'static str {
+/// The page's name for a resolved dark/light palette.
+fn active_word(dark: bool) -> &'static str {
     if dark { "dark" } else { "light" }
 }
 
-/// The theme the page said it changed to, if that is what it said.
-fn theme_from_page(message: &str) -> Option<bool> {
+/// The theme mode the page said it changed to, if that is what it said.
+fn theme_from_page(message: &str) -> Option<ThemeMode> {
     match message.strip_prefix(THEME_PREFIX)? {
-        "dark" => Some(true),
-        "light" => Some(false),
+        "dark" => Some(ThemeMode::Dark),
+        "light" => Some(ThemeMode::Light),
+        "auto" => Some(ThemeMode::Auto),
         _ => None,
     }
 }
 
-/// Run in the page before any of its own scripts: starts it in the
-/// compact window's theme, by putting that where the page keeps its
+fn theme_to_wparam(mode: ThemeMode) -> WPARAM {
+    match mode {
+        ThemeMode::Dark => 0,
+        ThemeMode::Light => 1,
+        ThemeMode::Auto => 2,
+    }
+}
+
+fn theme_from_wparam(wparam: WPARAM) -> Option<ThemeMode> {
+    match wparam {
+        0 => Some(ThemeMode::Dark),
+        1 => Some(ThemeMode::Light),
+        2 => Some(ThemeMode::Auto),
+        _ => None,
+    }
+}
+
+/// Run in the page before any of its own scripts: starts it in Vigil's saved
+/// theme mode and resolved palette, by putting that where the page keeps its
 /// choice (web/src/stores/theme.ts). Once per window rather than once per
 /// load, so reloading the page keeps a theme chosen since.
-fn start_in_theme(dark: bool) -> String {
-    let theme = theme_word(dark);
+fn start_in_theme(mode: ThemeMode, resolved_dark: bool) -> String {
+    let mode_word = mode.wire_name();
+    let active = active_word(resolved_dark);
     format!(
         "try {{ if (!sessionStorage.getItem('vigil:themed')) {{ \
          sessionStorage.setItem('vigil:themed', '1'); \
-         localStorage.setItem('theme', JSON.stringify({{ theme: '{theme}', active: '{theme}' }})); \
+         localStorage.setItem('theme', JSON.stringify({{ theme: '{mode_word}', active: '{active}' }})); \
          }} }} catch (e) {{}}"
     )
 }
@@ -186,8 +205,10 @@ thread_local! {
     /// message loop, so a second double-click on the tray icon can arrive
     /// before the first has finished.
     static CREATING: Cell<bool> = const { Cell::new(false) };
-    /// Whether the window's theme is dark, so ``WM_ERASEBKGND`` paints the
-    /// matching canvas colour without touching disk.
+    /// Active theme mode for ``system_theme_changed`` checks.
+    static THEME_MODE: Cell<ThemeMode> = const { Cell::new(ThemeMode::Dark) };
+    /// Whether the window's resolved palette is dark, so ``WM_ERASEBKGND``
+    /// paints the matching canvas colour without touching disk.
     static DARK: Cell<bool> = const { Cell::new(true) };
 }
 
@@ -226,7 +247,9 @@ pub fn show(origin: &str, token: &str) -> Result<(), String> {
 }
 
 fn create(origin: &str, token: &str) -> Result<(), String> {
-    let dark = config::window_look().dark;
+    let mode = config::window_look().theme;
+    let dark = mode.resolve(crate::desktop::system_prefers_dark());
+    THEME_MODE.set(mode);
     DARK.set(dark);
     // SAFETY: plain Win32 calls on this thread, with NUL-terminated strings
     // that outlive them.
@@ -269,7 +292,7 @@ fn create(origin: &str, token: &str) -> Result<(), String> {
         (hwnd, frame::set_icons(hwnd), maximized)
     };
 
-    match webview(hwnd, origin, token, dark) {
+    match webview(hwnd, origin, token, mode, dark) {
         Ok(webview) => {
             WINDOW.set(Some(Window {
                 hwnd,
@@ -408,22 +431,39 @@ fn tell_page(hwnd: HWND) {
     });
 }
 
-/// The theme was changed with the compact window's moon button: has the
-/// page follow, if the window is open.
-pub fn set_theme(dark: bool) {
-    DARK.set(dark);
+/// Dispatches ``vigil:theme`` into the open WebView2 page (without triggering
+/// an IPC echo from the page's ``theme.set``).
+fn dispatch_theme(mode: ThemeMode, resolved_dark: bool) {
+    let mode_word = mode.wire_name();
+    let active = active_word(resolved_dark);
     let script = format!(
-        "window.dispatchEvent(new CustomEvent('vigil:theme', {{ detail: '{}' }}))",
-        theme_word(dark)
+        "window.dispatchEvent(new CustomEvent('vigil:theme', \
+         {{ detail: {{ mode: '{mode_word}', active: '{active}' }} }}))"
     );
     WINDOW.with(|window| {
         if let Ok(window) = window.try_borrow()
             && let Some(window) = window.as_ref()
         {
-            frame::apply_chrome(window.hwnd, dark);
+            frame::apply_chrome(window.hwnd, resolved_dark);
             let _ = window.webview.evaluate_script(&script);
         }
     });
+}
+
+/// The theme mode was changed in Compact or Settings: have the open WebView2
+/// page and its frame chrome follow immediately.
+pub fn set_theme(mode: ThemeMode, resolved_dark: bool) {
+    THEME_MODE.set(mode);
+    DARK.set(resolved_dark);
+    dispatch_theme(mode, resolved_dark);
+}
+
+/// Windows broadcast a live ``WM_SETTINGCHANGE`` theme flip: update WebView2
+/// chrome and page palette whenever the dashboard is in ``Auto`` mode.
+pub fn system_theme_changed(system_dark: bool) {
+    if THEME_MODE.get() == ThemeMode::Auto {
+        set_theme(ThemeMode::Auto, system_dark);
+    }
 }
 
 /// Shows or hides the WebView2 control. A minimised window's page still
@@ -444,7 +484,13 @@ fn show_page(shown: bool) {
 /// private listener. Its first address carries the token, which the
 /// listener swaps for a session cookie before sending it on to the
 /// dashboard.
-fn webview(hwnd: HWND, origin: &str, token: &str, dark: bool) -> wry::Result<WebView> {
+fn webview(
+    hwnd: HWND,
+    origin: &str,
+    token: &str,
+    mode: ThemeMode,
+    dark: bool,
+) -> wry::Result<WebView> {
     let url = format!("{origin}/control/session?token={token}");
 
     // Links that leave the dashboard (the footer's, say) open in the
@@ -458,7 +504,7 @@ fn webview(hwnd: HWND, origin: &str, token: &str, dark: bool) -> wry::Result<Web
     let mut context = WebContext::new(Some(data_dir()));
     WebViewBuilder::new_with_web_context(&mut context)
         .with_url(url)
-        .with_initialization_script(start_in_theme(dark))
+        .with_initialization_script(start_in_theme(mode, dark))
         .with_background_color(if dark { DARK_CANVAS } else { LIGHT_CANVAS })
         .with_devtools(cfg!(debug_assertions))
         // The page's title bar. Only our own pages get this far: the
@@ -473,8 +519,8 @@ fn webview(hwnd: HWND, origin: &str, token: &str, dark: bool) -> wry::Result<Web
                 };
                 if let Some(ask) = Ask::from_word(request.body()) {
                     post(WM_PAGE_ASKED, ask as WPARAM);
-                } else if let Some(dark) = theme_from_page(request.body()) {
-                    post(WM_PAGE_THEME, WPARAM::from(dark));
+                } else if let Some(mode) = theme_from_page(request.body()) {
+                    post(WM_PAGE_THEME, theme_to_wparam(mode));
                 }
             }
         })
@@ -557,12 +603,20 @@ unsafe extern "system" fn window_proc(
                 }
                 0
             }
-            // The compact window keeps the same theme, now and next time.
+            // The compact window and Settings keep the same theme mode, now
+            // and next time; in Auto mode also push the authoritative resolved
+            // ``AppsUseLightTheme`` palette back to the page silently.
             WM_PAGE_THEME => {
-                let dark = wparam != 0;
-                DARK.set(dark);
-                frame::apply_chrome(hwnd, dark);
-                crate::compact::theme_changed(dark);
+                if let Some(mode) = theme_from_wparam(wparam) {
+                    let dark = mode.resolve(crate::desktop::system_prefers_dark());
+                    THEME_MODE.set(mode);
+                    DARK.set(dark);
+                    frame::apply_chrome(hwnd, dark);
+                    crate::compact::theme_changed(mode);
+                    if mode == ThemeMode::Auto {
+                        dispatch_theme(mode, dark);
+                    }
+                }
                 0
             }
             // Paint the saved theme's canvas colour before WebView2 draws so
@@ -608,9 +662,9 @@ mod tests {
     use windows_sys::Win32::UI::WindowsAndMessaging::{MSG, PM_REMOVE, PeekMessageW, WM_QUIT};
 
     use super::{
-        Ask, CreateWindowExW, DestroyWindow, POINT, Parent, PostQuitMessage, WINDOW, WebContext,
-        WebViewBuilder, canvas_colorref, close, is_web_address, not_made, point_lparam,
-        start_in_theme, theme_from_page, theme_word, told_to_quit, wide,
+        Ask, CreateWindowExW, DestroyWindow, POINT, Parent, PostQuitMessage, ThemeMode, WINDOW,
+        WebContext, WebViewBuilder, canvas_colorref, close, is_web_address, not_made, point_lparam,
+        start_in_theme, theme_from_page, theme_from_wparam, theme_to_wparam, told_to_quit, wide,
     };
 
     #[test]
@@ -627,17 +681,28 @@ mod tests {
 
     #[test]
     fn themes_go_to_the_page_and_back_by_name() {
-        assert_eq!(theme_from_page("theme:dark"), Some(true));
-        assert_eq!(theme_from_page("theme:light"), Some(false));
+        assert_eq!(theme_from_page("theme:dark"), Some(ThemeMode::Dark));
+        assert_eq!(theme_from_page("theme:light"), Some(ThemeMode::Light));
+        assert_eq!(theme_from_page("theme:auto"), Some(ThemeMode::Auto));
         assert_eq!(theme_from_page("theme:pink"), None);
         assert_eq!(theme_from_page("close"), None);
-        for dark in [true, false] {
+        for mode in [ThemeMode::Dark, ThemeMode::Light, ThemeMode::Auto] {
             assert_eq!(
-                theme_from_page(&format!("theme:{}", theme_word(dark))),
-                Some(dark)
+                theme_from_page(&format!("theme:{}", mode.wire_name())),
+                Some(mode)
             );
+            assert_eq!(theme_from_wparam(theme_to_wparam(mode)), Some(mode));
         }
-        assert!(start_in_theme(false).contains("{ theme: 'light', active: 'light' }"));
+        assert_eq!(theme_from_wparam(99), None);
+        assert!(
+            start_in_theme(ThemeMode::Light, false).contains("{ theme: 'light', active: 'light' }")
+        );
+        assert!(
+            start_in_theme(ThemeMode::Auto, false).contains("{ theme: 'auto', active: 'light' }")
+        );
+        assert!(
+            start_in_theme(ThemeMode::Auto, true).contains("{ theme: 'auto', active: 'dark' }")
+        );
     }
 
     #[test]

@@ -93,6 +93,10 @@ pub struct Make<'a> {
     pub title: &'a str,
     /// The window's style, such as ``WS_OVERLAPPEDWINDOW``.
     pub style: u32,
+    /// Optional extended window styles (such as ``WS_EX_TOPMOST``) applied
+    /// directly at ``CreateWindowExW`` time so Windows 11 honours them even
+    /// when another application holds foreground focus.
+    pub ex_style: u32,
     pub procedure: WNDPROC,
     /// Where it was when it was last closed, if it has been open before.
     pub place: Option<WindowPlace>,
@@ -157,7 +161,7 @@ impl Shell {
             RegisterClassW(&wc);
             let title = wide(make.title);
             let hwnd = CreateWindowExW(
-                0,
+                make.ex_style,
                 class.as_ptr(),
                 title.as_ptr(),
                 make.style,
@@ -251,6 +255,18 @@ impl Shell {
         let scale = self.scale();
         let (width, height) = (client.right.max(0) as u32, client.bottom.max(0) as u32);
         self.surface.resize(width, height, scale);
+    }
+
+    /// Materialises pending Slint ``if``/``for`` repeaters into the kept
+    /// offscreen frame buffer without touching GDI, so layout measurements
+    /// (such as ``compact-content-height``) are exact before ``WM_PAINT`` runs.
+    /// The subsequent ``WM_PAINT`` blits the already-rendered buffer with zero
+    /// double rasterisation.
+    pub fn sync_layout(&self) {
+        surface::tick();
+        if let Ok(mut picture) = self.frame.try_borrow_mut() {
+            self.surface.paint(&mut picture);
+        }
     }
 
     /// Passes a mouse or keyboard event on to the layout.
@@ -823,6 +839,7 @@ mod tests {
                 class: "VigilShellCaptureTest",
                 title: "Vigil",
                 style: WS_OVERLAPPEDWINDOW,
+                ex_style: 0,
                 procedure: Some(test_proc),
                 place: None,
                 size: (420, 420),

@@ -943,22 +943,34 @@ fn thresholds_and_alerts_can_be_saved_and_tested() {
 
 #[test]
 fn desktop_and_tray_controls_emit_requests_and_render_cleanly() {
-    let mut shown = Shown::new(420, 1080, 1.0, true, CONNECTIONS);
+    use crate::config::FlyoutPrefs;
+
+    let mut shown = Shown::new(420, 1520, 1.0, true, CONNECTIONS);
     shown
         .view
-        .show_desktop(true, true, "Ctrl+Shift+V", true, "Ctrl+Shift+X", true);
+        .show_desktop(true, true, true, "Ctrl+Shift+V", true, "Ctrl+Shift+X", true);
+    shown.view.show_flyout_prefs(FlyoutPrefs {
+        tray_flyout: true,
+        dismiss_on_blur: true,
+    });
     shown.paint();
     shown.save("settings-connections-full");
 
     let form = shown.form();
     assert!(form.get_start_with_windows());
     assert!(form.get_tray_meter());
+    assert!(form.get_tray_single_click());
+    assert!(form.get_tray_flyout());
+    assert!(form.get_flyout_dismiss_on_blur());
     assert_eq!(form.get_hotkey(), "Ctrl+Shift+V");
     assert_eq!(form.get_click_through_hotkey(), "Ctrl+Shift+X");
     assert!(form.get_click_through_hotkey_registered());
 
     form.invoke_set_start_with_windows(false);
     form.invoke_set_tray_meter(false);
+    form.invoke_set_tray_single_click(false);
+    form.invoke_set_flyout_dismiss_on_blur(false);
+    form.invoke_set_tray_flyout(false);
     form.invoke_set_hotkey("Ctrl+Alt+V".into());
     form.invoke_set_click_through_hotkey("Ctrl+Alt+X".into());
     assert_eq!(
@@ -966,6 +978,15 @@ fn desktop_and_tray_controls_emit_requests_and_render_cleanly() {
         vec![
             Request::StartWithWindows(false),
             Request::TrayMeter(false),
+            Request::TraySingleClick(false),
+            Request::FlyoutPrefs(FlyoutPrefs {
+                tray_flyout: true,
+                dismiss_on_blur: false,
+            }),
+            Request::FlyoutPrefs(FlyoutPrefs {
+                tray_flyout: false,
+                dismiss_on_blur: false,
+            }),
             Request::Hotkey("Ctrl+Alt+V".into()),
             Request::ClickThroughHotkey("Ctrl+Alt+X".into()),
         ]
@@ -980,6 +1001,19 @@ fn desktop_and_tray_controls_emit_requests_and_render_cleanly() {
         shown.form().get_desktop_note().text,
         "Ctrl+Alt+V is already used by another program."
     );
+
+    // Narrow 360 px width renders all Desktop & Tray toggles without clipping.
+    let mut narrow = Shown::new(360, 1520, 1.0, true, CONNECTIONS);
+    narrow
+        .view
+        .show_desktop(true, true, true, "Ctrl+Shift+V", true, "Ctrl+Shift+X", true);
+    narrow.view.show_flyout_prefs(FlyoutPrefs {
+        tray_flyout: true,
+        dismiss_on_blur: true,
+    });
+    narrow.paint();
+    narrow.save("settings-connections-full-narrow");
+    assert_eq!((narrow.frame.width, narrow.frame.height), (360, 1520));
 }
 
 #[test]
@@ -1317,16 +1351,29 @@ fn opacity_slider_drag_preview_commit_and_capture_loss() {
     // and both global hotkey pickers unclipped.
     let mut dark = Shown::new(420, 1080, 1.0, true, CONNECTIONS);
     dark.view.show_hud_prefs(initial);
-    dark.view
-        .show_desktop(true, true, "Ctrl+Shift+V", true, "Ctrl+Shift+X", true);
+    dark.view.show_desktop(
+        true,
+        true,
+        false,
+        "Ctrl+Shift+V",
+        true,
+        "Ctrl+Shift+X",
+        true,
+    );
     dark.paint();
     dark.save("settings-connections-hud-overlay-dark");
 
     let mut light = Shown::new(420, 1080, 1.0, false, CONNECTIONS);
     light.view.show_hud_prefs(initial);
-    light
-        .view
-        .show_desktop(true, true, "Ctrl+Shift+V", true, "Ctrl+Shift+X", true);
+    light.view.show_desktop(
+        true,
+        true,
+        false,
+        "Ctrl+Shift+V",
+        true,
+        "Ctrl+Shift+X",
+        true,
+    );
     light.paint();
     light.save("settings-connections-hud-overlay-light");
 
@@ -1412,4 +1459,95 @@ fn opacity_slider_drag_preview_commit_and_capture_loss() {
         matches!(on_loss.as_slice(), [Request::HudPrefs(p)] if p.opacity >= 95),
         "expected capture-loss commit near 100%, got {on_loss:?}"
     );
+}
+
+#[test]
+fn compact_card_visibility_and_auto_fit_emit_requests() {
+    use crate::config::CompactCardPrefs;
+
+    let mut shown = Shown::new(420, 1340, 1.0, true, CONNECTIONS);
+    let initial = CompactCardPrefs {
+        show_platform: false,
+        collapse_secondary_disks: true,
+        auto_fit_height: true,
+        ..CompactCardPrefs::default()
+    };
+    shown.view.show_card_prefs(initial);
+    shown.paint();
+    shown.save("settings-connections-cards");
+
+    let form = shown.form();
+    assert!(!form.get_show_platform());
+    assert!(form.get_show_cpu());
+    assert!(form.get_collapse_secondary_disks());
+    assert!(form.get_auto_fit_height());
+
+    form.invoke_set_show_services(false);
+    form.invoke_set_show_processes(false);
+    form.invoke_set_auto_fit_height(false);
+
+    let step1 = CompactCardPrefs {
+        show_services: false,
+        ..initial
+    };
+    let step2 = CompactCardPrefs {
+        show_processes: false,
+        ..step1
+    };
+    let step3 = CompactCardPrefs {
+        auto_fit_height: false,
+        ..step2
+    };
+    assert_eq!(
+        shown.asked(),
+        vec![
+            Request::CardPrefs(step1),
+            Request::CardPrefs(step2),
+            Request::CardPrefs(step3),
+        ]
+    );
+
+    // Narrow 360 px minimum width renders all COMPACT CARDS toggles cleanly.
+    let mut narrow = Shown::new(360, 1340, 1.0, true, CONNECTIONS);
+    narrow.view.show_card_prefs(initial);
+    narrow.paint();
+    narrow.save("settings-connections-cards-narrow");
+    assert_eq!((narrow.frame.width, narrow.frame.height), (360, 1340));
+}
+
+#[test]
+fn theme_picker_renders_dark_light_auto_and_emits_requests() {
+    use crate::config::ThemeMode;
+    use crate::native::ui::ThemeMode as UiThemeMode;
+
+    let mut shown = Shown::new(420, 1460, 1.0, true, CONNECTIONS);
+    shown.view.show_theme(ThemeMode::Auto, true);
+    shown.paint();
+    shown.save("settings-connections-theme-auto-dark");
+    assert_eq!(shown.form().get_theme_mode(), UiThemeMode::Auto);
+    assert!(shown.form().get_system_dark());
+
+    shown.form().invoke_set_theme_mode(UiThemeMode::Light);
+    shown.form().invoke_set_theme_mode(UiThemeMode::Dark);
+    shown.form().invoke_set_theme_mode(UiThemeMode::Auto);
+    assert_eq!(
+        shown.asked(),
+        vec![
+            Request::ThemeMode(ThemeMode::Light),
+            Request::ThemeMode(ThemeMode::Dark),
+            Request::ThemeMode(ThemeMode::Auto),
+        ]
+    );
+
+    let mut light = Shown::new(420, 1460, 1.0, false, CONNECTIONS);
+    light.view.show_theme(ThemeMode::Auto, false);
+    light.paint();
+    light.save("settings-connections-theme-auto-light");
+    assert!(!light.form().get_system_dark());
+
+    // Narrow 360 px minimum width renders the 3-way THEME picker cleanly.
+    let mut narrow = Shown::new(360, 1480, 1.0, true, CONNECTIONS);
+    narrow.view.show_theme(ThemeMode::Auto, true);
+    narrow.paint();
+    assert_eq!((narrow.frame.width, narrow.frame.height), (360, 1480));
 }

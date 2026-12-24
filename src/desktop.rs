@@ -393,20 +393,39 @@ pub fn format_run_value(exe: &Path) -> Result<String, String> {
     Ok(format!("\"{raw}\""))
 }
 
+/// Converts Windows' ``AppsUseLightTheme`` registry ``REG_DWORD`` into whether
+/// apps should render Vigil's dark palette (``0`` = dark, non-zero = light,
+/// missing or unreadable = dark fallback ``true``).
+pub fn parse_apps_use_light_theme(value: Option<u32>) -> bool {
+    !matches!(value, Some(v) if v != 0)
+}
+
+/// Returns ``true`` when a ``WM_SETTINGCHANGE`` parameter string signals a
+/// Windows colour/theme preference update (``"ImmersiveColorSet"``,
+/// case-insensitive).
+pub fn is_immersive_color_set(area: &str) -> bool {
+    area.trim().eq_ignore_ascii_case("ImmersiveColorSet")
+}
+
 #[cfg(windows)]
 mod startup_windows {
-    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS};
+    use windows_sys::Win32::Foundation::{
+        ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS, LPARAM,
+    };
     use windows_sys::Win32::System::Registry::{
-        HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_EXPAND_SZ,
+        HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD, REG_EXPAND_SZ,
         REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteValueW,
         RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
     };
 
-    use super::format_run_value;
+    use super::{format_run_value, is_immersive_color_set, parse_apps_use_light_theme};
     use crate::tray::wide;
 
     const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
     const VALUE_NAME: &str = "Vigil";
+    const PERSONALIZE_SUBKEY: &str =
+        r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+    const APPS_USE_LIGHT_THEME: &str = "AppsUseLightTheme";
 
     struct RegKey(HKEY);
 
@@ -541,10 +560,84 @@ mod startup_windows {
             Ok(())
         }
     }
+
+    /// Reads Windows' current app theme preference from
+    /// ``HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize\AppsUseLightTheme``,
+    /// returning ``true`` for dark mode (and falling back safely to dark if
+    /// the key or value is missing or unreadable).
+    pub fn system_prefers_dark() -> bool {
+        let subkey = wide(PERSONALIZE_SUBKEY);
+        let value = wide(APPS_USE_LIGHT_THEME);
+        let mut hkey: HKEY = std::ptr::null_mut();
+        // SAFETY: NUL-terminated subkey; opened handle closed by RAII ``RegKey``.
+        let opened = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                0,
+                KEY_QUERY_VALUE,
+                &mut hkey,
+            )
+        };
+        if opened != ERROR_SUCCESS || hkey.is_null() {
+            return parse_apps_use_light_theme(None);
+        }
+        let key = RegKey(hkey);
+        let mut kind = 0u32;
+        let mut raw = 0u32;
+        let mut bytes = std::mem::size_of::<u32>() as u32;
+        // SAFETY: ``raw`` holds 4 bytes matching ``bytes`` for a ``REG_DWORD`` read.
+        let queried = unsafe {
+            RegQueryValueExW(
+                key.0,
+                value.as_ptr(),
+                std::ptr::null_mut(),
+                &mut kind,
+                (&raw mut raw).cast(),
+                &mut bytes,
+            )
+        };
+        let parsed = (queried == ERROR_SUCCESS && kind == REG_DWORD && bytes == 4).then_some(raw);
+        parse_apps_use_light_theme(parsed)
+    }
+
+    /// Returns ``true`` when a ``WM_SETTINGCHANGE`` ``lparam`` signals a
+    /// Windows colour/theme change (either null for a broad refresh or the
+    /// UTF-16 string ``"ImmersiveColorSet"``).
+    ///
+    /// # Safety
+    /// Call only while handling ``WM_SETTINGCHANGE`` with the message's own
+    /// ``lparam`` (either ``0`` or a valid NUL-terminated UTF-16 pointer).
+    pub unsafe fn setting_change_is_theme(lparam: LPARAM) -> bool {
+        if lparam == 0 {
+            return true;
+        }
+        let ptr = lparam as *const u16;
+        // Bounded scan: "ImmersiveColorSet" is 17 UTF-16 code units.
+        const MAX_UNITS: usize = 64;
+        let mut buf = [0u16; MAX_UNITS];
+        let mut len = 0usize;
+        // SAFETY (caller): ``ptr`` is a NUL-terminated UTF-16 string supplied
+        // by Windows for ``WM_SETTINGCHANGE``.
+        unsafe {
+            while len < MAX_UNITS {
+                let unit = *ptr.add(len);
+                if unit == 0 {
+                    break;
+                }
+                buf[len] = unit;
+                len += 1;
+            }
+        }
+        let area = String::from_utf16_lossy(&buf[..len]);
+        is_immersive_color_set(&area)
+    }
 }
 
 #[cfg(windows)]
-pub use startup_windows::{is_startup_enabled, set_startup_enabled};
+pub use startup_windows::{
+    is_startup_enabled, set_startup_enabled, setting_change_is_theme, system_prefers_dark,
+};
 
 #[cfg(test)]
 mod tests {
@@ -730,5 +823,21 @@ mod tests {
         assert_eq!((badge >> 16) & 0xff, u32::from(DOT_CRIT_RGB[0]));
         assert_eq!((badge >> 8) & 0xff, u32::from(DOT_CRIT_RGB[1]));
         assert_eq!(badge & 0xff, u32::from(DOT_CRIT_RGB[2]));
+    }
+
+    #[test]
+    fn parses_windows_system_theme_and_immersive_color_set_broadcasts() {
+        use super::{is_immersive_color_set, parse_apps_use_light_theme};
+
+        assert!(parse_apps_use_light_theme(None));
+        assert!(parse_apps_use_light_theme(Some(0)));
+        assert!(!parse_apps_use_light_theme(Some(1)));
+        assert!(!parse_apps_use_light_theme(Some(2)));
+
+        assert!(is_immersive_color_set("ImmersiveColorSet"));
+        assert!(is_immersive_color_set("immersivecolorset"));
+        assert!(is_immersive_color_set("  IMMERSIVECOLORSET  "));
+        assert!(!is_immersive_color_set("Environment"));
+        assert!(!is_immersive_color_set(""));
     }
 }

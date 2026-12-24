@@ -12,6 +12,11 @@ use crate::config::clamp_hud_opacity;
 #[cfg_attr(not(windows), allow(dead_code))]
 pub const SNAP_DISTANCE_LOGICAL: i32 = 12;
 
+/// Visual gap between an anchored tray flyout's visible frame and the Windows
+/// taskbar or screen edge, in logical pixels at 100% scaling (96 DPI).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const FLYOUT_GAP_LOGICAL: i32 = 8;
+
 /// Screen-space rectangle with signed pixel coordinates (displays left of or
 /// above the primary display have negative coordinates).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -103,12 +108,183 @@ pub enum SnapAnchor {
     BottomRight,
 }
 
+/// Which monitor edge hosts the Windows taskbar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub enum TaskbarEdge {
+    Bottom,
+    Top,
+    Left,
+    Right,
+}
+
 /// Scales ``SNAP_DISTANCE_LOGICAL`` to physical pixels for a monitor or window
 /// DPI (clamped to ``96..=9_600`` DPI so arbitrary inputs never overflow).
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn scaled_threshold(dpi: u32) -> i32 {
     let dpi = i64::from(dpi.clamp(96, 9_600));
     ((i64::from(SNAP_DISTANCE_LOGICAL) * dpi + 48) / 96) as i32
+}
+
+/// Scales ``FLYOUT_GAP_LOGICAL`` to physical pixels for a monitor or window
+/// DPI (clamped to ``96..=9_600`` DPI so arbitrary inputs never overflow).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn scaled_flyout_gap(dpi: u32) -> i32 {
+    let dpi = i64::from(dpi.clamp(96, 9_600));
+    ((i64::from(FLYOUT_GAP_LOGICAL) * dpi + 48) / 96) as i32
+}
+
+/// Infers which monitor edge hosts the Windows taskbar by comparing the full
+/// monitor bounds (``monitor``) against its work area (``work``), falling back
+/// to the nearest monitor edge to ``icon`` when the taskbar is auto-hidden and
+/// defaulting to ``TaskbarEdge::Bottom`` if neither is available.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn detect_taskbar_edge(monitor: Rect, work: Rect, icon: Option<Rect>) -> TaskbarEdge {
+    let bottom = monitor.bottom.saturating_sub(work.bottom).max(0);
+    let top = work.top.saturating_sub(monitor.top).max(0);
+    let right = monitor.right.saturating_sub(work.right).max(0);
+    let left = work.left.saturating_sub(monitor.left).max(0);
+    let max_strip = bottom.max(top).max(right).max(left);
+    if max_strip > 0 {
+        if bottom == max_strip {
+            return TaskbarEdge::Bottom;
+        }
+        if top == max_strip {
+            return TaskbarEdge::Top;
+        }
+        if right == max_strip {
+            return TaskbarEdge::Right;
+        }
+        return TaskbarEdge::Left;
+    }
+
+    if let Some(ic) = icon
+        && ic.width() > 0
+        && ic.height() > 0
+        && monitor.width() > 0
+        && monitor.height() > 0
+    {
+        let cx = ic.left.saturating_add(ic.width() / 2);
+        let cy = ic.top.saturating_add(ic.height() / 2);
+        let d_bottom = monitor.bottom.saturating_sub(cy).unsigned_abs();
+        let d_top = cy.saturating_sub(monitor.top).unsigned_abs();
+        let d_right = monitor.right.saturating_sub(cx).unsigned_abs();
+        let d_left = cx.saturating_sub(monitor.left).unsigned_abs();
+        let nearest = d_bottom.min(d_top).min(d_right).min(d_left);
+        if d_bottom == nearest {
+            return TaskbarEdge::Bottom;
+        }
+        if d_top == nearest {
+            return TaskbarEdge::Top;
+        }
+        if d_right == nearest {
+            return TaskbarEdge::Right;
+        }
+        return TaskbarEdge::Left;
+    }
+
+    TaskbarEdge::Bottom
+}
+
+/// Computes the outer window rectangle that anchors a compact flyout window of
+/// ``outer_size`` (with invisible DWM frame ``insets``) neatly above or beside
+/// the Windows notification area inside ``work``, separated by ``gap``
+/// physical pixels from the taskbar and screen edges.
+///
+/// Centres the flyout on ``icon`` along the taskbar axis whenever Explorer
+/// supplies a non-degenerate icon rectangle, clamped cleanly inside ``work``;
+/// falls back to the notification-area corner when ``icon`` is ``None`` (such
+/// as when hidden inside Explorer's overflow chevron).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn flyout_rect(
+    outer_size: (i32, i32),
+    monitor: Rect,
+    work: Rect,
+    icon: Option<Rect>,
+    insets: Insets,
+    gap: i32,
+) -> Rect {
+    let insets = Insets {
+        left: insets.left.max(0),
+        top: insets.top.max(0),
+        right: insets.right.max(0),
+        bottom: insets.bottom.max(0),
+    };
+    let gap = gap.max(0);
+    let outer_w = outer_size.0.max(0);
+    let outer_h = outer_size.1.max(0);
+    let h_insets = insets.left.saturating_add(insets.right);
+    let v_insets = insets.top.saturating_add(insets.bottom);
+    let vis_w = outer_w.saturating_sub(h_insets).max(0).min(work.width());
+    let vis_h = outer_h.saturating_sub(v_insets).max(0).min(work.height());
+    let final_outer_w = vis_w.saturating_add(h_insets);
+    let final_outer_h = vis_h.saturating_add(v_insets);
+
+    let margin_x = gap.min(work.width().saturating_sub(vis_w) / 2);
+    let margin_y = gap.min(work.height().saturating_sub(vis_h) / 2);
+    let min_vis_x = work.left.saturating_add(margin_x);
+    let max_vis_x = work.right.saturating_sub(margin_x).saturating_sub(vis_w);
+    let min_vis_y = work.top.saturating_add(margin_y);
+    let max_vis_y = work.bottom.saturating_sub(margin_y).saturating_sub(vis_h);
+
+    let usable_icon = icon.filter(|ic| ic.width() > 0 && ic.height() > 0);
+    let edge = detect_taskbar_edge(monitor, work, usable_icon);
+
+    let (vis_x, vis_y) = match edge {
+        TaskbarEdge::Bottom => {
+            let x = match usable_icon {
+                Some(ic) => ic
+                    .left
+                    .saturating_add(ic.width() / 2)
+                    .saturating_sub(vis_w / 2)
+                    .clamp(min_vis_x, max_vis_x),
+                None => max_vis_x,
+            };
+            (x, max_vis_y)
+        }
+        TaskbarEdge::Top => {
+            let x = match usable_icon {
+                Some(ic) => ic
+                    .left
+                    .saturating_add(ic.width() / 2)
+                    .saturating_sub(vis_w / 2)
+                    .clamp(min_vis_x, max_vis_x),
+                None => max_vis_x,
+            };
+            (x, min_vis_y)
+        }
+        TaskbarEdge::Right => {
+            let y = match usable_icon {
+                Some(ic) => ic
+                    .top
+                    .saturating_add(ic.height() / 2)
+                    .saturating_sub(vis_h / 2)
+                    .clamp(min_vis_y, max_vis_y),
+                None => max_vis_y,
+            };
+            (max_vis_x, y)
+        }
+        TaskbarEdge::Left => {
+            let y = match usable_icon {
+                Some(ic) => ic
+                    .top
+                    .saturating_add(ic.height() / 2)
+                    .saturating_sub(vis_h / 2)
+                    .clamp(min_vis_y, max_vis_y),
+                None => max_vis_y,
+            };
+            (min_vis_x, y)
+        }
+    };
+
+    let left = vis_x.saturating_sub(insets.left);
+    let top = vis_y.saturating_sub(insets.top);
+    Rect {
+        left,
+        top,
+        right: left.saturating_add(final_outer_w),
+        bottom: top.saturating_add(final_outer_h),
+    }
 }
 
 /// Gently snaps a dragged window's ``proposed`` outer rectangle to ``work``
@@ -237,10 +413,70 @@ pub fn opacity_to_alpha(percent: u8) -> u8 {
     ((clamped * 255 + 50) / 100) as u8
 }
 
+/// Computes the outer window rectangle when auto-fitting a window's client
+/// height to ``desired_client_h`` (in physical pixels) inside ``work``.
+///
+/// Preserves horizontal position and width verbatim. Clamps visible height to
+/// ``work.height()`` (and never below ``min_client_h`` unless ``work`` itself
+/// is shorter). When ``anchor_bottom`` is ``true`` (for example, a bottom-
+/// docked or tray-flyout window above a bottom taskbar), keeps the visible
+/// bottom edge pinned and grows/shrinks upward; otherwise keeps the top edge
+/// fixed and pushes upward only when growing downward would exceed
+/// ``work.bottom``.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn fit_height_rect(
+    current_outer: Rect,
+    desired_client_h: i32,
+    min_client_h: i32,
+    border_v: i32,
+    work: Rect,
+    insets: Insets,
+    anchor_bottom: bool,
+) -> Rect {
+    if work.height() <= 0 || current_outer.width() <= 0 {
+        return current_outer;
+    }
+    let insets = Insets {
+        left: insets.left.max(0),
+        top: insets.top.max(0),
+        right: insets.right.max(0),
+        bottom: insets.bottom.max(0),
+    };
+    let border_v = border_v.max(0);
+    let v_insets = insets.top.saturating_add(insets.bottom);
+    let max_outer_h = work.height().saturating_add(v_insets);
+    let min_outer_h = min_client_h
+        .max(0)
+        .saturating_add(border_v)
+        .min(max_outer_h);
+    let desired_outer_h = desired_client_h.max(0).saturating_add(border_v);
+    let target_outer_h = desired_outer_h.clamp(min_outer_h, max_outer_h);
+    let target_vis_h = target_outer_h.saturating_sub(v_insets).max(0);
+
+    let vis_top = current_outer.top.saturating_add(insets.top);
+    let vis_bottom = current_outer.bottom.saturating_sub(insets.bottom);
+
+    let new_vis_top = if anchor_bottom {
+        let clamped_bottom = vis_bottom.clamp(work.top.saturating_add(target_vis_h), work.bottom);
+        clamped_bottom.saturating_sub(target_vis_h)
+    } else {
+        let max_top = work.bottom.saturating_sub(target_vis_h);
+        vis_top.clamp(work.top, max_top)
+    };
+    let new_top = new_vis_top.saturating_sub(insets.top);
+    Rect {
+        left: current_outer.left,
+        top: new_top,
+        right: current_outer.right,
+        bottom: new_top.saturating_add(target_outer_h),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        Insets, Rect, SnapAnchor, anchored_rect, opacity_to_alpha, scaled_threshold, snap_moving,
+        Insets, Rect, SnapAnchor, TaskbarEdge, anchored_rect, detect_taskbar_edge, fit_height_rect,
+        flyout_rect, opacity_to_alpha, scaled_flyout_gap, scaled_threshold, snap_moving,
     };
 
     const WORK: Rect = Rect::new(0, 0, 1920, 1040);
@@ -407,5 +643,155 @@ mod tests {
         assert_eq!(opacity_to_alpha(90), 230);
         assert_eq!(opacity_to_alpha(100), 255);
         assert_eq!(opacity_to_alpha(250), 255);
+    }
+
+    #[test]
+    fn fit_height_rect_grows_shrinks_and_clamps_for_top_and_bottom_anchors() {
+        // Outer width 434 (420 client + 14 borders), border_v = 8 (1 px visible bottom + 7 px DWM inset).
+        let outer = Rect::new(200, 100, 634, 608);
+        // Growing downward keeps top fixed when room exists below.
+        let grown = fit_height_rect(outer, 700, 300, 8, WORK, DWM, false);
+        assert_eq!((grown.left, grown.right), (200, 634));
+        assert_eq!(grown.top, 100);
+        assert_eq!(grown.height(), 708);
+
+        // Shrinking below minimum clamps cleanly to min_client_h + border_v.
+        let shrunk = fit_height_rect(outer, 120, 300, 8, WORK, DWM, false);
+        assert_eq!(shrunk.top, 100);
+        assert_eq!(shrunk.height(), 308);
+
+        // Growing past work.bottom pushes the top edge upward so the visible bottom stays inside work.
+        let near_bottom = Rect::new(200, 600, 634, 1008);
+        let pushed = fit_height_rect(near_bottom, 600, 300, 8, WORK, DWM, false);
+        assert_eq!(pushed.height(), 608);
+        assert_eq!(pushed.bottom - DWM.bottom, WORK.bottom);
+
+        // Oversized content clamps to the monitor's visible work height.
+        let capped = fit_height_rect(outer, 2000, 300, 8, WORK, DWM, false);
+        assert_eq!(capped.top + DWM.top, WORK.top);
+        assert_eq!(capped.bottom - DWM.bottom, WORK.bottom);
+
+        // Bottom-anchored window (e.g. docked 8 px above taskbar at vis_bottom = 1032)
+        // pins its visible bottom edge and grows/shrinks upward.
+        let docked = Rect::new(1492, 531, 1926, 1039); // vis_bottom = 1032
+        let taller = fit_height_rect(docked, 650, 300, 8, WORK, DWM, true);
+        assert_eq!(taller.bottom - DWM.bottom, 1032);
+        assert_eq!(taller.height(), 658);
+        assert_eq!(taller.top, 1039 - 658);
+
+        let shorter = fit_height_rect(taller, 420, 300, 8, WORK, DWM, true);
+        assert_eq!(shorter.bottom - DWM.bottom, 1032);
+        assert_eq!(shorter.height(), 428);
+
+        // Negative-coordinate secondary monitor works identically.
+        let left_work = Rect::new(-1920, -100, 0, 940);
+        let neg = Rect::new(-500, 400, -66, 947); // vis_bottom = 940
+        let neg_grown = fit_height_rect(neg, 700, 300, 8, left_work, DWM, true);
+        assert_eq!(neg_grown.bottom - DWM.bottom, left_work.bottom);
+        assert_eq!(neg_grown.height(), 708);
+    }
+
+    #[test]
+    fn flyout_rect_anchors_across_all_taskbar_edges_auto_hide_overflow_and_negative_monitors() {
+        let mon = Rect::new(0, 0, 1920, 1080);
+        let outer = (434, 587); // 420x580 visible + DWM (7, 0, 7, 7)
+        let vis = |r: Rect| {
+            Rect::new(
+                r.left + DWM.left,
+                r.top + DWM.top,
+                r.right - DWM.right,
+                r.bottom - DWM.bottom,
+            )
+        };
+
+        assert_eq!(scaled_flyout_gap(96), 8);
+        assert_eq!(scaled_flyout_gap(144), 12);
+        assert_eq!(scaled_flyout_gap(192), 16);
+
+        // 1) Bottom taskbar with icon near right edge -> clamps 8 px inside right & bottom.
+        let work_bottom = Rect::new(0, 0, 1920, 1040);
+        let icon_br = Rect::new(1790, 1048, 1814, 1072);
+        assert_eq!(
+            detect_taskbar_edge(mon, work_bottom, Some(icon_br)),
+            TaskbarEdge::Bottom
+        );
+        let br = vis(flyout_rect(outer, mon, work_bottom, Some(icon_br), DWM, 8));
+        assert_eq!(br, Rect::new(1492, 452, 1912, 1032));
+
+        // 2) Bottom taskbar with icon further left -> centres horizontally over icon.
+        let icon_mid = Rect::new(1200, 1048, 1224, 1072); // centre x = 1212
+        let mid = vis(flyout_rect(outer, mon, work_bottom, Some(icon_mid), DWM, 8));
+        assert_eq!(mid, Rect::new(1002, 452, 1422, 1032));
+
+        // 3) Overflow tray (icon = None) falls back cleanly to bottom-right corner.
+        let overflow = vis(flyout_rect(outer, mon, work_bottom, None, DWM, 8));
+        assert_eq!(overflow, Rect::new(1492, 452, 1912, 1032));
+
+        // 4) Top taskbar.
+        let work_top = Rect::new(0, 40, 1920, 1080);
+        let icon_top = Rect::new(1600, 8, 1624, 32);
+        assert_eq!(
+            detect_taskbar_edge(mon, work_top, Some(icon_top)),
+            TaskbarEdge::Top
+        );
+        let top = vis(flyout_rect(outer, mon, work_top, Some(icon_top), DWM, 8));
+        assert_eq!(top, Rect::new(1402, 48, 1822, 628));
+
+        // 5) Right taskbar.
+        let work_right = Rect::new(0, 0, 1858, 1080);
+        let icon_right = Rect::new(1868, 920, 1892, 944);
+        assert_eq!(
+            detect_taskbar_edge(mon, work_right, Some(icon_right)),
+            TaskbarEdge::Right
+        );
+        let right = vis(flyout_rect(
+            outer,
+            mon,
+            work_right,
+            Some(icon_right),
+            DWM,
+            8,
+        ));
+        assert_eq!(right, Rect::new(1430, 492, 1850, 1072));
+
+        // 6) Left taskbar with icon centred vertically.
+        let work_left = Rect::new(62, 0, 1920, 1080);
+        let icon_left = Rect::new(16, 480, 40, 504); // centre y = 492
+        assert_eq!(
+            detect_taskbar_edge(mon, work_left, Some(icon_left)),
+            TaskbarEdge::Left
+        );
+        let left = vis(flyout_rect(outer, mon, work_left, Some(icon_left), DWM, 8));
+        assert_eq!(left, Rect::new(70, 202, 490, 782));
+
+        // 7) Auto-hide taskbar (work == monitor) infers edge from icon position or defaults Bottom.
+        assert_eq!(
+            detect_taskbar_edge(mon, mon, Some(Rect::new(1780, 6, 1804, 30))),
+            TaskbarEdge::Top
+        );
+        assert_eq!(detect_taskbar_edge(mon, mon, None), TaskbarEdge::Bottom);
+        let autohide_top = vis(flyout_rect(
+            outer,
+            mon,
+            mon,
+            Some(Rect::new(1780, 6, 1804, 30)),
+            DWM,
+            8,
+        ));
+        assert_eq!(autohide_top, Rect::new(1492, 8, 1912, 588));
+
+        // 8) Negative-coordinate secondary monitor with bottom taskbar.
+        let neg_mon = Rect::new(-1920, -100, 0, 980);
+        let neg_work = Rect::new(-1920, -100, 0, 940);
+        let neg_icon = Rect::new(-120, 948, -96, 972);
+        let neg = vis(flyout_rect(
+            outer,
+            neg_mon,
+            neg_work,
+            Some(neg_icon),
+            DWM,
+            8,
+        ));
+        assert_eq!(neg, Rect::new(-428, 352, -8, 932));
     }
 }

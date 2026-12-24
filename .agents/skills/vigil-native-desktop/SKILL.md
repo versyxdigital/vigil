@@ -102,8 +102,9 @@ inventory, and visual tokens.
   and `GlobalSize`-bounded `CF_UNICODETEXT` reads.
 - **Tray & compatibility (`tray.rs`, `desktop.rs`)**:
   - Keep `VigilCollectorTray` a top-level hidden window (not `HWND_MESSAGE`) so
-    it receives `WM_ENDSESSION`, `TaskbarCreated`, and `WM_POWERBROADCAST`
-    (15 s wake-from-sleep alert grace).
+    it receives `WM_ENDSESSION`, `TaskbarCreated`, `WM_POWERBROADCAST`
+    (15 s wake-from-sleep alert grace), and `WM_SETTINGCHANGE`
+    (`ImmersiveColorSet` live Auto theme flips).
   - Never rename `Global\VigilCollector`, `VigilCollectorTray`, or existing
     `WM_COMMAND` IDs without an explicit compatibility decision. Preserve
     `ShutDown` wait (`<= 4.5s`) and non-fatal `ICON_TIMER` retries.

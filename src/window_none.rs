@@ -10,4 +10,6 @@ pub fn show(_origin: &str, _token: &str) -> Result<(), String> {
 
 pub fn close() {}
 
-pub fn set_theme(_dark: bool) {}
+pub fn set_theme(_mode: crate::config::ThemeMode, _resolved_dark: bool) {}
+
+pub fn system_theme_changed(_system_dark: bool) {}

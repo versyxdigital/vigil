@@ -18,9 +18,14 @@ use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use super::form::{self, AlertFields, ThresholdFields};
 use super::log::Log;
 use crate::alerts::TestAlertRequest;
-use crate::config::{self, HudPrefs, MAX_PROBES, Settings, TempThresholds, UsageThresholds};
+use crate::config::{
+    self, CompactCardPrefs, FlyoutPrefs, HudPrefs, MAX_PROBES, Settings, TempThresholds,
+    ThemeMode as ConfigThemeMode, UsageThresholds,
+};
 use crate::log::Line;
-use crate::native::ui::{Check, Form, LogRow, Note, ServerVerdict, SettingsWindow, Verdict};
+use crate::native::ui::{
+    Check, Form, LogRow, Note, ServerVerdict, SettingsWindow, ThemeMode as UiThemeMode, Verdict,
+};
 use crate::server::control::{Changed, OpenTarget, ServerAction, StatusBody};
 use crate::updater::{
     DownloadStage, EligibilityKind, SemVer, UpdatePhase, UpdateSnapshot, format_bytes,
@@ -76,14 +81,22 @@ pub enum Request {
     Job(Job),
     /// Have the compact window follow the readings live, or stop.
     Live(bool),
+    /// Change Vigil's theme mode (``Dark``, ``Light``, or ``Auto``).
+    ThemeMode(ConfigThemeMode),
     /// Persist updated HUD overlay and segment preferences.
     HudPrefs(HudPrefs),
     /// Live-preview a new HUD opacity while the slider is dragged (not persisted).
     PreviewHudOpacity(u8),
+    /// Persist updated compact card visibility and auto-fit height preferences.
+    CardPrefs(CompactCardPrefs),
+    /// Persist updated anchored tray-flyout preferences.
+    FlyoutPrefs(FlyoutPrefs),
     /// Add or remove Vigil from the Windows sign-in ``Run`` key.
     StartWithWindows(bool),
     /// Enable or disable the opt-in 8-step CPU/RAM tray meter icon.
     TrayMeter(bool),
+    /// Enable or disable single-left-click toggling on the tray icon.
+    TraySingleClick(bool),
     /// Register or clear the global show/hide hotkey chord.
     Hotkey(String),
     /// Register or clear the global Click-through HUD hotkey chord.
@@ -363,6 +376,13 @@ impl View {
         self.ui.global::<Form>().set_live(live);
     }
 
+    /// Shows the selected theme mode and current OS dark-mode preference.
+    pub fn show_theme(&self, mode: ConfigThemeMode, system_dark: bool) {
+        let form = self.ui.global::<Form>();
+        form.set_theme_mode(config_to_ui_theme_mode(mode));
+        form.set_system_dark(system_dark);
+    }
+
     /// Shows the horizontal HUD strip display, overlay, and opacity preferences.
     pub fn show_hud_prefs(&self, prefs: HudPrefs) {
         self.show_hud_prefs_with_opacity(prefs, true);
@@ -386,11 +406,37 @@ impl View {
         form.set_hud_show_battery(prefs.show_battery);
     }
 
-    /// Shows the Windows desktop & tray preferences (startup, tray meter, hotkeys).
+    /// Shows the compact card visibility, secondary-drive grouping, and auto-fit preferences.
+    pub fn show_card_prefs(&self, prefs: CompactCardPrefs) {
+        let form = self.ui.global::<Form>();
+        form.set_show_platform(prefs.show_platform);
+        form.set_show_cpu(prefs.show_cpu);
+        form.set_show_gpu(prefs.show_gpu);
+        form.set_show_memory(prefs.show_memory);
+        form.set_show_disks(prefs.show_disks);
+        form.set_collapse_secondary_disks(prefs.collapse_secondary_disks);
+        form.set_show_network(prefs.show_network);
+        form.set_show_battery(prefs.show_battery);
+        form.set_show_services(prefs.show_services);
+        form.set_show_processes(prefs.show_processes);
+        form.set_auto_fit_height(prefs.auto_fit_height);
+    }
+
+    /// Shows the anchored tray-flyout behaviour preferences.
+    pub fn show_flyout_prefs(&self, prefs: FlyoutPrefs) {
+        let form = self.ui.global::<Form>();
+        form.set_tray_flyout(prefs.tray_flyout);
+        form.set_flyout_dismiss_on_blur(prefs.dismiss_on_blur);
+    }
+
+    /// Shows the Windows desktop & tray preferences (startup, tray meter,
+    /// single-click toggle, and hotkeys).
+    #[allow(clippy::too_many_arguments)]
     pub fn show_desktop(
         &self,
         start_with_windows: bool,
         tray_meter: bool,
+        tray_single_click: bool,
         hotkey: &str,
         hotkey_registered: bool,
         click_through_hotkey: &str,
@@ -399,6 +445,7 @@ impl View {
         let form = self.ui.global::<Form>();
         form.set_start_with_windows(start_with_windows);
         form.set_tray_meter(tray_meter);
+        form.set_tray_single_click(tray_single_click);
         form.set_hotkey(hotkey.into());
         form.set_hotkey_registered(hotkey_registered);
         form.set_click_through_hotkey(click_through_hotkey.into());
@@ -825,6 +872,45 @@ fn read_hud_prefs(form: &Form) -> HudPrefs {
     }
 }
 
+fn read_card_prefs(form: &Form) -> CompactCardPrefs {
+    CompactCardPrefs {
+        show_platform: form.get_show_platform(),
+        show_cpu: form.get_show_cpu(),
+        show_gpu: form.get_show_gpu(),
+        show_memory: form.get_show_memory(),
+        show_disks: form.get_show_disks(),
+        collapse_secondary_disks: form.get_collapse_secondary_disks(),
+        show_network: form.get_show_network(),
+        show_battery: form.get_show_battery(),
+        show_services: form.get_show_services(),
+        show_processes: form.get_show_processes(),
+        auto_fit_height: form.get_auto_fit_height(),
+    }
+}
+
+fn read_flyout_prefs(form: &Form) -> FlyoutPrefs {
+    FlyoutPrefs {
+        tray_flyout: form.get_tray_flyout(),
+        dismiss_on_blur: form.get_flyout_dismiss_on_blur(),
+    }
+}
+
+pub(super) fn config_to_ui_theme_mode(mode: ConfigThemeMode) -> UiThemeMode {
+    match mode {
+        ConfigThemeMode::Dark => UiThemeMode::Dark,
+        ConfigThemeMode::Light => UiThemeMode::Light,
+        ConfigThemeMode::Auto => UiThemeMode::Auto,
+    }
+}
+
+pub(super) fn ui_to_config_theme_mode(mode: UiThemeMode) -> ConfigThemeMode {
+    match mode {
+        UiThemeMode::Dark => ConfigThemeMode::Dark,
+        UiThemeMode::Light => ConfigThemeMode::Light,
+        UiThemeMode::Auto => ConfigThemeMode::Auto,
+    }
+}
+
 /// Connects the layout's callbacks.
 fn listen(ui: &SettingsWindow, inner: &Rc<Inner>) {
     let form = ui.global::<Form>();
@@ -1042,6 +1128,15 @@ fn listen(ui: &SettingsWindow, inner: &Rc<Inner>) {
             }
         }
     });
+    form.on_set_theme_mode({
+        let (ui, inner) = (ui.as_weak(), inner.clone());
+        move |mode| {
+            if let Some(ui) = ui.upgrade() {
+                ui.global::<Form>().set_theme_mode(mode);
+                (inner.send)(Request::ThemeMode(ui_to_config_theme_mode(mode)));
+            }
+        }
+    });
     form.on_set_hud_click_through({
         let (ui, inner) = (ui.as_weak(), inner.clone());
         move |on| {
@@ -1143,6 +1238,34 @@ fn listen(ui: &SettingsWindow, inner: &Rc<Inner>) {
             }
         }
     });
+    macro_rules! bind_card_toggle {
+        ($on_fn:ident, $set_fn:ident) => {
+            form.$on_fn({
+                let (ui, inner) = (ui.as_weak(), inner.clone());
+                move |value| {
+                    if let Some(ui) = ui.upgrade() {
+                        let form = ui.global::<Form>();
+                        form.$set_fn(value);
+                        (inner.send)(Request::CardPrefs(read_card_prefs(&form)));
+                    }
+                }
+            });
+        };
+    }
+    bind_card_toggle!(on_set_show_platform, set_show_platform);
+    bind_card_toggle!(on_set_show_cpu, set_show_cpu);
+    bind_card_toggle!(on_set_show_gpu, set_show_gpu);
+    bind_card_toggle!(on_set_show_memory, set_show_memory);
+    bind_card_toggle!(on_set_show_disks, set_show_disks);
+    bind_card_toggle!(
+        on_set_collapse_secondary_disks,
+        set_collapse_secondary_disks
+    );
+    bind_card_toggle!(on_set_show_network, set_show_network);
+    bind_card_toggle!(on_set_show_battery, set_show_battery);
+    bind_card_toggle!(on_set_show_services, set_show_services);
+    bind_card_toggle!(on_set_show_processes, set_show_processes);
+    bind_card_toggle!(on_set_auto_fit_height, set_auto_fit_height);
     form.on_set_start_with_windows({
         let inner = inner.clone();
         move |on| (inner.send)(Request::StartWithWindows(on))
@@ -1150,6 +1273,30 @@ fn listen(ui: &SettingsWindow, inner: &Rc<Inner>) {
     form.on_set_tray_meter({
         let inner = inner.clone();
         move |on| (inner.send)(Request::TrayMeter(on))
+    });
+    form.on_set_tray_single_click({
+        let inner = inner.clone();
+        move |on| (inner.send)(Request::TraySingleClick(on))
+    });
+    form.on_set_tray_flyout({
+        let (ui, inner) = (ui.as_weak(), inner.clone());
+        move |on| {
+            if let Some(ui) = ui.upgrade() {
+                let form = ui.global::<Form>();
+                form.set_tray_flyout(on);
+                (inner.send)(Request::FlyoutPrefs(read_flyout_prefs(&form)));
+            }
+        }
+    });
+    form.on_set_flyout_dismiss_on_blur({
+        let (ui, inner) = (ui.as_weak(), inner.clone());
+        move |on| {
+            if let Some(ui) = ui.upgrade() {
+                let form = ui.global::<Form>();
+                form.set_flyout_dismiss_on_blur(on);
+                (inner.send)(Request::FlyoutPrefs(read_flyout_prefs(&form)));
+            }
+        }
     });
     form.on_set_hotkey({
         let inner = inner.clone();

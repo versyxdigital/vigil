@@ -534,13 +534,16 @@ Window state on the tray thread lives in `thread_local!`s, each a
   `ShutDown` to wait on at sign-out, and `ending`, set once the session is
   ending so the window procedure drops clicks, menu choices, a second
   copy's request to open the window and icon re-adds from then on.
-- `OPEN` and `CREATING_HUD` in [compact/host.rs](../src/compact/host.rs), and
+- `OPEN`, `CREATING_HUD`, and `LAST_FLYOUT_DISMISS` in [compact/host.rs](../src/compact/host.rs), and
   `OPEN` in [settings/host.rs](../src/settings/host.rs) — the open window, as
-  an `Rc<Open>`, plus a RAII-guarded flag telling synchronous `WM_GETMINMAXINFO`
-  during HUD window creation to apply HUD track bounds before `OPEN` is set.
-- `WINDOW` and `CREATING` in [window.rs](../src/window.rs) — the full
-  dashboard's window, and a flag that stops a second one being made while
-  WebView2 creation runs the message loop.
+  an `Rc<Open>`, a RAII-guarded flag telling synchronous `WM_GETMINMAXINFO`
+  during HUD window creation to apply HUD track bounds before `OPEN` is set,
+  and the timestamp of the last blur-triggered tray-flyout dismissal so
+  `tray.rs` suppresses an immediate single-click reopen bounce.
+- `WINDOW`, `CREATING`, `THEME_MODE`, and `DARK` in [window.rs](../src/window.rs) — the full
+  dashboard's window, a flag that stops a second one being made while
+  WebView2 creation runs the message loop, and the active theme mode and
+  resolved palette for `WM_ERASEBKGND` and live `WM_SETTINGCHANGE` updates.
 - `INSTALLED` and `NEWEST` in [native/surface.rs](../src/native/surface.rs)
   — whether this thread has installed Vigil's Slint platform, and the
   surface Slint asked for last. Slint's own context is thread-local too.
@@ -834,7 +837,7 @@ on before Vigil has finished stopping" and lets the session end. While
 `ending` is set, the window procedure lets go of what was queued behind
 `WM_ENDSESSION` or arrives later (`WM_TRAY`, `WM_COMMAND`,
 `WM_OPEN_DASHBOARD`, `WM_SERVER_CHANGED`, `WM_ALERT_NOTIFY`, `WM_ALERT_STATE`,
-`WM_TIMER` and `TaskbarCreated`), so nothing reopens
+`WM_TRAY_TELEMETRY`, `WM_HOTKEY`, `WM_TIMER`, `WM_SETTINGCHANGE` and `TaskbarCreated`), so nothing reopens
 and the icon doesn't come back. The `WM_CLOSE` from step 3 waits in the
 queue until the tray thread has answered. The closes it leads to do
 nothing the second time, unless `window::close` had to leave the full

@@ -24,13 +24,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_OVERLAPPEDWINDOW,
 };
 
-use super::view::{Job, Outcome, Request, Section, View, Work};
-use crate::config::{self, WindowKind, WindowLook, WindowPlace};
+use super::view::{Job, Outcome, Request, Section, View, Work, ui_to_config_theme_mode};
+use crate::config::{self, ThemeMode, WindowKind, WindowLook, WindowPlace};
 use crate::desktop;
 use crate::frame;
 use crate::native::shell::{self, FIRST_OWN_TIMER, Make, Shell};
 use crate::native::surface;
-use crate::native::ui::{SettingsWindow, Theme};
+use crate::native::ui::{Form, SettingsWindow, Theme};
 use crate::server::control::Panel;
 
 const CLASS_NAME: &str = "VigilSettingsWindow";
@@ -158,7 +158,9 @@ fn raise(
     saved: config::Settings,
 ) -> Result<Rc<Open>, String> {
     let (ui, surface) = surface::open(SettingsWindow::new)?;
-    ui.global::<Theme>().set_dark(look.dark);
+    let system_dark = desktop::system_prefers_dark();
+    let dark = look.resolved_dark(system_dark);
+    ui.global::<Theme>().set_dark(dark);
 
     // SAFETY: plain Win32 calls on this thread.
     let hwnd = unsafe {
@@ -167,6 +169,7 @@ fn raise(
             title: "Vigil Settings",
             // Nothing in it gains from being maximised.
             style: WS_OVERLAPPEDWINDOW & !WS_MAXIMIZEBOX,
+            ex_style: 0,
             procedure: Some(window_proc),
             place,
             size: DEFAULT_SIZE,
@@ -187,7 +190,7 @@ fn raise(
         }
         hwnd
     };
-    frame::apply_chrome(hwnd, look.dark);
+    frame::apply_chrome(hwnd, dark);
 
     let asked = Rc::new(RefCell::new(VecDeque::new()));
     let view = View::new(ui, panel.status(), saved, {
@@ -200,11 +203,15 @@ fn raise(
         }
     });
     view.show_live(look.live);
+    view.show_theme(look.theme, system_dark);
     view.show_hud_prefs(look.hud_prefs());
+    view.show_card_prefs(look.card_prefs());
+    view.show_flyout_prefs(look.flyout_prefs());
     let live = crate::tray::live_desktop_state();
     view.show_desktop(
         desktop::is_startup_enabled(),
         live.tray_meter,
+        live.tray_single_click,
         &live.hotkey,
         live.hotkey_registered,
         &live.click_through_hotkey,
@@ -246,11 +253,28 @@ fn raise(
     Ok(open)
 }
 
-/// The theme was changed in one of the other windows: follow it.
-pub fn theme_changed(dark: bool) {
+/// The theme mode was changed in one of the other windows (or here): apply
+/// both the active palette and the selected picker state.
+pub fn theme_changed(mode: ThemeMode, dark: bool) {
     if let Some(open) = open() {
         open.view.ui().global::<Theme>().set_dark(dark);
+        open.view.show_theme(mode, desktop::system_prefers_dark());
         frame::apply_chrome(open.shell.hwnd, dark);
+        open.shell.keep_time();
+    }
+}
+
+/// Windows broadcast a live ``WM_SETTINGCHANGE`` theme flip: refresh the
+/// displayed OS theme hint and repaint Settings when ``Auto`` is selected.
+pub fn system_theme_changed(system_dark: bool) {
+    if let Some(open) = open() {
+        let mode = ui_to_config_theme_mode(open.view.ui().global::<Form>().get_theme_mode());
+        open.view.show_theme(mode, system_dark);
+        if mode == ThemeMode::Auto {
+            open.view.ui().global::<Theme>().set_dark(system_dark);
+            frame::apply_chrome(open.shell.hwnd, system_dark);
+        }
+        open.shell.keep_time();
     }
 }
 
@@ -269,6 +293,24 @@ pub fn hud_prefs_changed(prefs: config::HudPrefs) {
     if let Some(open) = open() {
         open.view
             .show_hud_prefs_with_opacity(prefs, !open.opacity_previewing.get());
+        open.shell.keep_time();
+    }
+}
+
+/// The compact window changed card visibility or auto-fit height preferences:
+/// mirror them immediately in Settings.
+pub fn card_prefs_changed(prefs: config::CompactCardPrefs) {
+    if let Some(open) = open() {
+        open.view.show_card_prefs(prefs);
+        open.shell.keep_time();
+    }
+}
+
+/// The compact window changed anchored tray-flyout preferences: mirror them
+/// immediately in Settings.
+pub fn flyout_prefs_changed(prefs: config::FlyoutPrefs) {
+    if let Some(open) = open() {
+        open.view.show_flyout_prefs(prefs);
         open.shell.keep_time();
     }
 }
@@ -298,9 +340,18 @@ impl Open {
     fn look(&self) {
         self.view.show(self.panel.status());
         let look = config::window_look();
+        let system_dark = desktop::system_prefers_dark();
+        let resolved_dark = look.resolved_dark(system_dark);
         self.view.show_live(look.live);
+        self.view.show_theme(look.theme, system_dark);
+        if self.view.ui().global::<Theme>().get_dark() != resolved_dark {
+            self.view.ui().global::<Theme>().set_dark(resolved_dark);
+            frame::apply_chrome(self.shell.hwnd, resolved_dark);
+        }
         self.view
             .show_hud_prefs_with_opacity(look.hud_prefs(), !self.opacity_previewing.get());
+        self.view.show_card_prefs(look.card_prefs());
+        self.view.show_flyout_prefs(look.flyout_prefs());
         let (lines, newest) = crate::log::lines_after(self.view.newest_log());
         self.view.take_log(lines, newest);
         self.view.tidy(Instant::now());
@@ -318,6 +369,7 @@ impl Open {
                 unsafe { PostMessageW(self.shell.hwnd, WM_CLOSE, 0, 0) };
             }
             Request::Live(live) => crate::compact::set_live(live),
+            Request::ThemeMode(mode) => crate::compact::set_theme_mode(mode),
             Request::HudPrefs(prefs) => {
                 self.opacity_previewing.set(false);
                 crate::compact::set_hud_prefs(prefs);
@@ -326,6 +378,8 @@ impl Open {
                 self.opacity_previewing.set(true);
                 crate::compact::preview_hud_opacity(opacity);
             }
+            Request::CardPrefs(prefs) => crate::compact::set_card_prefs(prefs),
+            Request::FlyoutPrefs(prefs) => crate::compact::set_flyout_prefs(prefs),
             Request::StartWithWindows(on) => {
                 let result = desktop::set_startup_enabled(on).map(|()| {
                     if on {
@@ -345,6 +399,18 @@ impl Open {
                         "Tray meter enabled."
                     } else {
                         "Tray logo restored."
+                    }),
+                    Instant::now(),
+                );
+            }
+            Request::TraySingleClick(on) => {
+                crate::tray::set_tray_single_click(on);
+                self.sync_desktop();
+                self.view.desktop_result(
+                    Ok(if on {
+                        "Single-click tray toggle enabled."
+                    } else {
+                        "Double-click tray open restored."
                     }),
                     Instant::now(),
                 );
@@ -442,6 +508,7 @@ impl Open {
         self.view.show_desktop(
             desktop::is_startup_enabled(),
             live.tray_meter,
+            live.tray_single_click,
             &live.hotkey,
             live.hotkey_registered,
             &live.click_through_hotkey,

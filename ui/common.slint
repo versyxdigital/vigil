@@ -18,6 +18,8 @@ import { Logo } from "logo.slint";
 // The compact dashboard's palette in each theme (CompactDashboard.vue),
 // and what the Settings window adds to it (SettingsView.vue).
 
+export enum ThemeMode { dark, light, auto }
+
 export global Theme {
     in property <bool> dark: true;
     out property <color> page: dark ? #101014 : #f2f2f4;

@@ -319,7 +319,11 @@ compact dashboard. Right-click it for a menu:
   (writes the current user's `HKCU\...\Run\Vigil` entry with no administrator
   rights required), **Tray meter icon** (replaces the tray logo with a live
   8-step CPU and memory bar icon that redraws only when utilisation shifts
-  buckets), a **Show / hide window** hotkey (`Off`, `Ctrl+Shift+V`,
+  buckets), **Single-click tray toggle** (switches tray activation from
+  double-click open to single-left-click toggle), **Anchored tray flyout**
+  (docks the compact window neatly above or beside the Windows notification
+  area with optional **Dismiss on focus loss** when unpinned), a
+  **Show / hide window** hotkey (`Off`, `Ctrl+Shift+V`,
   `Ctrl+Alt+V`, or `Alt+Shift+V`), and a **Toggle click-through HUD** hotkey
   (`Off`, `Ctrl+Shift+X`, `Ctrl+Alt+X`, or `Alt+Shift+X`).
 - **Check for updates…** (changing to **Update available (vX.Y.Z)** or
@@ -447,12 +451,19 @@ the HUD context menu adds quick **Snap to** (`Top-Left` through
 **Connections** in Settings, **Live readings** chooses between following each
 reading and updating every 30 seconds, **HUD strip** configures visible
 segments, taskbar/`Alt+Tab` hiding, click-through mode, opacity (`60%–100%`)
-and hover-to-brighten, and **Desktop & Tray** configures **Start with Windows**,
-the **Tray meter icon**, and the **Show / hide** and **Toggle click-through
-HUD** global hotkeys. The moon beside
-the gear changes between the dark and light themes. Closing the window leaves
-Vigil running in the tray. It reopens where it was last closed, at the size and
-mode it was, in the theme it was.
+and hover-to-brighten, **Compact cards** toggles individual cards,
+secondary-drive grouping (**Collapse extra drives**), and **Auto-fit window
+height**, **Theme** picks **Dark**, **Light**, or **Auto** (following Windows'
+colour mode live via `AppsUseLightTheme` / `WM_SETTINGCHANGE`), and
+**Desktop & Tray** configures **Start with Windows**, the **Tray meter icon**,
+**Single-click tray toggle**, **Anchored tray flyout** (with **Dismiss on
+focus loss**), and the **Show / hide** and **Toggle click-through
+HUD** global hotkeys. The theme button beside the gear (or key `T`) cycles
+between **Dark**, **Light**, and **Auto**, while the chrome context menu offers
+direct selection under **Theme**. Closing the window leaves
+Vigil running in the tray. It reopens where it was last closed (or anchored to
+the notification area when flyout mode is enabled), at the size and
+mode it was, in the theme mode it was.
 
 The button beside the close button opens the **full dashboard**, with its
 charts and tables, in a second window. That one is the same page a

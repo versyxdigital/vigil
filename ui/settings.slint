@@ -8,7 +8,7 @@
 // and does what its buttons ask.
 
 import { Glyph, Icons } from "icons.slint";
-import { Theme, Type, Icon, Meter, Tile, PanelTitle, WindowButton, BarBack } from "common.slint";
+import { Theme, ThemeMode, Type, Icon, Meter, Tile, PanelTitle, WindowButton, BarBack } from "common.slint";
 
 // ─── What the window shows and asks for ───────────────────────────────
 
@@ -95,6 +95,10 @@ export global Form {
     // Whether the compact window follows the readings live.
     in property <bool> live: true;
     callback set-live(bool);
+    // Theme mode (Dark, Light, or Auto following Windows colour mode).
+    in property <ThemeMode> theme-mode: ThemeMode.dark;
+    in property <bool> system-dark: true;
+    callback set-theme-mode(ThemeMode);
     // Horizontal HUD strip options (persisted in window.json).
     in property <bool> hud-click-through;
     in property <bool> hud-hide-taskbar;
@@ -115,10 +119,36 @@ export global Form {
     callback set-hud-show-net(bool);
     callback set-hud-show-disk(bool);
     callback set-hud-show-battery(bool);
+    // Compact card visibility & auto-fit window height (persisted in window.json).
+    in property <bool> show-platform: true;
+    in property <bool> show-cpu: true;
+    in property <bool> show-gpu: true;
+    in property <bool> show-memory: true;
+    in property <bool> show-disks: true;
+    in property <bool> collapse-secondary-disks;
+    in property <bool> show-network: true;
+    in property <bool> show-battery: true;
+    in property <bool> show-services: true;
+    in property <bool> show-processes: true;
+    in property <bool> auto-fit-height;
+    callback set-show-platform(bool);
+    callback set-show-cpu(bool);
+    callback set-show-gpu(bool);
+    callback set-show-memory(bool);
+    callback set-show-disks(bool);
+    callback set-collapse-secondary-disks(bool);
+    callback set-show-network(bool);
+    callback set-show-battery(bool);
+    callback set-show-services(bool);
+    callback set-show-processes(bool);
+    callback set-auto-fit-height(bool);
 
     // Desktop & tray preferences (Windows).
     in property <bool> start-with-windows;
     in property <bool> tray-meter;
+    in property <bool> tray-single-click;
+    in property <bool> tray-flyout;
+    in property <bool> flyout-dismiss-on-blur: true;
     in property <string> hotkey;
     in property <bool> hotkey-registered: true;
     in property <string> click-through-hotkey;
@@ -126,6 +156,9 @@ export global Form {
     in property <Note> desktop-note;
     callback set-start-with-windows(bool);
     callback set-tray-meter(bool);
+    callback set-tray-single-click(bool);
+    callback set-tray-flyout(bool);
+    callback set-flyout-dismiss-on-blur(bool);
     callback set-hotkey(string);
     callback set-click-through-hotkey(string);
 
@@ -1298,6 +1331,175 @@ component LivePanel inherits Panel {
                 text: "Temporarily raise the HUD strip to 100% opacity while the pointer is over it.";
             }
         }
+        Rule { }
+        VerticalLayout {
+            spacing: 7px;
+            Label {
+                text: "COMPACT CARDS";
+            }
+            HorizontalLayout {
+                alignment: start;
+                spacing: 12px;
+                Toggle {
+                    label: "Platform";
+                    on: Form.show-platform;
+                    toggled => {
+                        Form.set-show-platform(!Form.show-platform);
+                    }
+                }
+                Toggle {
+                    label: "CPU";
+                    on: Form.show-cpu;
+                    toggled => {
+                        Form.set-show-cpu(!Form.show-cpu);
+                    }
+                }
+                Toggle {
+                    label: "GPU";
+                    on: Form.show-gpu;
+                    toggled => {
+                        Form.set-show-gpu(!Form.show-gpu);
+                    }
+                }
+            }
+            HorizontalLayout {
+                alignment: start;
+                spacing: 12px;
+                Toggle {
+                    label: "Memory";
+                    on: Form.show-memory;
+                    toggled => {
+                        Form.set-show-memory(!Form.show-memory);
+                    }
+                }
+                Toggle {
+                    label: "Disks";
+                    on: Form.show-disks;
+                    toggled => {
+                        Form.set-show-disks(!Form.show-disks);
+                    }
+                }
+                Toggle {
+                    label: "Network";
+                    on: Form.show-network;
+                    toggled => {
+                        Form.set-show-network(!Form.show-network);
+                    }
+                }
+            }
+            HorizontalLayout {
+                alignment: start;
+                spacing: 12px;
+                Toggle {
+                    label: "Battery";
+                    on: Form.show-battery;
+                    toggled => {
+                        Form.set-show-battery(!Form.show-battery);
+                    }
+                }
+                Toggle {
+                    label: "Services";
+                    on: Form.show-services;
+                    toggled => {
+                        Form.set-show-services(!Form.show-services);
+                    }
+                }
+                Toggle {
+                    label: "Processes";
+                    on: Form.show-processes;
+                    toggled => {
+                        Form.set-show-processes(!Form.show-processes);
+                    }
+                }
+            }
+            HorizontalLayout {
+                alignment: start;
+                Toggle {
+                    label: "Collapse extra drives";
+                    on: Form.collapse-secondary-disks;
+                    enabled: Form.show-disks;
+                    toggled => {
+                        Form.set-collapse-secondary-disks(!Form.collapse-secondary-disks);
+                    }
+                }
+            }
+            Help {
+                text: "Group secondary drives into an expandable summary row beneath the primary disk.";
+            }
+            HorizontalLayout {
+                alignment: start;
+                Toggle {
+                    label: "Auto-fit window height";
+                    on: Form.auto-fit-height;
+                    toggled => {
+                        Form.set-auto-fit-height(!Form.auto-fit-height);
+                    }
+                }
+            }
+            Help {
+                text: "Automatically resize the compact window whenever cards or drawers expand or collapse.";
+            }
+        }
+        Rule { }
+        VerticalLayout {
+            spacing: 5px;
+            Label {
+                text: "THEME";
+            }
+            HorizontalLayout {
+                alignment: start;
+                spacing: 4px;
+                for opt in [
+                    { label: "Dark", mode: ThemeMode.dark, glyph: Icons.moon },
+                    { label: "Light", mode: ThemeMode.light, glyph: Icons.sun },
+                    { label: "Auto", mode: ThemeMode.auto, glyph: Icons.circle-half-stroke },
+                ]: theme-pill := Rectangle {
+                    property <bool> active: Form.theme-mode == opt.mode;
+                    height: 22px;
+                    border-radius: 5px;
+                    background: self.active ? Theme.accent-muted
+                        : theme-area.has-hover ? Theme.hover : transparent;
+                    border-width: 1px;
+                    border-color: self.active ? Theme.accent.with-alpha(0.45) : Theme.border;
+                    accessible-role: button;
+                    accessible-label: opt.label + " theme";
+                    theme-area := TouchArea {
+                        enabled: !theme-pill.active;
+                        clicked => {
+                            Form.set-theme-mode(opt.mode);
+                        }
+                    }
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        spacing: 5px;
+                        VerticalLayout {
+                            alignment: center;
+                            Icon {
+                                glyph: opt.glyph;
+                                size: 9.5px;
+                                fill: theme-pill.active ? Theme.accent : Theme.muted;
+                            }
+                        }
+                        Text {
+                            text: opt.label;
+                            font-family: Type.mono;
+                            font-weight: 700;
+                            font-size: 9.5px;
+                            color: theme-pill.active ? Theme.accent : Theme.muted;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+            Help {
+                text: Form.theme-mode == ThemeMode.auto
+                    ? (Form.system-dark
+                        ? "Following Windows' colour mode (currently Dark) across Vigil windows."
+                        : "Following Windows' colour mode (currently Light) across Vigil windows.")
+                    : "Choose Dark, Light, or Auto to follow Windows' colour mode across Vigil windows.";
+            }
+        }
     }
 }
 
@@ -1389,6 +1591,54 @@ component DesktopPanel inherits Panel {
         }
         Help {
             text: "Replace the tray logo with a live CPU and memory bar icon.";
+        }
+    }
+    Rule { }
+    VerticalLayout {
+        spacing: 6px;
+        HorizontalLayout {
+            alignment: start;
+            Toggle {
+                label: "Single-click tray toggle";
+                on: Form.tray-single-click;
+                toggled => {
+                    Form.set-tray-single-click(!Form.tray-single-click);
+                }
+            }
+        }
+        Help {
+            text: "Toggle the Vigil window with a single left-click on the tray icon instead of double-clicking.";
+        }
+    }
+    Rule { }
+    VerticalLayout {
+        spacing: 6px;
+        HorizontalLayout {
+            alignment: start;
+            Toggle {
+                label: "Anchored tray flyout";
+                on: Form.tray-flyout;
+                toggled => {
+                    Form.set-tray-flyout(!Form.tray-flyout);
+                }
+            }
+        }
+        Help {
+            text: "Dock the compact window neatly above or beside the Windows notification area.";
+        }
+        HorizontalLayout {
+            alignment: start;
+            Toggle {
+                label: "Dismiss on focus loss";
+                on: Form.flyout-dismiss-on-blur;
+                enabled: Form.tray-flyout;
+                toggled => {
+                    Form.set-flyout-dismiss-on-blur(!Form.flyout-dismiss-on-blur);
+                }
+            }
+        }
+        Help {
+            text: "Hide the tray flyout when clicking elsewhere unless pinned on top.";
         }
     }
     Rule { }

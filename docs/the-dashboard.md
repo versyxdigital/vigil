@@ -343,7 +343,8 @@ active/resolved status badges, mute indicator, durations, and the top processes
 captured at onset.
 
 **Keyboard shortcuts** (ignored while typing in form inputs or while locked by
-`AuthGate`): `L` toggles live/static mode, `T` toggles dark/light theme, `I`
+`AuthGate`): `L` toggles live/static mode, `T` cycles Dark / Light / Auto
+theme, `I`
 toggles the Incidents drawer, `Space` pauses/resumes live chart scrolling, and
 `1`–`4` select the `30s`, `1m`, `5m` and `15m` chart timeframes.
 
@@ -491,11 +492,19 @@ included; an icon has to be added there to be drawn. Nothing converts
 use violet for controls and normal telemetry. [The branding guide](../web/BRANDING.md)
 describes the shared web and native palette.
 
-`theme.load()` applies the saved choice, or dark when there is none. The
-navbar's sun/moon switch calls `theme.toggle()`, which calls `set()` and
-then asks the window `theme:dark` or `theme:light` (a no-op in a
-browser). `theme.set()` tells no one; the window's `vigil:theme` event
-calls it, so the page and the native windows never echo each other.
+`theme.load()` applies the saved preference (`"dark"`, `"light"`, or
+`"auto"`), defaulting to dark when none is stored. In `"auto"` mode,
+standalone browsers resolve the active palette from
+`window.matchMedia("(prefers-color-scheme: dark)")` and subscribe to live
+change events; inside WebView2, `start_in_theme` and native `vigil:theme`
+broadcasts from `WM_SETTINGCHANGE` supply the authoritative Windows
+`AppsUseLightTheme` palette. The navbar's 3-stop segmented selector calls
+`theme.choose(mode)` directly, while the `T` keyboard shortcut calls
+`theme.toggle()` (`dark` → `light` → `auto` → `dark`); both call `set()`
+and then notify the window with `theme:dark`, `theme:light`, or
+`theme:auto` (a no-op in a browser). `theme.set(mode, activeOverride?)`
+tells no one; the window's `vigil:theme` event calls it, so the page and
+the native windows never echo each other.
 
 ## Native IPC
 
@@ -514,13 +523,13 @@ browser. The other side is [window.rs](../src/window.rs).
 | `resize:top`, `resize:top-left`, `resize:top-right` | The 4 px top edge and 10 px top corners, while not maximised | Starts a resize (`HTTOP`, `HTTOPLEFT`, `HTTOPRIGHT`) |
 | `settings` | The gear | Opens the native Settings window |
 | `updates` | The navbar update chip (when an unskipped release is available, downloading or ready) | Opens the native Settings window straight to About / Updates |
-| `theme:dark`, `theme:light` | The theme switch | The compact window and Settings follow; the choice is saved in `window.json` |
+| `theme:dark`, `theme:light`, `theme:auto` | The theme selector or `T` shortcut | The compact window and Settings follow; the mode is saved in `window.json`, and `theme:auto` reconciles the page with Windows' authoritative `AppsUseLightTheme` |
 
 | Window to page | When | The page |
 |---|---|---|
 | `vigil:window` event, `detail: { maximized }` | In answer to `state`, and whenever the window is resized, restored or maximised | Updates `maximized`: the caption icon and the resize edges |
-| `vigil:theme` event, `detail: "dark"` or `"light"` | The native compact window's moon is used | `App.vue` calls `theme.set()` |
-| Initialisation script `start_in_theme` | Before the page's scripts, once per window session (sessionStorage `vigil:themed`) | Writes `localStorage.theme` = the native windows' saved theme, so the page starts in it and a reload keeps a later choice |
+| `vigil:theme` event, `detail: { mode, active }` | The compact window or Settings changes theme mode, or Windows broadcasts a live `WM_SETTINGCHANGE` flip while in `Auto` mode | `App.vue` calls `theme.set(mode, active)` without posting back |
+| Initialisation script `start_in_theme` | Before the page's scripts, once per window session (sessionStorage `vigil:themed`) | Writes `localStorage.theme` = `{ theme, active }` from the native windows' saved mode and resolved Windows palette, so the page starts in it and a reload keeps a later choice |
 
 The window opens links that leave the page's origin in the default
 browser and denies new windows (a `target="_blank"` web link opens in the
@@ -616,7 +625,7 @@ answers for an earlier try; auth: status check, `AuthGate` sign-in without
 corrupting `loading.loaded`, `POST`/`DELETE /auth`, error handling; control:
 detect deduplication and retry on transient errors, save, errors, logs, and
 all updater actions + skipped-version suppression;
-theme: default, toggle, IPC, no echo; loading), `useCompactLayout`,
+theme: default, dark/light/auto cycle, matchMedia Auto listener, IPC, no echo; loading), `useCompactLayout`,
 `useProbes` (visibility pause/resume, 401 auth locking, unmount abort),
 `useEvents` (poll cadence, skew alignment, snooze state, auth pause), the
 utilities (`frame-loop` with fake timers, `csv-export` RFC 4180 serialisation,
