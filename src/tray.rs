@@ -1688,6 +1688,27 @@ fn open_vigil() {
     open_full();
 }
 
+/// Shows the compact dashboard with the alerts drawer expanded, used when
+/// clicking a Windows alert notification balloon.
+fn open_vigil_alerts() {
+    let feed = STATE.with_borrow(|s| s.as_ref().and_then(|s| s.feed.clone()));
+    let shown = match feed {
+        Some(feed) => compact::show_alerts(&feed),
+        None => Err("it has no readings to show".into()),
+    };
+    let Err(reason) = shown else {
+        return;
+    };
+    let first = STATE.with_borrow_mut(|s| {
+        s.as_mut()
+            .is_some_and(|s| !std::mem::replace(&mut s.warned_compact, true))
+    });
+    if first {
+        tracing::warn!("No compact window, so opening the full dashboard instead: {reason}");
+    }
+    open_full();
+}
+
 /// Toggles the compact/HUD window when the user presses the global shortcut.
 fn toggle_vigil() {
     let feed = STATE.with_borrow(|s| s.as_ref().and_then(|s| s.feed.clone()));
@@ -2013,7 +2034,7 @@ unsafe extern "system" fn window_proc(
                         if is_update {
                             open_updates(false);
                         } else {
-                            open_vigil();
+                            open_vigil_alerts();
                         }
                     }
                     _ => {}

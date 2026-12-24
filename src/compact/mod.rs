@@ -27,7 +27,7 @@ mod host;
 #[allow(unused_imports)]
 pub use host::{
     Feed, close, services_changed, set_hud_click_through, set_hud_items, set_live, show,
-    theme_changed, toggle,
+    show_alerts, theme_changed, toggle,
 };
 
 #[cfg(test)]

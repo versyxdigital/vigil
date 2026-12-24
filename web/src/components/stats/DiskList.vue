@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed } from "vue";
-import { usageBand, type UsageThresholds } from "@/utilities/usage";
+import { usageBand, type TempThresholds, type UsageThresholds } from "@/utilities/usage";
 import type { DiskUsageInformation } from "@/interfaces/SystemInformation";
 import { formatSize } from "@/utilities/format-size";
 import { mapDriveTemperatureColor } from "@/utilities/color-map";
@@ -8,6 +8,7 @@ import { mapDriveTemperatureColor } from "@/utilities/color-map";
 const props = defineProps<{
   disks: DiskUsageInformation[];
   thresholds?: UsageThresholds;
+  tempThresholds?: TempThresholds;
 }>();
 
 const rows = computed(() =>
@@ -46,7 +47,7 @@ const size = (gib: number) => formatSize(gib, "GiB", 1);
             <span
               v-if="typeof disk.temp === 'number' && Number.isFinite(disk.temp) && disk.temp > 0"
               class="disk-temp"
-              :style="{ color: mapDriveTemperatureColor(disk.temp) }"
+              :style="{ color: mapDriveTemperatureColor(disk.temp, tempThresholds) }"
               title="Drive temperature"
             >{{ disk.temp.toFixed(0) }} °C</span>
             <span

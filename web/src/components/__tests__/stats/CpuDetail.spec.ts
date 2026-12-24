@@ -1,5 +1,6 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { mount } from "@vue/test-utils";
+import * as colorMap from "@/utilities/color-map";
 import CpuDetail from "../../stats/CpuDetail.vue";
 
 describe("CpuDetail", () => {
@@ -75,5 +76,27 @@ describe("CpuDetail", () => {
     });
     expect(testSubject.text()).toContain("8C / 16T");
     expect(testSubject.html()).toContain('title="Source: HWiNFO"');
+  });
+
+  it("colours CPU temperature using configured tempThresholds", () => {
+    const spy = vi.spyOn(colorMap, "mapTemperatureColor");
+    mount(CpuDetail, {
+      props: { detail: { ...testProps.detail, temp: 62 } },
+      global: { stubs: { "font-awesome-icon": true } },
+    });
+    expect(spy).toHaveBeenLastCalledWith(62, "cpu", undefined);
+    expect(spy.mock.results.at(-1)?.value).toBe("var(--status-ok)");
+
+    const custom = { cpu: { warning: 60, critical: 75 } };
+    mount(CpuDetail, {
+      props: {
+        detail: { ...testProps.detail, temp: 62 },
+        tempThresholds: custom,
+      },
+      global: { stubs: { "font-awesome-icon": true } },
+    });
+    expect(spy).toHaveBeenLastCalledWith(62, "cpu", custom);
+    expect(spy.mock.results.at(-1)?.value).toBe("var(--status-warn)");
+    spy.mockRestore();
   });
 });

@@ -171,7 +171,7 @@ socket sets `live`, clears `failed` and puts the back-off back to 1 s.
 Every good frame goes to `liveUpdate`, which `$patch`es `realtime`, then
 explicitly resets optional fields (`gpu`, `gpus`, `processes`,
 `processes_by_cpu`, `processes_by_gpu`, `disks`, `network_interfaces`,
-`pressure`, `battery`, `cpu.per_core`) when omitted by `skip_serializing_if`
+`pressure`, `battery`, `cpu.per_core`, `temp_thresholds`) when omitted by `skip_serializing_if`
 (`staticUpdate` does the same for `data`). Then `liveUpdate` appends to
 `history` and `longHistory`.
 
@@ -188,8 +188,8 @@ one: it clears the static timer and any pending retry, closes the
 socket, drops the feed's `uptime` (so the Platform card shows
 `/system`'s, which static mode reads again every 30 s) and bumps
 `attempt`, so that an answer still on its way for the old mode is
-dropped. It is the page's own switch, not the live/static switch in
-Vigil's Settings window, which only drives the native compact window.
+dropped. It is the page's own switch, separate from the native compact window's
+title-bar Live/Pause toggle and Vigil's Settings window switch.
 
 **Leaving the page.** On `pagehide`, `App.vue` calls `system.stop()`, so
 the store asks nothing more of the collector. On a `pageshow` from the
@@ -371,9 +371,12 @@ is one column of `CompactCard` rows, "live" meaning the same as above:
 | Battery, when present | charge `%` with a bar, power state and remaining time (hidden on desktops) | — |
 | Services, Top processes | `CompactServices`, `CompactProcesses` | — |
 
-CPU/GPU temperatures are coloured by `mapTemperatureColor` (green, amber above
-50 °C, red above 70 °C), and drive temperatures by `mapDriveTemperatureColor`
-(green, amber above 45 °C, red above 60 °C).
+CPU, GPU and drive temperatures use the current snapshot's `temp_thresholds`
+(inclusive `>=`, via `mapTemperatureColor` and `mapDriveTemperatureColor`),
+taking green when normal, amber at warning and red at critical. Older payloads
+without `temp_thresholds` fall back to the defaults documented in
+[Configuration](../README.md#configuration) (CPU 75/90 °C, GPU 80/92 °C,
+drive 55/65 °C).
 
 Utilisation readings in both layouts use the current snapshot’s
 `usage_thresholds`. Normal values use violet meters, while warning and

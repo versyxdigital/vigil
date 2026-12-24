@@ -15,8 +15,9 @@ primitives, see [runtime-semantics.md](./runtime-semantics.md).
 ```
 Sampler                       (start/stop wrapper, owned by Supervisor in supervisor.rs)
 ├── period: watch::Sender<Duration>                  (the tick, watched by the running loop)
-├── usage_thresholds: watch::Sender<UsageThresholds> (current thresholds, stamped on each Snapshot)
-├── json: Arc<CachedJson>                            (three pre-serialized Bytes)
+├── usage_thresholds: watch::Sender<UsageThresholds> (current usage bands, stamped on each Snapshot)
+├── temp_thresholds: watch::Sender<TempThresholds>   (current temperature bands, stamped on each Snapshot)
+├── json: Arc<CachedJson>                            (three lazily serialised Bytes buffers)
 ├── readings: watch::Sender<Arc<Snapshot>>           (the newest Snapshot, for the compact window)
 ├── stop: Arc<Notify>
 └── handle: Option<JoinHandle<()>>                   (the tick task)
@@ -743,7 +744,8 @@ borrowed views constructed via inherent methods:
 - [`network_view()`](../src/snapshot.rs) → `/network` payload.
 
 The per-endpoint shapes come from the original Python collector and are
-kept for the clients written against it. Fields added since (`cpu.name`,
+kept for the clients written against it. Fields added since (`usage_thresholds`,
+`temp_thresholds`, `cpu.name`,
 `cpu.physical_cores`, `cpu.temp_source`, `cpu.per_core`, `gpu`, `gpus`,
 `gpu.power_watts`, `gpu.fan_rpm`, `mem.type`, `mem.manufacturer`,
 `mem.speed_mts`, `mem.slots_used`, `mem.slots_total`, `mem.swap_*`,

@@ -49,7 +49,8 @@ src/
 │                        maintenance snooze/mute, wake-from-sleep grace, swap/battery/PSI/
 │                        net-error/slow-probe/fast-fill-disk/probe-outage/TLS-expiry rules),
 │                        bounded 100-entry in-memory incident ring (GET /events), top-3
-│                        process capture at onset, desktop sink hook and async webhook dispatcher
+│                        process capture at onset, revision watch (subscribe_revision) for
+│                        compact window updates, desktop sink hook and async webhook dispatcher
 ├── config.rs            settings.json: load (first-run defaults, legacy directory migration,
 │                        BOM), peek_settings (a read that never writes), validate,
 │                        is_web_address, is_probe_address, parse_tcp_target, merged,
@@ -71,11 +72,11 @@ src/
 ├── tray.rs              Windows: the launcher hand-off, the single-instance mutex, the
 │                        `tray` thread (icon, opt-in 8-step meter icon, live tooltip,
 │                        alert badges, mute/resume & click-through HUD toggles, NIF_INFO
-│                        notifications, WM_POWERBROADCAST wake guard, update menu item &
-│                        balloon click-through, global hotkey, menu, message loop) that
-│                        opens and owns every window, and what each opener falls back to;
-│                        retries an icon the taskbar can't take; holds a sign-out until
-│                        Vigil stops
+│                        notifications, alert balloon click-through to compact Alerts drawer,
+│                        WM_POWERBROADCAST wake guard, update menu item & balloon
+│                        click-through, global hotkey, menu, message loop) that opens and
+│                        owns every window, and what each opener falls back to; retries an
+│                        icon the taskbar can't take; holds a sign-out until Vigil stops
 ├── frame.rs             Windows: what all the windows share (no title bar, remembered
 │                        place, always-on-top pin, HUD click-through transparency, mode
 │                        switching, track bounds, DPI changes, taskbar icons)
@@ -97,10 +98,11 @@ src/
 │                        mouse, keyboard, hit testing, Slint's clock)
 ├── compact/             the Vigil window: a compact dashboard
 │   ├── mod.rs           which parts build where; what the tray calls
-│   ├── view.rs          words the readings; keeps the sparklines' last 60 readings
+│   ├── view.rs          words the readings and alerts; keeps the sparklines' last 60 readings
 │   ├── spark.rs         the sparklines' curves and the tint under them
-│   ├── host.rs          Windows: the window, fed from the sampler (Feed); which
-│   │                    service links open (link_to_open)
+│   ├── host.rs          Windows: the window, fed from the sampler, updates and alerts (Feed);
+│   │                    title-bar Live/Pause freeze toggle (Space shortcut), Alerts drawer &
+│   │                    quick snooze (show_alerts), and which service links open (link_to_open)
 │   └── tests.rs         draws the window into a picture on every platform
 ├── settings/            the Settings window
 │   ├── mod.rs           which parts build where; what the tray calls
@@ -865,11 +867,23 @@ renderer, with no WebView2, no GPU and no windowing library.
   itself. A second watch forwarder relays `UpdateManager` changes
   (`WM_UPDATE`) to drive a slim top update banner (hidden in HUD mode and
   suppressed when a version is skipped) whose click opens Settings → About.
+  A third watch forwarder subscribes to `AlertEngine::subscribe_revision()`
+  and posts `WM_ALERTS`, driving a slim collapsible `AlertsPanel` banner
+  (severity-tinted for critical, warning, or muted snooze states; hidden in
+  HUD mode) and an expandable incident drawer (up to 6 incidents, active
+  first then newest resolved, showing peak vs threshold, duration, and
+  top-3 onset processes) with one-click **Mute 30m / 2h / Resume** buttons.
+  `WM_ALERTS` still refreshes while metrics are paused so active breaches
+  and snooze actions never appear frozen. Clicking a Windows sustained-alert
+  balloon (`NIN_BALLOONUSERCLICK`) invokes `compact::show_alerts`, which
+  opens or restores the compact window, exits HUD mode if active, and
+  expands the Alerts drawer.
   Service checks run on the runtime thread through the shared
   `Arc<ProbeRunner>` (15 s TTL single-flight cache, reading the settings file
   on the blocking pool), at once on opening and then every 30 seconds, and
   come back over a channel and `WM_SERVICES`. The layout's buttons post
-  `WM_ASKED` with an `Ask` (minimise, full dashboard, Settings, a link, the
+  `WM_ASKED` with an `Ask` (minimise, full dashboard, Settings, live/pause
+  toggle, Alerts drawer toggle, quick alert snooze/resume, a link, the
   theme) rather than acting at once, because a press arrives while Slint is
   handling the mouse. Only `http://` and `https://` service rows are
   clickable (rows for `tcp://` checks carry a `TCP` badge and ignore clicks);
@@ -949,9 +963,11 @@ renderer, with no WebView2, no GPU and no windowing library.
   from `Theme`. The mark is a set of flat violet faces. `spark.rs`
   paints the tint under each sparkline (scaling its vertical padding with
   `Charts.scale` so strokes and fills stay aligned on dense displays). The
-  compact window’s title bar uses the mark and controls, and the Settings
+  compact window’s title bar uses the mark and controls (including the
+  Live/Pause toggle pill), and the Settings
   title bar reads **Settings**. On `WM_SETCURSOR`, the compact window shows
-  the pointing hand over expandable CPU and Network cards, the update banner,
+  the pointing hand over the Alerts banner header and quick mute/resume
+  pills, expandable CPU and Network cards, the update banner,
   service links, the Services header, "View all", and enabled process sort
   headings. The expandable CPU per-core grid and per-interface network list
   skip model updates while collapsed (populating immediately from the cached
@@ -969,18 +985,26 @@ renderer, with no WebView2, no GPU and no windowing library.
   full dashboard's page (`window::set_theme`, a
   `vigil:theme` event) and Settings (`settings::theme_changed`). When the
   page's own switch is used, `compact::theme_changed` makes this window and
-  Settings follow, and saves it even while this window is closed. Whether
-  the window follows the readings live or is static is set from Settings'
-  Connections tab (`compact::set_live`, which catches up at once when
-  switched to live). That tab shows the current mode. Theme, live state,
+  Settings follow, and saves it even while this window is closed. The
+  compact title bar also exposes a clickable Live/Pause freeze toggle
+  (`Host.set-live` → `Ask::Live`, also toggled with `Space` while in compact
+  card mode): a green bolt icon when following readings live, switching to
+  an amber `PAUSED` pill (or compact amber pause icon below 390 logical px)
+  when paused. Pausing resets the 30-second `PAUSED_TIMER` so readings
+  freeze immediately without an instant stale refresh; resuming catches up
+  from the latest snapshot right away. Toggling live/pause from the compact
+  window notifies Settings (`settings::live_changed`), and toggling **Live
+  readings** on Settings' Connections tab updates the compact window
+  (`compact::set_live`), keeping both surfaces in sync. Theme, live state,
   always-on-top pin and HUD mode are kept in `window.json` (`light`,
   `paused`, `always_on_top`, `hud_mode`).
 - **Kept in step with the page.** `view.rs` words every figure as
   `web/src/components/compact/` does (units, uptime, the 800 ms "slow"
   threshold, the temperature colours), `spark.rs` draws `SparkLine.vue`'s
   curve (a port of d3's `curveMonotoneX`), and `common.slint`'s `Theme`
-  follows the web palette. Both use the utilisation thresholds supplied
-  in each snapshot to colour metric values and meters.
+  follows the web palette. Both use the utilisation (`usage_thresholds`) and
+  temperature (`temp_thresholds`) thresholds supplied in each snapshot
+  (inclusive `>=`) to colour metric values, temperatures and meters.
 - **Tests.** `tests.rs` draws the window headlessly on every platform and
   checks pixels (`VIGIL_PREVIEW_DIR` saves the pictures). On Windows,
   `host.rs` also has a test that opens the real window with made-up
@@ -1169,10 +1193,10 @@ count ticks, so they scale with the interval.
 
 `usage_thresholds`, `temp_thresholds` and `alerts` can be edited in
 Settings' **Alerts** tab, via partial updates on `PUT /control/settings`,
-or directly in `settings.json`. The sampler publishes `usage_thresholds` in
-the shared snapshot for dashboard and compact window colour bands, and
-passes all three directly to `AlertEngine` for sustained-breach detection
-without disturbing the sampler's tick rate or state.
+or directly in `settings.json`. The sampler publishes both `usage_thresholds`
+and `temp_thresholds` in the shared snapshot for dashboard, compact window
+and HUD colour bands, and passes all three directly to `AlertEngine` for
+sustained-breach detection without disturbing the sampler's tick rate or state.
 
 ### window.json
 

@@ -332,7 +332,9 @@ compact dashboard. Right-click it for a menu:
   own window isn't counted), the address, and any active alert count. When
   sustained alerts are active, the tray icon displays an amber or red corner
   badge, the status dot changes colour to match, and native Windows
-  notifications report breaches and recoveries (clicking one opens Vigil).
+  notifications report breaches and recoveries (clicking an alert
+  notification opens the Vigil compact window straight to its expanded
+  Alerts drawer, leaving HUD mode if active).
 - **Stop serving** closes the server to browsers and other devices while
   Vigil keeps monitoring and the window keeps working. **Start serving**
   opens it again. While it's stopped the dot is grey, the line reads
@@ -406,16 +408,23 @@ Vigil draws this window itself. There is no browser in it: the layout is
 written in [Slint](https://slint.dev) and painted on the processor, only
 when a reading changes, into an ordinary window. Minimised, it draws
 nothing. It has no separate title bar. Its top bar is the title bar: drag
-it to move the window. The pin button keeps the window always on top of other
-apps, and the compress button beside it collapses the stack into a slim 36 px
-horizontal **HUD strip** (live CPU, GPU, RAM, optional temperatures, network
-rates and disk I/O with independent remembered position, horizontal resizing,
-and optional click-through transparency). Under **Connections** in Settings,
-**Live readings** chooses between following each reading and updating every 30
-seconds, **HUD strip** toggles click-through mode and which optional readouts
-(temperatures, network, disk I/O) appear in the strip, and **Desktop & Tray**
-configures **Start with Windows**, the **Tray meter icon**, and the **Global
-hotkey**. The moon beside
+it to move the window. The bolt/pause pill in the bar (or pressing `Space`
+in card view) freezes or resumes live updates in place—useful when inspecting
+fast-moving process rankings or a sparkline spike—and stays in sync with
+**Live readings** under **Connections** in Settings. When sustained alerts
+are active or muted, a slim severity-tinted Alerts banner appears at the top
+of the card stack with one-click **Mute 30m / 2h / Resume** controls and
+expands into an incident drawer showing peak vs threshold, elapsed duration,
+and top-3 onset processes. The pin button keeps the window always on top of
+other apps, and the compress button beside it collapses the stack into a slim
+36 px horizontal **HUD strip** (live CPU, GPU, RAM, optional temperatures,
+network rates and disk I/O with independent remembered position, horizontal
+resizing, and optional click-through transparency). Under **Connections** in
+Settings, **Live readings** chooses between following each reading and
+updating every 30 seconds, **HUD strip** toggles click-through mode and which
+optional readouts (temperatures, network, disk I/O) appear in the strip, and
+**Desktop & Tray** configures **Start with Windows**, the **Tray meter icon**,
+and the **Global hotkey**. The moon beside
 the gear changes between the dark and light themes. Closing the window leaves
 Vigil running in the tray. It reopens where it was last closed, at the size and
 mode it was, in the theme it was.
@@ -616,7 +625,7 @@ If you set `RUST_LOG`, update any `vigil_collector` targets to `vigil`.
 | `max_ws_connections` | `20` | Cap on concurrent WebSocket clients of the server. The full dashboard's own window has a separate cap of 8 |
 | `ws_push_interval` | `1.0` | Seconds between readings, and between WebSocket frames |
 | `usage_thresholds` | CPU, memory and disk 80% / 95%, GPU 85% / 95% | `warning` and `critical` utilisation percentages for `cpu`, `gpu`, `memory` and `disk`. The disk thresholds apply to every partition |
-| `temp_thresholds` | CPU 75/90 °C, GPU 80/92 °C, drive 55/65 °C | `warning` and `critical` temperature thresholds in °C for `cpu`, `gpu` and `disk` (applied to drive temperature alerts) |
+| `temp_thresholds` | CPU 75/90 °C, GPU 80/92 °C, drive 55/65 °C | `warning` and `critical` temperature thresholds in °C for `cpu`, `gpu` and `disk` (applied to temperature badge colours across the web dashboard, compact window and HUD strip, as well as sustained temperature alerts) |
 | `alerts` | enabled, desktop on, sustain 10 s, cooldown 300 s, no webhook | Sustained-breach alerting: `enabled`, `desktop_notifications` (Windows tray balloons), `sustain_seconds` (`1..=3600`), `cooldown_seconds` (`0..=86400`), optional `webhook_url` (`http://` / `https://`), and `webhook_format` (`auto`, `generic`, `ntfy`, `discord`, `slack`) |
 | `probes` | `[ ... ]` | List of `{name, url}` entries checked by `/probes`. Targets accept `http://`, `https://` or `tcp://host:port` (including `tcp://[ipv6]:port`). The defaults check `https://edcs.app` and `https://api.edcs.app` |
 | `probe_timeout` | `5.0` | Timeout for each request or TCP dial a check sends, seconds. An HTTP check whose `HEAD` is answered with 405 sends a `GET` with its own timeout, so it can take up to twice this |
@@ -645,11 +654,12 @@ that value's error, even a save of something else, until the value is
 put right.
 
 The dashboard and compact window use violet for normal utilisation,
-amber for warning and red for critical. A reading reaches a band at its
-threshold. You can edit utilisation thresholds, temperature thresholds,
-and alert notification settings directly in the **Alerts** tab of Settings
-(applied live without restarting) or in `settings.json`. Utilisation pairs
-must satisfy `0 < warning < critical <= 100` and temperature pairs
+green for normal temperatures, amber for warning and red for critical.
+A reading reaches a band inclusively at its configured threshold. You can
+edit utilisation thresholds, temperature thresholds, and alert notification
+settings directly in the **Alerts** tab of Settings (applied live without
+restarting) or in `settings.json`. Utilisation pairs must satisfy
+`0 < warning < critical <= 100` and temperature pairs
 `0 < warning < critical <= 150`. Missing values take the defaults for that
 metric.
 
@@ -773,6 +783,7 @@ frames leave out `user` and `platform`, and carry `uptime` (the same string as
 | Field | Type | Description |
 |---|---|---|
 | `usage_thresholds` | object | The configured warning and critical utilisation percentages for `cpu`, `gpu`, `memory` and `disk` |
+| `temp_thresholds` | object | The configured warning and critical temperature thresholds in °C for `cpu`, `gpu` and `disk` |
 | `cpu.name` | string | Processor model, tidied: `"Intel Core i7-11700"` (`""` if it doesn't say) |
 | `cpu.usage` | number | CPU utilisation, % |
 | `cpu.temp` | number | CPU temperature, °C: the package sensor where Vigil finds one, else the best other reading it has (see [Platform notes](#platform-notes)). The integer `0` if there is none |

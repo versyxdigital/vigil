@@ -282,7 +282,7 @@ const COMPARE = "var(--accent-compare)";
         >
           ·
           <span
-            :style="{ color: mapTemperatureColor(now.cpu.temp) }"
+            :style="{ color: mapTemperatureColor(now.cpu.temp, 'cpu', system.tempThresholds) }"
             :title="now.cpu?.temp_source ? `Source: ${now.cpu.temp_source}` : undefined"
           >{{ now.cpu.temp.toFixed(0) }} °C</span>
         </template>
@@ -336,7 +336,7 @@ const COMPARE = "var(--accent-compare)";
           · {{ Math.round(gpu.fan_rpm) }} RPM
         </template><template v-if="gpu.temp > 0">
           ·
-          <span :style="{ color: mapTemperatureColor(gpu.temp) }">{{ gpu.temp.toFixed(0) }} °C</span>
+          <span :style="{ color: mapTemperatureColor(gpu.temp, 'gpu', system.tempThresholds) }">{{ gpu.temp.toFixed(0) }} °C</span>
         </template>
       </template>
       <template #spark>
@@ -380,7 +380,7 @@ const COMPARE = "var(--accent-compare)";
       title="Disk"
       :name="disk.name"
       :tag="disk.temp !== null ? `${disk.temp.toFixed(0)} °C` : undefined"
-      :tag-color="disk.temp !== null ? mapDriveTemperatureColor(disk.temp) : undefined"
+      :tag-color="disk.temp !== null ? mapDriveTemperatureColor(disk.temp, system.tempThresholds) : undefined"
       icon="fa-solid fa-hard-drive"
       :band="band('disk', disk.percent)"
       :value="percent(disk.percent, 1)"

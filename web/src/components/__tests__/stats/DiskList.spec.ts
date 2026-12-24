@@ -1,5 +1,6 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { mount } from "@vue/test-utils";
+import * as colorMap from "@/utilities/color-map";
 import DiskList from "../../stats/DiskList.vue";
 
 describe("DiskList", () => {
@@ -63,5 +64,33 @@ describe("DiskList", () => {
     expect(badge.exists()).toBe(true);
     expect(badge.text()).toBe("82% busy · 4.2 ms");
     expect(badge.classes()).toContain("io-warning");
+  });
+
+  it("colours drive temperatures using configured tempThresholds", () => {
+    const spy = vi.spyOn(colorMap, "mapDriveTemperatureColor");
+    const disk = {
+      device: "C:\\",
+      mountpoint: "C:\\",
+      fstype: "NTFS",
+      total: 500,
+      used: 200,
+      free: 300,
+      percent: 40,
+      temp: 50,
+    };
+    mount(DiskList, { props: { disks: [disk] } });
+    expect(spy).toHaveBeenLastCalledWith(50, undefined);
+    expect(spy.mock.results.at(-1)?.value).toBe("var(--status-ok)");
+
+    const custom = { disk: { warning: 48, critical: 55 } };
+    mount(DiskList, {
+      props: {
+        disks: [disk],
+        tempThresholds: custom,
+      },
+    });
+    expect(spy).toHaveBeenLastCalledWith(50, custom);
+    expect(spy.mock.results.at(-1)?.value).toBe("var(--status-warn)");
+    spy.mockRestore();
   });
 });

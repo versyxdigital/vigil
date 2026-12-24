@@ -350,19 +350,36 @@ fn draws_the_dashboard_at_its_usual_size() {
 fn the_caption_is_clear_between_the_mark_and_controls() {
     for width in [360, 420] {
         let mut shown = Shown::new(width, 580, 1.0, true);
-        let caption_until = shown.ui.get_caption_until();
-        assert!(caption_until > width as f32 - 260.0);
-        let caption = shown.frame.pixels[..33 * width as usize].to_vec();
-        for row in caption.chunks_exact(width as usize).take(32) {
+        let live_caption_until = shown.ui.get_caption_until();
+        assert_eq!(live_caption_until, width as f32 - 280.0);
+        let live_bar = shown.frame.pixels[..33 * width as usize].to_vec();
+        for row in live_bar.chunks_exact(width as usize).take(32) {
             assert!(
-                row[36..caption_until as usize]
+                row[36..live_caption_until as usize]
                     .iter()
                     .all(|pixel| pixel.rgb() == BAR)
             );
         }
+        // Pausing paints the amber Live/Pause pill in the bar while keeping
+        // the drag strip between the mark and ``caption_until`` clear.
         shown.ui.set_live(false);
         shown.paint();
-        assert_eq!(caption, shown.frame.pixels[..caption.len()]);
+        let paused_caption_until = shown.ui.get_caption_until();
+        let expected_paused = if width >= 390 {
+            width as f32 - 320.0
+        } else {
+            width as f32 - 280.0
+        };
+        assert_eq!(paused_caption_until, expected_paused);
+        let paused_bar = &shown.frame.pixels[..33 * width as usize];
+        assert_ne!(live_bar.as_slice(), paused_bar);
+        for row in paused_bar.chunks_exact(width as usize).take(32) {
+            assert!(
+                row[36..paused_caption_until as usize]
+                    .iter()
+                    .all(|pixel| pixel.rgb() == BAR)
+            );
+        }
     }
 }
 
@@ -1013,4 +1030,228 @@ fn expandable_cpu_cores_and_network_interfaces_render_and_persist() {
     shown.click(200.0, cpu_y);
     assert!(!shown.ui.get_cpu_cores_open());
     assert_eq!(*cpu_events.borrow(), vec![true, false]);
+}
+
+#[test]
+fn paused_title_bar_and_toggle_callback_work_at_narrow_and_default_widths() {
+    use crate::native::ui::Host;
+
+    let mut shown = Shown::new(420, 632, 1.0, true);
+    let toggled = Rc::new(RefCell::new(Vec::new()));
+    let ui_weak = shown.ui.as_weak();
+    shown.ui.global::<Host>().on_set_live({
+        let log = toggled.clone();
+        move |next| {
+            log.borrow_mut().push(next);
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_live(next);
+            }
+        }
+    });
+
+    // At 420 px while live, the 26 px Live/Pause pill sits at x = 140..166.
+    shown.click(153.0, 16.0);
+    assert!(!shown.ui.get_live());
+    assert_eq!(*toggled.borrow(), vec![false]);
+    shown.save("compact-paused-dark");
+    // The amber PAUSED pill paints amber ink inside x = 100..166.
+    let has_amber =
+        (100..166).any(|x| (6..26).any(|y| apart(shown.at(x as f32, y as f32), AMBER) < 55));
+    assert!(has_amber, "expected amber PAUSED pill in title bar");
+
+    // Clicking the widened PAUSED pill resumes live updates.
+    shown.click(133.0, 16.0);
+    assert!(shown.ui.get_live());
+    assert_eq!(*toggled.borrow(), vec![false, true]);
+
+    // Narrow 360 px paused preview stays icon-only without crowding the mark.
+    let mut narrow = Shown::new(360, 580, 1.0, true);
+    narrow.ui.set_live(false);
+    narrow.paint();
+    narrow.save("compact-paused-narrow");
+}
+
+#[test]
+fn alerts_banner_drawer_and_snooze_controls_render_and_respond() {
+    use crate::alerts::{AlertSeverity, EventsResponse, Incident, IncidentProcess};
+    use crate::native::ui::Host;
+
+    let now = 1_700_000_600_000u64;
+    let response = EventsResponse {
+        now_ms: now,
+        active_count: 1,
+        severity: "critical",
+        snoozed_until_ms: None,
+        events: vec![
+            Incident {
+                id: 2,
+                metric: "cpu_temp".into(),
+                target: String::new(),
+                severity: AlertSeverity::Critical,
+                active: true,
+                started_ms: now - 140_000,
+                resolved_ms: None,
+                peak: 93.4,
+                threshold: 90.0,
+                unit: "°C".into(),
+                message: "CPU temperature reached 93.4 °C (critical ≥ 90 °C)".into(),
+                top_processes: vec![
+                    IncidentProcess {
+                        pid: 101,
+                        name: "rustc".into(),
+                        value: 68.5,
+                        unit: "%",
+                    },
+                    IncidentProcess {
+                        pid: 102,
+                        name: "chrome".into(),
+                        value: 14.0,
+                        unit: "%",
+                    },
+                ],
+            },
+            Incident {
+                id: 1,
+                metric: "disk".into(),
+                target: "D:\\".into(),
+                severity: AlertSeverity::Warning,
+                active: false,
+                started_ms: now - 420_000,
+                resolved_ms: Some(now - 310_000),
+                peak: 86.0,
+                threshold: 80.0,
+                unit: "%".into(),
+                message: "Disk D:\\ reached 86.0% (warning ≥ 80%)".into(),
+                top_processes: Vec::new(),
+            },
+        ],
+    };
+
+    let mut shown = Shown::new(420, 740, 1.0, true);
+    let baseline = shown.frame.pixels.clone();
+    let snoozes = Rc::new(RefCell::new(Vec::new()));
+    let opens = Rc::new(RefCell::new(Vec::new()));
+    let host = shown.ui.global::<Host>();
+    host.on_snooze_alerts({
+        let log = snoozes.clone();
+        move |mins| log.borrow_mut().push(mins)
+    });
+    host.on_set_alerts_open({
+        let log = opens.clone();
+        move |open| log.borrow_mut().push(open)
+    });
+
+    // Showing an active alert renders the collapsed banner while skipping
+    // hidden row model allocations until the drawer is opened.
+    view::show_alerts(&shown.ui, &response);
+    shown.paint();
+    assert_ne!(baseline, shown.frame.pixels);
+    assert_eq!(shown.ui.get_alerts_active_count(), 1);
+    assert_eq!(shown.ui.get_alerts_severity(), 2);
+    assert_eq!(shown.ui.get_alerts().row_count(), 0);
+    shown.save("compact-alerts-collapsed");
+
+    // Clicking the collapsed banner's Mute 30m pill fires snooze(30) without expanding.
+    shown.click(358.0, 33.0 + 8.0 + 15.0);
+    assert_eq!(*snoozes.borrow(), vec![30]);
+    assert!(!shown.ui.get_alerts_open());
+
+    // Clicking the left side of the banner expands the incident drawer;
+    // refreshing populates the incident rows.
+    shown.click(140.0, 33.0 + 8.0 + 15.0);
+    assert!(shown.ui.get_alerts_open());
+    assert_eq!(*opens.borrow(), vec![true]);
+    view::show_alerts(&shown.ui, &response);
+    shown.paint();
+    assert_eq!(shown.ui.get_alerts().row_count(), 2);
+    shown.save("compact-alerts-dark");
+
+    // Light theme preview of the expanded alerts drawer.
+    shown.ui.global::<Theme>().set_dark(false);
+    shown.paint();
+    shown.save("compact-alerts-light");
+    shown.ui.global::<Theme>().set_dark(true);
+    shown.paint();
+
+    // Clicking the expanded drawer's 2h quick-mute button fires snooze(120).
+    shown.click(388.0, 33.0 + 8.0 + 32.0 + 13.0);
+    assert_eq!(*snoozes.borrow(), vec![30, 120]);
+    assert!(shown.ui.get_alerts_open());
+
+    // Single active incident (bottom-most row tinted) clips cleanly to the
+    // rounded bottom corners of AlertsPanel.
+    let single_active = EventsResponse {
+        events: vec![response.events[0].clone()],
+        ..response.clone()
+    };
+    view::show_alerts(&shown.ui, &single_active);
+    shown.paint();
+    assert_eq!(shown.ui.get_alerts().row_count(), 1);
+    shown.save("compact-alerts-single-active");
+
+    // Muted-only state (0 active alerts) stays visible with Resume action.
+    let muted = EventsResponse {
+        now_ms: now,
+        active_count: 0,
+        severity: "ok",
+        snoozed_until_ms: Some(now + 28 * 60_000),
+        events: vec![response.events[1].clone()],
+    };
+    shown.ui.set_alerts_open(false);
+    view::show_alerts(&shown.ui, &muted);
+    shown.paint();
+    assert!(shown.ui.get_alerts_muted());
+    assert_eq!(shown.ui.get_alerts().row_count(), 0);
+    assert_eq!(
+        shown.ui.get_alerts_summary().as_str(),
+        "Alerts muted · 28m left"
+    );
+    shown.save("compact-alerts-muted");
+
+    // Clicking the Resume pill fires snooze(0).
+    shown.click(360.0, 33.0 + 8.0 + 15.0);
+    assert_eq!(*snoozes.borrow(), vec![30, 120, 0]);
+}
+
+#[test]
+fn temperature_colours_follow_configured_temp_thresholds() {
+    use crate::native::ui::ReadingBand;
+
+    fn custom_temps(second: u32) -> Snapshot {
+        let mut s = snapshot(second);
+        s.cpu.temp = 62.0;
+        if let Some(gpu) = s.gpu.as_mut() {
+            gpu.temp = 74.0;
+        }
+        if let Some(disk) = s.disks.first_mut() {
+            disk.temp = Some(48.0);
+        }
+        s
+    }
+
+    // With defaults (CPU 75/90, GPU 80/92, Disk 55/65), 62 / 74 / 48 °C are all normal.
+    let mut shown = Shown::of(custom_temps, 420, 632, 1.0, true);
+    assert_eq!(shown.ui.get_cpu_temperature_band(), ReadingBand::Normal);
+    assert_eq!(shown.ui.get_gpu_temperature_band(), ReadingBand::Normal);
+    assert_eq!(
+        shown.ui.get_disks().row_data(0).unwrap().temp_band,
+        ReadingBand::Normal
+    );
+
+    // Lowering configured thresholds flips CPU -> Warning, GPU -> Critical, Disk -> Warning.
+    let mut lower = custom_temps(59);
+    lower.temp_thresholds.cpu.warning = 60.0;
+    lower.temp_thresholds.cpu.critical = 80.0;
+    lower.temp_thresholds.gpu.warning = 65.0;
+    lower.temp_thresholds.gpu.critical = 74.0;
+    lower.temp_thresholds.disk.warning = 48.0;
+    lower.temp_thresholds.disk.critical = 55.0;
+    view::show(&shown.ui, &lower);
+    shown.paint();
+    assert_eq!(shown.ui.get_cpu_temperature_band(), ReadingBand::Warning);
+    assert_eq!(shown.ui.get_gpu_temperature_band(), ReadingBand::Critical);
+    assert_eq!(
+        shown.ui.get_disks().row_data(0).unwrap().temp_band,
+        ReadingBand::Warning
+    );
 }

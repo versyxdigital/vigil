@@ -734,4 +734,31 @@ describe("System Store's connection", () => {
     expect(system.realtime.battery).toBeNull();
     expect(system.realtime.cpu.per_core).toEqual([]);
   });
+
+  it("tracks temp_thresholds across static and live snapshots", () => {
+    const system = useSystemStore();
+    const customStatic = {
+      cpu: { warning: 68, critical: 82 },
+      gpu: { warning: 74, critical: 88 },
+      disk: { warning: 48, critical: 58 },
+    };
+    const customLive = {
+      cpu: { warning: 72, critical: 86 },
+      gpu: { warning: 76, critical: 90 },
+      disk: { warning: 50, critical: 60 },
+    };
+
+    expect(system.tempThresholds).toBeUndefined();
+    system.staticUpdate({ ...staticMockData, temp_thresholds: customStatic });
+    expect(system.tempThresholds).toEqual(customStatic);
+
+    system.live = true;
+    system.liveUpdate({ ...staticMockData, temp_thresholds: customLive });
+    expect(system.tempThresholds).toEqual(customLive);
+
+    // Omitting temp_thresholds in a live frame falls back to the static snapshot.
+    system.liveUpdate(staticMockData);
+    expect(system.realtime.temp_thresholds).toBeUndefined();
+    expect(system.tempThresholds).toEqual(customStatic);
+  });
 });
