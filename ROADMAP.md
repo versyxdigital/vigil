@@ -2,7 +2,7 @@
 
 This document tracks prioritised features, compact desktop ergonomics, HUD strip
 upgrades, telemetry parity, and platform improvements for **Vigil** (current
-release: **v1.8.0**).
+release: **v1.9.0**).
 
 > **For contributors & AI coding agents:** Consult this roadmap before planning
 > or scoping new feature work, work through prioritised milestones in order
@@ -117,24 +117,24 @@ Vigil ships as one self-contained Rust binary organised across three surfaces:
 
 ---
 
-## 8. Deep Telemetry Parity & Interactive Sparklines *(In Progress on `develop`)*
+## 8. Deep Telemetry Parity & Interactive Sparklines *(Shipped in v1.9.0)*
 
-- `[~]` **Multi-GPU Switcher & Expandable Adapter Drawer**
+- `[x]` **Multi-GPU Switcher & Expandable Adapter Drawer** *(v1.9.0)*
   - **Target layers:** `collector-core`, `native-desktop`
   - **Scope:** Surfaced all readable adapters in `Snapshot.gpus` inside the compact GPU card via an inline `#N` active-adapter tag and expandable adapter drawer (persisted via `gpu_index` and `gpu_adapters_open` in `window.json`) showing per-adapter usage, VRAM, temperature, power draw, fan RPM, and meter, backed by internal `#[serde(skip)]` secondary-GPU rings in `HistoryStore` so clicking any adapter switches the headline GPU card, HUD GPU/VRAM readout, and GPU sparkline immediately.
-- `[~]` **Service Checks: TLS Expiry Badges, Uptime % & Manual Recheck**
+- `[x]` **Service Checks: TLS Expiry Badges, Uptime % & Manual Recheck** *(v1.9.0)*
   - **Target layers:** `collector-core`, `native-desktop`
   - **Scope:** Added HTTPS leaf certificate expiry warning pills (`TLS Nd` warning ≤ 14 d, critical ≤ 3 d, or `TLS expired`, auto-surfacing expiring rows even when collapsed) and rolling `uptime_percent` badges (`>= 99%` normal, `< 99%` amber, `< 90%` red) to compact Services rows, plus a manual **Recheck** button in the Services header (`Host.recheck-services`, icon-only below 384 px and disabled while checking) that invalidates the probe cache and runs a fresh sweep immediately.
-- `[~]` **Expandable Disk I/O, Memory Slots & CPU Sensor Source Details**
+- `[x]` **Expandable Disk I/O, Memory Slots & CPU Sensor Source Details** *(v1.9.0)*
   - **Target layers:** `collector-core`, `native-desktop`
   - **Scope:** Made Disk cards expandable on click (persisted via `disks_open` in `window.json`) to show split Read/Write throughput, IOPS, `avg_await_ms`, `queue_depth`, and uppercase filesystem badge; surfaced SMBIOS DIMM slot occupancy (`slots_used`/`slots_total`) and 80%/95% threshold-banded active swap utilisation on Memory; and displayed the active `cpu.temp_source` inside the expanded CPU drawer.
-- `[~]` **Interactive Sparklines (`1m` / `5m` / `15m`, Temps Mode & Hover Readouts)**
+- `[x]` **Interactive Sparklines (`1m` / `5m` / `15m`, Temps Mode & Hover Readouts)** *(v1.9.0)*
   - **Target layers:** `collector-core`, `native-desktop`
   - **Scope:** Upgraded compact sparklines to hydrate from the full 900-sample (15 m) `HistoryStore` with a slim `TrendBar` (`1m` / `5m` / `15m` spans via `spark_span` or keys `1`–`3`, conditional `Load` / `Temps` toggle via `spark_temps` or key `M` with per-card graceful fallback, and a `Sparklines ▸` chrome context submenu), min/max bucket decimation, native-DPI composited bitmap rendering (`Charts.render`), and undecimated hover inspection (`Charts.cursor` + `Charts.inspect`) showing a 1 px crosshair, curve dot(s), and pixel-snapped floating `avg · peak` readout pill.
 
 ---
 
-## 9. Personalisation, Tray Flyout & System Theme *(Planned)*
+## 9. Personalisation, Tray Flyout & System Theme *(Next Up)*
 
 - `[ ]` **Customisable Card Visibility & Auto-Fit Window Height**
   - **Target layers:** `collector-core`, `native-desktop`
