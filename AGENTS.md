@@ -95,3 +95,29 @@ Things worth knowing:
   Rust, or a vitest spec in the nearby `__tests__` folder in `web/`.
 - Update the docs in the same change as the behaviour they describe.
   Docs say what the code does now, and never cite line numbers.
+
+## Roadmap & Review Workflow
+
+- Track prioritised milestones in [ROADMAP.md](ROADMAP.md) using numbered
+  `## <n>.` sections and `[ ]` / `[~]` / `[x]` checkboxes (scaffold or audit
+  with `/init-roadmap`).
+- Plan and execute milestones with `/plan @ROADMAP.md <n>` (phased plan with
+  approval gate, per-phase read-only review/fix/re-review loops, and final
+  verification), provided by the `project-skills` plugin under
+  `.agents/plugins/project-skills/`.
+- Run standalone read-only reviews with `/review-changes`.
+- Draft release notes, version checklists, and `ROADMAP.md` release updates
+  with `/prepare-release` (paired with Vigil's automated release pipeline in
+  [vigil-release-workflow](.agents/skills/vigil-release-workflow/SKILL.md)).
+- Consult Vigil's layer and workflow skills under `.agents/skills/` when
+  planning, reviewing, verifying or releasing:
+  - `collector-core`: [vigil-collector-core](.agents/skills/vigil-collector-core/SKILL.md)
+  - `native-desktop`: [vigil-native-desktop](.agents/skills/vigil-native-desktop/SKILL.md)
+  - `web-dashboard`: [vigil-web-dashboard](.agents/skills/vigil-web-dashboard/SKILL.md)
+  - Verification: [vigil-verify-release](.agents/skills/vigil-verify-release/SKILL.md)
+  - Release pipeline: [vigil-release-workflow](.agents/skills/vigil-release-workflow/SKILL.md)
+- `project-skills` is attached as a Git submodule tracking the clean `dist`
+  branch (`git submodule add -b dist git@github.com:sentrychris/project-skills.git .agents/plugins/project-skills`).
+  Initialise it on a fresh clone with `git clone --recurse-submodules` (or
+  `git submodule update --init --recursive`), and pull upstream `dist` updates
+  with `git submodule update --remote .agents/plugins/project-skills`.
