@@ -55,9 +55,14 @@ The tasks on it:
   CPU/RAM/GPU summary at most every 2 seconds (or after 1 second when an 8-step
   meter bucket shifts) for the live hover tooltip and opt-in tray meter icon.
 - **The background probe monitor** — spawned in `main`; wakes every 30 s
-  and runs `probes::run` only when alerts are enabled and no dashboard or
-  compact window has polled `/probes` in the last 28 s, so headless hosts
-  and closed-window tray copies still detect outages and recoveries.
+  and runs `probes::run` only when at least one probe is configured
+  (`ProbeRunner::has_configured`), alerts and at least one probe alert rule
+  are enabled (`AlertRules::any_probe_enabled()` via
+  `AlertEngine::should_run_background_probes`), and no dashboard or compact
+  window has polled `/probes` in the last 28 s, so fresh installs with no
+  probes (or hosts with all three probe alert rules disabled) incur zero
+  background polling while configured headless hosts and closed-window tray
+  copies still detect outages and recoveries.
 - **The `systemd` watchdog task** (Linux only) — spawned in `main` only when
   both `NOTIFY_SOCKET` and `WATCHDOG_USEC` are present; ticks at half
   `WATCHDOG_USEC` and sends `WATCHDOG=1` only while `SamplerStats::is_healthy`
@@ -65,7 +70,9 @@ The tasks on it:
 - **Async alert webhook tasks** — bounded by an 8-permit `Semaphore` and
   spawned on demand by `AlertEngine` when an incident opens, escalates, or
   resolves and `alerts.webhook_url` is set; each sends a single HTTP POST
-  (redirects disabled, 10 s timeout) without blocking the sampler tick.
+  (redirects disabled, 10 s timeout, attaching the optional redacted
+  `Authorization` header when `alerts.webhook_authorization` is set) without
+  blocking the sampler tick.
 - **The startup update check and download tasks** — `main` spawns a one-shot
   task that sleeps 5 s and calls `UpdateManager::check(false)` (aborted on
   shutdown; zero CPU after completion). On-demand downloads run in a single
@@ -339,10 +346,12 @@ in use:
   the tray badge and tooltip via `TrayHandle::set_alert_state`.
 - **`ProbeRunner::revision_tx`** ([probes.rs](../src/server/probes.rs)) — a
   `watch::Sender<u64>` revision counter bumped (after dropping the cache
-  mutex) whenever a fresh probe sweep completes. On Windows, `compact::host`
+  mutex) whenever a fresh probe sweep completes, when `clear_empty()` clears
+  previously cached results, or when `reload_configured()` notifies after
+  updated probes are persisted to `settings.json`. On Windows, `compact::host`
   subscribes to it and posts `WM_PROBES_REV` so the HUD strip's auto-hiding
-  Degraded Service dot reacts immediately to background or `/probes` sweeps
-  without extra polling.
+  Degraded Service dot and the compact window's `SERVICES_TIMER` arming/
+  disarming react immediately without extra polling.
 - **`UpdateManager::changed`** ([updater.rs](../src/updater.rs)) — a
   `watch::Sender<u64>` revision counter bumped on every update phase,
   preference, or download progress change (every 64 KiB). On Windows,
@@ -446,10 +455,13 @@ None of these are held across an `.await`:
   incident ring) and `desktop_sink` (the optional Windows tray callback).
   Neither is held across `.await`; both recover from poison.
 - [`ProbeRunner`](../src/server/probes.rs) guards its `RunnerState`
-  (single-flight flag, 15 s TTL cached sweep, 60-sample per-probe outcome
-  history, and bounded 128-entry hourly/2-minute TLS expiry cache) in a
-  short-lived std mutex that is never held across `.await` and recovers from
-  poison.
+  (single-flight flag, monotonic `generation` epoch preventing superseded
+  in-flight sweeps from resurrecting deleted checks, 15 s TTL cached sweep,
+  60-sample per-probe outcome history, and bounded 128-entry hourly/2-minute
+  TLS expiry cache) in a short-lived std mutex that is never held across
+  `.await` and recovers from poison, alongside a `configured` `AtomicBool`
+  updated under the same lock so idle background timers skip disk peeks when
+  no probes are configured.
 - [log.rs](../src/log.rs) keeps the in-memory log (`BUFFER`) and the log
   file (`FILE`) in static mutexes, locked briefly per line by whichever
   thread logs. `FILE` also holds the `logging_enabled` switch

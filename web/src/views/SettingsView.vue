@@ -3,8 +3,16 @@ import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } 
 import { useControlStore } from "@/stores/control";
 import { useDocumentTitle } from "@/composables/useDocumentTitle";
 import SectionHeader from "@/components/SectionHeader.vue";
-import type { AlertSettings, Probe, Settings, TempThresholds } from "@/interfaces/Control";
+import type {
+  AlertRuleKey,
+  AlertRules,
+  AlertSettings,
+  Probe,
+  Settings,
+  TempThresholds,
+} from "@/interfaces/Control";
 import type { UsageMetric, WarningThresholds } from "@/utilities/usage";
+import { normaliseExpectedStatus, validateExpectedStatus } from "@/utilities/probe-status";
 
 useDocumentTitle("Settings");
 
@@ -36,13 +44,88 @@ const DEFAULT_TEMP_THRESHOLDS: TempThresholds = {
   gpu: { warning: 80, critical: 92 },
   disk: { warning: 55, critical: 65 },
 };
-const DEFAULT_ALERTS: AlertSettings = {
+const DEFAULT_ALERT_RULES: AlertRules = {
+  cpu: true,
+  cpu_temp: true,
+  gpu: true,
+  gpu_temp: true,
+  memory: true,
+  swap: true,
+  disk: true,
+  disk_temp: true,
+  disk_growth: true,
+  battery: true,
+  pressure: true,
+  net_errors: true,
+  probe: true,
+  probe_slow: true,
+  probe_tls: true,
+};
+
+const ALERT_RULE_GROUPS: ReadonlyArray<{
+  title: string;
+  rules: ReadonlyArray<{ key: AlertRuleKey; label: string }>;
+}> = [
+  {
+    title: "Utilisation",
+    rules: [
+      { key: "cpu", label: "CPU usage" },
+      { key: "gpu", label: "GPU usage" },
+      { key: "memory", label: "Memory" },
+      { key: "disk", label: "Disk space" },
+    ],
+  },
+  {
+    title: "Temperatures",
+    rules: [
+      { key: "cpu_temp", label: "CPU temp" },
+      { key: "gpu_temp", label: "GPU temp" },
+      { key: "disk_temp", label: "Drive temp" },
+    ],
+  },
+  {
+    title: "System & network",
+    rules: [
+      { key: "swap", label: "Swap usage" },
+      { key: "battery", label: "Low battery" },
+      { key: "pressure", label: "Stall pressure" },
+      { key: "net_errors", label: "Net errors" },
+      { key: "disk_growth", label: "Disk growth" },
+    ],
+  },
+  {
+    title: "Service checks",
+    rules: [
+      { key: "probe", label: "Outages" },
+      { key: "probe_slow", label: "Slow checks" },
+      { key: "probe_tls", label: "TLS expiry" },
+    ],
+  },
+];
+
+const ALERT_RULE_KEYS = Object.keys(DEFAULT_ALERT_RULES) as AlertRuleKey[];
+const MAX_WEBHOOK_AUTH_LEN = 1024;
+
+interface AlertsFormState {
+  enabled: boolean;
+  desktop_notifications: boolean;
+  sustain_seconds: number;
+  cooldown_seconds: number;
+  webhook_url: string;
+  webhook_format: string;
+  webhook_authorization: string;
+  rules: AlertRules;
+}
+
+const DEFAULT_ALERTS: AlertsFormState = {
   enabled: true,
   desktop_notifications: true,
   sustain_seconds: 10,
   cooldown_seconds: 300,
   webhook_url: "",
   webhook_format: "auto",
+  webhook_authorization: "",
+  rules: { ...DEFAULT_ALERT_RULES },
 };
 
 type Section =
@@ -331,11 +414,41 @@ function openLogs() {
 
 /* ---------- Service checks ---------- */
 
-type ProbeRow = Probe & { id: number };
+type ProbeRow = {
+  id: number;
+  name: string;
+  url: string;
+  expected_status: string;
+};
 let nextProbeId = 1;
-const probeRow = (probe: Probe): ProbeRow => ({ ...probe, id: nextProbeId++ });
+const probeRow = (probe: Probe): ProbeRow => ({
+  name: probe.name,
+  url: probe.url,
+  expected_status: probe.expected_status ?? "",
+  id: nextProbeId++,
+});
 
 const checksForm = reactive({ probes: <ProbeRow[]>[], timeout: 5 });
+
+function isTcpProbe(url: string): boolean {
+  return /^tcp:\/\//i.test(url.trim());
+}
+
+function normalisedProbe(probe: Pick<Probe, "name" | "url" | "expected_status">): Probe {
+  const out: Probe = { name: probe.name.trim(), url: probe.url.trim() };
+  const expected = normaliseExpectedStatus(probe.expected_status);
+  if (expected) out.expected_status = expected;
+  return out;
+}
+
+function expectedStatusProblem(probe: ProbeRow): string {
+  const expected = normaliseExpectedStatus(probe.expected_status);
+  if (!expected) return "";
+  if (isTcpProbe(probe.url)) {
+    return "Expected status codes only apply to http:// and https:// checks.";
+  }
+  return validateExpectedStatus(expected);
+}
 
 function fillChecksForm() {
   if (!control.settings) return;
@@ -347,8 +460,9 @@ const checksChanges = computed<Partial<Settings>>(() => {
   const changes: Partial<Settings> = {};
   const saved = control.settings;
   if (!saved) return changes;
-  const probes = checksForm.probes.map((p) => ({ name: p.name.trim(), url: p.url.trim() }));
-  if (JSON.stringify(probes) !== JSON.stringify(saved.probes)) changes.probes = probes;
+  const probes = checksForm.probes.map(normalisedProbe);
+  const savedProbes = saved.probes.map(normalisedProbe);
+  if (JSON.stringify(probes) !== JSON.stringify(savedProbes)) changes.probes = probes;
   if (checksForm.timeout !== saved.probe_timeout) changes.probe_timeout = checksForm.timeout;
   return changes;
 });
@@ -374,6 +488,8 @@ const checksProblem = computed(() => {
     if (!probe.name.trim()) return "Every check needs a name.";
     if (!isProbeAddress(probe.url))
       return "Every address must start with http://, https:// or tcp://host:port.";
+    const expectedErr = expectedStatusProblem(probe);
+    if (expectedErr) return expectedErr;
   }
   if (!(checksForm.timeout >= 0.1 && checksForm.timeout <= 120))
     return "The timeout must be between 0.1 and 120 seconds.";
@@ -382,7 +498,7 @@ const checksProblem = computed(() => {
 const checksDirty = computed(() => Object.keys(checksChanges.value).length > 0);
 
 function addCheck() {
-  checksForm.probes.push(probeRow({ name: "", url: "https://" }));
+  checksForm.probes.push(probeRow({ name: "", url: "https://", expected_status: "" }));
 }
 
 function saveChecks() {
@@ -523,14 +639,47 @@ function saveThresholds() {
 
 /* ---------- Alerts ---------- */
 
-const alertsForm = reactive<AlertSettings>({ ...DEFAULT_ALERTS });
+const alertsForm = reactive<AlertsFormState>({
+  ...DEFAULT_ALERTS,
+  rules: { ...DEFAULT_ALERT_RULES },
+});
+const alertsWebhookAuthReveal = ref(false);
+const alertsRulesOpen = ref(false);
 
-function savedAlerts(): AlertSettings {
-  return { ...DEFAULT_ALERTS, ...(control.settings?.alerts ?? {}) };
+function trimSpaces(value: string): string {
+  return value.replace(/^ +| +$/g, "");
+}
+
+function savedAlerts(): AlertsFormState {
+  const raw = control.settings?.alerts;
+  return {
+    ...DEFAULT_ALERTS,
+    ...(raw ?? {}),
+    webhook_authorization: raw?.webhook_authorization ?? "",
+    rules: { ...DEFAULT_ALERT_RULES, ...(raw?.rules ?? {}) },
+  };
 }
 
 function fillAlertsForm() {
-  Object.assign(alertsForm, savedAlerts());
+  const saved = savedAlerts();
+  alertsForm.enabled = saved.enabled;
+  alertsForm.desktop_notifications = saved.desktop_notifications;
+  alertsForm.sustain_seconds = saved.sustain_seconds;
+  alertsForm.cooldown_seconds = saved.cooldown_seconds;
+  alertsForm.webhook_url = saved.webhook_url;
+  alertsForm.webhook_format = saved.webhook_format;
+  alertsForm.webhook_authorization = saved.webhook_authorization;
+  Object.assign(alertsForm.rules, saved.rules);
+}
+
+const enabledAlertRuleCount = computed(() =>
+  ALERT_RULE_KEYS.reduce((n, key) => n + (alertsForm.rules[key] ? 1 : 0), 0),
+);
+
+function enableAllAlertRules() {
+  for (const key of ALERT_RULE_KEYS) {
+    alertsForm.rules[key] = true;
+  }
 }
 
 const alertsChanges = computed<Partial<Settings>>(() => {
@@ -551,7 +700,35 @@ const alertsChanges = computed<Partial<Settings>>(() => {
   if (alertsForm.webhook_format !== saved.webhook_format) {
     diff.webhook_format = alertsForm.webhook_format;
   }
+  const auth = trimSpaces(alertsForm.webhook_authorization);
+  if (auth !== saved.webhook_authorization) {
+    diff.webhook_authorization = auth;
+  }
+  const rulesDiff: Partial<AlertRules> = {};
+  for (const key of ALERT_RULE_KEYS) {
+    if (alertsForm.rules[key] !== saved.rules[key]) {
+      rulesDiff[key] = alertsForm.rules[key];
+    }
+  }
+  if (Object.keys(rulesDiff).length > 0) {
+    diff.rules = rulesDiff;
+  }
   return Object.keys(diff).length > 0 ? { alerts: diff as AlertSettings } : {};
+});
+
+const alertsAuthProblem = computed(() => {
+  const auth = trimSpaces(alertsForm.webhook_authorization);
+  if (auth === "") return "";
+  if (auth.length > MAX_WEBHOOK_AUTH_LEN) {
+    return `The webhook authorisation header can't be longer than ${MAX_WEBHOOK_AUTH_LEN} characters.`;
+  }
+  for (let i = 0; i < auth.length; i++) {
+    const code = auth.charCodeAt(i);
+    if (code < 0x20 || code > 0x7e) {
+      return "The webhook authorisation header must use printable ASCII characters without line breaks.";
+    }
+  }
+  return "";
 });
 
 const alertsProblem = computed(() => {
@@ -572,6 +749,9 @@ const alertsProblem = computed(() => {
   const url = alertsForm.webhook_url.trim();
   if (url !== "" && !/^https?:\/\//i.test(url)) {
     return "The webhook address must start with http:// or https://.";
+  }
+  if (alertsAuthProblem.value) {
+    return alertsAuthProblem.value;
   }
   return "";
 });
@@ -628,6 +808,7 @@ async function sendTestAlert() {
       desktop_notifications: alertsForm.desktop_notifications,
       webhook_url: alertsForm.webhook_url.trim(),
       webhook_format: alertsForm.webhook_format,
+      webhook_authorization: trimSpaces(alertsForm.webhook_authorization),
     });
     if (!unmounted) say("alerts", "ok", message);
   } catch (error) {
@@ -1737,6 +1918,107 @@ watch(
                     </select>
                   </div>
 
+                  <div class="s-field">
+                    <label class="s-label" for="alerts-webhook-auth">
+                      Webhook Authorization header
+                    </label>
+                    <div class="token-row">
+                      <input
+                        id="alerts-webhook-auth"
+                        v-model="alertsForm.webhook_authorization"
+                        :type="alertsWebhookAuthReveal ? 'text' : 'password'"
+                        class="s-input mono"
+                        :aria-invalid="!!alertsAuthProblem"
+                        placeholder="Bearer <token> (optional)"
+                        spellcheck="false"
+                        autocomplete="off"
+                      />
+                      <button
+                        type="button"
+                        class="s-btn s-btn-icon"
+                        :aria-label="
+                          alertsWebhookAuthReveal
+                            ? 'Hide authorisation header'
+                            : 'Show authorisation header'
+                        "
+                        :title="
+                          alertsWebhookAuthReveal
+                            ? 'Hide authorisation header'
+                            : 'Show authorisation header'
+                        "
+                        @click="alertsWebhookAuthReveal = !alertsWebhookAuthReveal"
+                      >
+                        <font-awesome-icon
+                          :icon="
+                            alertsWebhookAuthReveal ? 'fa-solid fa-eye-slash' : 'fa-solid fa-eye'
+                          "
+                        />
+                      </button>
+                    </div>
+                    <div class="field-help">
+                      Sent as the HTTP <code>Authorization</code> header on webhook requests (for
+                      example, private ntfy topics).
+                    </div>
+                  </div>
+
+                  <div class="rules-section">
+                    <div class="rules-header">
+                      <button
+                        type="button"
+                        class="rules-disclosure"
+                        :aria-expanded="alertsRulesOpen"
+                        :aria-controls="alertsRulesOpen ? 'alert-rules-grid' : undefined"
+                        @click="alertsRulesOpen = !alertsRulesOpen"
+                      >
+                        <font-awesome-icon
+                          :icon="
+                            alertsRulesOpen ? 'fa-solid fa-chevron-up' : 'fa-solid fa-chevron-down'
+                          "
+                        />
+                        <span class="rules-title">Alert rules</span>
+                        <span
+                          class="rules-count"
+                          :class="{ 'rules-count-filtered': enabledAlertRuleCount < ALERT_RULE_KEYS.length }"
+                        >
+                          {{ enabledAlertRuleCount }}/{{ ALERT_RULE_KEYS.length }} enabled
+                        </span>
+                      </button>
+                      <button
+                        v-if="enabledAlertRuleCount < ALERT_RULE_KEYS.length"
+                        type="button"
+                        class="s-btn s-btn-quiet s-btn-small"
+                        :disabled="busy.alerts"
+                        @click="enableAllAlertRules"
+                      >
+                        Enable all
+                      </button>
+                    </div>
+                    <div v-if="alertsRulesOpen" id="alert-rules-grid" class="rules-panel">
+                      <div
+                        v-for="group in ALERT_RULE_GROUPS"
+                        :key="group.title"
+                        class="rules-group"
+                      >
+                        <div class="eyebrow">{{ group.title }}</div>
+                        <div class="rules-grid">
+                          <label
+                            v-for="rule in group.rules"
+                            :key="rule.key"
+                            class="s-switch"
+                          >
+                            <input
+                              v-model="alertsForm.rules[rule.key]"
+                              type="checkbox"
+                              class="form-check-input"
+                              :disabled="busy.alerts"
+                            />
+                            <span>{{ rule.label }}</span>
+                          </label>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
                   <div class="s-actions">
                     <button
                       type="submit"
@@ -1839,38 +2121,65 @@ watch(
               <div class="panel-body">
                 <form class="s-form" novalidate @submit.prevent="!checksProblem && checksDirty && saveChecks()">
                   <div v-if="checksForm.probes.length === 0" class="field-help">
-                    No checks. The Services panel on the dashboard stays empty.
+                    No service checks configured yet. Add an <code>http://</code>,
+                    <code>https://</code> or <code>tcp://host:port</code> target below to monitor
+                    uptime, latency and TLS expiry.
                   </div>
                   <div
                     v-for="(probe, index) in checksForm.probes"
                     :key="probe.id"
                     class="check-row"
                   >
-                    <input
-                      v-model="probe.name"
-                      type="text"
-                      class="s-input check-name"
-                      placeholder="Name"
-                      :aria-label="`Name of check ${index + 1}`"
-                      maxlength="60"
-                    />
-                    <input
-                      v-model="probe.url"
-                      type="text"
-                      class="s-input mono check-url"
-                      placeholder="https://... or tcp://host:port"
-                      :aria-label="`Address of check ${index + 1}`"
-                      spellcheck="false"
-                    />
-                    <button
-                      type="button"
-                      class="s-btn s-btn-quiet s-btn-icon"
-                      :title="`Remove ${probe.name || 'this check'}`"
-                      :aria-label="`Remove ${probe.name || 'this check'}`"
-                      @click="checksForm.probes.splice(index, 1)"
-                    >
-                      <font-awesome-icon icon="fa-solid fa-xmark" />
-                    </button>
+                    <div class="check-row-main">
+                      <input
+                        v-model="probe.name"
+                        type="text"
+                        class="s-input check-name"
+                        placeholder="Name"
+                        :aria-label="`Name of check ${index + 1}`"
+                        maxlength="60"
+                      />
+                      <input
+                        v-model="probe.url"
+                        type="text"
+                        class="s-input mono check-url"
+                        placeholder="https://... or tcp://host:port"
+                        :aria-label="`Address of check ${index + 1}`"
+                        spellcheck="false"
+                      />
+                      <button
+                        type="button"
+                        class="s-btn s-btn-quiet s-btn-icon"
+                        :title="`Remove ${probe.name || 'this check'}`"
+                        :aria-label="`Remove ${probe.name || 'this check'}`"
+                        @click="checksForm.probes.splice(index, 1)"
+                      >
+                        <font-awesome-icon icon="fa-solid fa-xmark" />
+                      </button>
+                    </div>
+                    <div class="check-row-expect">
+                      <label class="check-expect-label" :for="`check-expected-${probe.id}`">
+                        Expected status
+                      </label>
+                      <input
+                        :id="`check-expected-${probe.id}`"
+                        v-model="probe.expected_status"
+                        type="text"
+                        class="s-input mono check-expected"
+                        :placeholder="isTcpProbe(probe.url) ? 'HTTP/HTTPS only' : '2xx–3xx'"
+                        :disabled="isTcpProbe(probe.url) && !normaliseExpectedStatus(probe.expected_status)"
+                        :aria-invalid="!!expectedStatusProblem(probe)"
+                        spellcheck="false"
+                        autocomplete="off"
+                      />
+                      <span class="check-expect-hint">
+                        {{
+                          isTcpProbe(probe.url)
+                            ? "TCP checks test socket connectivity."
+                            : "Optional HTTP codes, ranges or classes (e.g. 200, 204, 200-299, 2xx)."
+                        }}
+                      </span>
+                    </div>
                   </div>
                   <div class="check-footer">
                     <button
@@ -1919,7 +2228,7 @@ watch(
                     >
                       {{ notes.checks.text }}
                     </span>
-                    <span v-else-if="checksDirty && checksProblem" class="s-note s-note-error">
+                    <span v-else-if="checksProblem" class="s-note s-note-error">
                       {{ checksProblem }}
                     </span>
                   </div>
@@ -2638,12 +2947,109 @@ code {
   flex-wrap: wrap;
   gap: 0.9rem 1.25rem;
 }
+.rules-section {
+  border-top: 1px solid var(--s-rule);
+  padding-top: 0.65rem;
+}
+.rules-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+.rules-disclosure {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.2rem 0.35rem;
+  margin-left: -0.35rem;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--s-text);
+  font-size: var(--fs-caption);
+  cursor: pointer;
+}
+.rules-disclosure:hover {
+  background: var(--s-hover);
+}
+.rules-disclosure:focus-visible {
+  outline: 2px solid var(--s-accent);
+  outline-offset: 1px;
+}
+.rules-disclosure svg {
+  font-size: 0.65rem;
+  color: var(--s-muted);
+}
+.rules-title {
+  font-size: var(--fs-micro);
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--s-muted);
+}
+.rules-count {
+  font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: var(--fs-caption);
+  color: var(--s-muted);
+}
+.rules-count-filtered {
+  color: var(--s-accent);
+}
+.rules-panel {
+  margin-top: 0.55rem;
+  padding: 0.65rem 0.75rem;
+  border-radius: 7px;
+  border: 1px solid var(--s-border);
+  background: var(--s-input);
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+}
+.rules-group + .rules-group {
+  border-top: 1px solid var(--s-rule);
+  padding-top: 0.55rem;
+}
+.rules-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.4rem 0.8rem;
+}
 
 /* ---------- Service checks ---------- */
 .check-row {
   display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  padding: 0.55rem;
+  border-radius: 7px;
+  border: 1px solid var(--s-rule);
+}
+.check-row-main {
+  display: flex;
   align-items: center;
   gap: 0.4rem;
+}
+.check-row-expect {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+.check-expect-label {
+  margin: 0;
+  font-size: var(--fs-caption);
+  color: var(--s-muted);
+  white-space: nowrap;
+}
+.check-expected {
+  width: 9.5rem;
+  flex: 0 0 auto;
+}
+.check-expect-hint {
+  font-size: var(--fs-caption);
+  color: var(--s-muted);
+  min-width: 0;
 }
 .check-name { flex: 0 1 12rem; }
 .check-url { flex: 1 1 14rem; min-width: 0; }
@@ -2798,9 +3204,11 @@ code {
 }
 
 @media (max-width: 575.98px) {
-  .check-row { flex-wrap: wrap; }
+  .check-row-main { flex-wrap: wrap; }
   .check-name { flex: 1 1 100%; }
+  .check-expected { width: 100%; }
   .log-filter { width: 100%; }
   .toolbar-space { display: none; }
+  .rules-grid { grid-template-columns: 1fr; }
 }
 </style>

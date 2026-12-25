@@ -14,7 +14,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Semaphore, watch};
 
-use crate::config::{AlertSettings, TempThresholds, UsageThresholds, is_web_address};
+use crate::config::{
+    ALERT_RULE_KEYS, AlertSettings, MAX_WEBHOOK_AUTH_LEN, TempThresholds, UsageThresholds,
+    is_web_address, is_webhook_auth_valid,
+};
 use crate::metrics::round1;
 use crate::server::probes::ProbeResult;
 use crate::snapshot::{DiskInfo, Gpu, Snapshot};
@@ -192,12 +195,31 @@ pub struct AlertNotification {
 
 /// Optional overrides sent by Settings when clicking "Send test" before
 /// saving changes.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct TestAlertRequest {
     pub desktop_notifications: Option<bool>,
     pub webhook_url: Option<String>,
     pub webhook_format: Option<String>,
+    pub webhook_authorization: Option<String>,
+}
+
+impl std::fmt::Debug for TestAlertRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redact = |opt: &Option<String>| {
+            opt.as_deref()
+                .map(|s| if s.is_empty() { "" } else { "<redacted>" })
+        };
+        f.debug_struct("TestAlertRequest")
+            .field("desktop_notifications", &self.desktop_notifications)
+            .field("webhook_url", &redact(&self.webhook_url))
+            .field("webhook_format", &self.webhook_format)
+            .field(
+                "webhook_authorization",
+                &redact(&self.webhook_authorization),
+            )
+            .finish()
+    }
 }
 
 /// Distinguishes client validation failures (HTTP 400) from upstream webhook
@@ -436,13 +458,13 @@ impl AlertEngine {
     }
 
     /// Whether background probe alert checks should run now: alerts must be
-    /// enabled and no viewer or background task has checked probes within
-    /// ``stale_after``.
+    /// enabled, at least one probe alert rule must be enabled, and no viewer
+    /// or background task has checked probes within ``stale_after``.
     pub fn should_run_background_probes(&self, stale_after: Duration) -> bool {
         let now_mono = self.now_mono_ms();
         let stale_ms = stale_after.as_millis().min(u64::MAX as u128) as u64;
         let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        if !inner.config.alerts.enabled {
+        if !inner.config.alerts.enabled || !inner.config.alerts.rules.any_probe_enabled() {
             return false;
         }
         inner
@@ -450,13 +472,17 @@ impl AlertEngine {
             .is_none_or(|last| now_mono.saturating_sub(last) >= stale_ms)
     }
 
-    /// Updates thresholds and alert settings live. Disabling alerts resolves
-    /// currently active incidents immediately so the tray and dashboard clear.
+    /// Updates thresholds and alert settings live. Disabling alerts globally or
+    /// turning off individual rules resolves currently active incidents and
+    /// clears pending timers/baselines for those rules immediately so the tray
+    /// and dashboard stay in sync.
     pub fn configure(&self, usage: UsageThresholds, temp: TempThresholds, alerts: AlertSettings) {
         let now_ms = now_unix_ms();
         let (summary, revision) = {
             let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             let disabling = inner.config.alerts.enabled && !alerts.enabled;
+            let new_rules = alerts.rules;
+            let enabled_now = alerts.enabled;
             inner.config = AlertConfig {
                 usage,
                 temp,
@@ -464,6 +490,12 @@ impl AlertEngine {
             };
             if disabling {
                 inner.resolve_all(now_ms);
+            } else if enabled_now {
+                for metric in ALERT_RULE_KEYS {
+                    if !new_rules.is_enabled(metric) {
+                        inner.resolve_metric(metric, now_ms);
+                    }
+                }
             }
             (inner.summary(), inner.revision)
         };
@@ -510,31 +542,34 @@ impl AlertEngine {
             inner.wake_grace_until_mono_ms = None;
             let usage = inner.config.usage;
             let temp = inner.config.temp;
+            let enabled_rules = inner.config.alerts.rules;
             let mut notifications = Vec::new();
             let mut seen_keys = Vec::with_capacity(16);
 
             // CPU utilisation & temperature.
-            seen_keys.push(RuleKey {
-                metric: "cpu",
-                target: String::new(),
-            });
-            inner.eval_numeric(
-                RuleEval {
+            if enabled_rules.cpu {
+                seen_keys.push(RuleKey {
                     metric: "cpu",
-                    target: "",
-                    label: "CPU usage",
-                    value: snapshot.cpu.usage,
-                    warning: usage.cpu.warning,
-                    critical: usage.cpu.critical,
-                    hysteresis: UTIL_HYSTERESIS,
-                    unit: "%",
-                    wall_ms,
-                    mono_ms,
-                },
-                || top_cpu_processes(snapshot),
-                &mut notifications,
-            );
-            if snapshot.cpu.temp.is_finite() && snapshot.cpu.temp > 0.0 {
+                    target: String::new(),
+                });
+                inner.eval_numeric(
+                    RuleEval {
+                        metric: "cpu",
+                        target: "",
+                        label: "CPU usage",
+                        value: snapshot.cpu.usage,
+                        warning: usage.cpu.warning,
+                        critical: usage.cpu.critical,
+                        hysteresis: UTIL_HYSTERESIS,
+                        unit: "%",
+                        wall_ms,
+                        mono_ms,
+                    },
+                    || top_cpu_processes(snapshot),
+                    &mut notifications,
+                );
+            }
+            if enabled_rules.cpu_temp && snapshot.cpu.temp.is_finite() && snapshot.cpu.temp > 0.0 {
                 let cpu_temp = snapshot.cpu.temp;
                 seen_keys.push(RuleKey {
                     metric: "cpu_temp",
@@ -559,96 +594,105 @@ impl AlertEngine {
             }
 
             // GPU utilisation & temperature (single or multi-GPU).
-            let gpu_list: Vec<&Gpu> = if !snapshot.gpus.is_empty() {
-                snapshot.gpus.iter().collect()
-            } else {
-                snapshot.gpu.iter().collect()
-            };
-            let multi_gpu = gpu_list.len() > 1;
-            for (idx, gpu) in gpu_list.iter().enumerate() {
-                let target = if multi_gpu {
-                    let duplicate = gpu_list
-                        .iter()
-                        .filter(|other| other.name == gpu.name)
-                        .count()
-                        > 1;
-                    if duplicate {
-                        format!("{} #{}", gpu.name, idx + 1)
-                    } else {
-                        gpu.name.clone()
-                    }
+            if enabled_rules.gpu || enabled_rules.gpu_temp {
+                let gpu_list: Vec<&Gpu> = if !snapshot.gpus.is_empty() {
+                    snapshot.gpus.iter().collect()
                 } else {
-                    String::new()
+                    snapshot.gpu.iter().collect()
                 };
+                let multi_gpu = gpu_list.len() > 1;
+                for (idx, gpu) in gpu_list.iter().enumerate() {
+                    let target = if multi_gpu {
+                        let duplicate = gpu_list
+                            .iter()
+                            .filter(|other| other.name == gpu.name)
+                            .count()
+                            > 1;
+                        if duplicate {
+                            format!("{} #{}", gpu.name, idx + 1)
+                        } else {
+                            gpu.name.clone()
+                        }
+                    } else {
+                        String::new()
+                    };
+                    if enabled_rules.gpu {
+                        seen_keys.push(RuleKey {
+                            metric: "gpu",
+                            target: target.clone(),
+                        });
+                        inner.eval_numeric(
+                            RuleEval {
+                                metric: "gpu",
+                                target: &target,
+                                label: "GPU usage",
+                                value: gpu.usage,
+                                warning: usage.gpu.warning,
+                                critical: usage.gpu.critical,
+                                hysteresis: UTIL_HYSTERESIS,
+                                unit: "%",
+                                wall_ms,
+                                mono_ms,
+                            },
+                            || top_gpu_processes(snapshot),
+                            &mut notifications,
+                        );
+                    }
+                    if enabled_rules.gpu_temp && gpu.temp.is_finite() && gpu.temp > 0.0 {
+                        let gpu_temp = gpu.temp;
+                        seen_keys.push(RuleKey {
+                            metric: "gpu_temp",
+                            target: target.clone(),
+                        });
+                        inner.eval_numeric(
+                            RuleEval {
+                                metric: "gpu_temp",
+                                target: &target,
+                                label: "GPU temperature",
+                                value: gpu_temp,
+                                warning: temp.gpu.warning,
+                                critical: temp.gpu.critical,
+                                hysteresis: TEMP_HYSTERESIS,
+                                unit: "°C",
+                                wall_ms,
+                                mono_ms,
+                            },
+                            || top_gpu_processes(snapshot),
+                            &mut notifications,
+                        );
+                    }
+                }
+            }
+
+            // Memory utilisation.
+            if enabled_rules.memory {
                 seen_keys.push(RuleKey {
-                    metric: "gpu",
-                    target: target.clone(),
+                    metric: "memory",
+                    target: String::new(),
                 });
                 inner.eval_numeric(
                     RuleEval {
-                        metric: "gpu",
-                        target: &target,
-                        label: "GPU usage",
-                        value: gpu.usage,
-                        warning: usage.gpu.warning,
-                        critical: usage.gpu.critical,
+                        metric: "memory",
+                        target: "",
+                        label: "Memory usage",
+                        value: snapshot.mem.percent,
+                        warning: usage.memory.warning,
+                        critical: usage.memory.critical,
                         hysteresis: UTIL_HYSTERESIS,
                         unit: "%",
                         wall_ms,
                         mono_ms,
                     },
-                    || top_gpu_processes(snapshot),
+                    || top_mem_processes(snapshot),
                     &mut notifications,
                 );
-                if gpu.temp.is_finite() && gpu.temp > 0.0 {
-                    let gpu_temp = gpu.temp;
-                    seen_keys.push(RuleKey {
-                        metric: "gpu_temp",
-                        target: target.clone(),
-                    });
-                    inner.eval_numeric(
-                        RuleEval {
-                            metric: "gpu_temp",
-                            target: &target,
-                            label: "GPU temperature",
-                            value: gpu_temp,
-                            warning: temp.gpu.warning,
-                            critical: temp.gpu.critical,
-                            hysteresis: TEMP_HYSTERESIS,
-                            unit: "°C",
-                            wall_ms,
-                            mono_ms,
-                        },
-                        || top_gpu_processes(snapshot),
-                        &mut notifications,
-                    );
-                }
             }
 
-            // Memory utilisation.
-            seen_keys.push(RuleKey {
-                metric: "memory",
-                target: String::new(),
-            });
-            inner.eval_numeric(
-                RuleEval {
-                    metric: "memory",
-                    target: "",
-                    label: "Memory usage",
-                    value: snapshot.mem.percent,
-                    warning: usage.memory.warning,
-                    critical: usage.memory.critical,
-                    hysteresis: UTIL_HYSTERESIS,
-                    unit: "%",
-                    wall_ms,
-                    mono_ms,
-                },
-                || top_mem_processes(snapshot),
-                &mut notifications,
-            );
-
             // Swap thrashing (zero extra syscalls: already in ``Snapshot::mem``).
-            if snapshot.mem.swap_total.is_finite() && snapshot.mem.swap_total > 0.0 {
+            if enabled_rules.swap
+                && snapshot.mem.swap_total.is_finite()
+                && snapshot.mem.swap_total > 0.0
+            {
                 seen_keys.push(RuleKey {
                     metric: "swap",
                     target: String::new(),
@@ -673,7 +717,8 @@ impl AlertEngine {
 
             // Low battery while discharging on battery power (<= 20% warning,
             // <= 10% critical; recovers on AC or >= 25%).
-            if let Some(bat) = &snapshot.battery
+            if enabled_rules.battery
+                && let Some(bat) = &snapshot.battery
                 && bat.percent.is_finite()
             {
                 seen_keys.push(RuleKey {
@@ -684,7 +729,9 @@ impl AlertEngine {
             }
 
             // Linux PSI stall pressure (CPU some, Memory full, I/O full).
-            if let Some(psi) = &snapshot.pressure {
+            if enabled_rules.pressure
+                && let Some(psi) = &snapshot.pressure
+            {
                 let psi_rules: [(&str, &str, f64, bool); 3] = [
                     ("CPU", "CPU stall pressure", psi.cpu_some_avg10, true),
                     ("Memory", "Memory stall pressure", psi.mem_full_avg10, false),
@@ -725,55 +772,62 @@ impl AlertEngine {
 
             // Network drop / error bursts (delta rate per second so historical
             // counters since boot never trigger false alerts).
-            let mut seen_ifaces: HashSet<&str> = HashSet::new();
-            for iface in &snapshot.network_interfaces {
-                seen_ifaces.insert(iface.name.as_str());
-                let total = iface
-                    .dropin
-                    .saturating_add(iface.dropout)
-                    .saturating_add(iface.error_in)
-                    .saturating_add(iface.error_out);
-                let prev = inner
-                    .net_err_prev
-                    .insert(iface.name.clone(), (mono_ms, total));
-                if let Some((prev_mono, prev_total)) = prev
-                    && mono_ms > prev_mono
-                    && total >= prev_total
-                {
-                    let elapsed_s = (mono_ms - prev_mono) as f64 / 1000.0;
-                    let rate = (total - prev_total) as f64 / elapsed_s;
-                    seen_keys.push(RuleKey {
-                        metric: "net_errors",
-                        target: iface.name.clone(),
-                    });
-                    inner.eval_numeric(
-                        RuleEval {
+            if enabled_rules.net_errors {
+                let mut seen_ifaces: HashSet<&str> = HashSet::new();
+                for iface in &snapshot.network_interfaces {
+                    seen_ifaces.insert(iface.name.as_str());
+                    let total = iface
+                        .dropin
+                        .saturating_add(iface.dropout)
+                        .saturating_add(iface.error_in)
+                        .saturating_add(iface.error_out);
+                    let prev = inner
+                        .net_err_prev
+                        .insert(iface.name.clone(), (mono_ms, total));
+                    if let Some((prev_mono, prev_total)) = prev
+                        && mono_ms > prev_mono
+                        && total >= prev_total
+                    {
+                        let elapsed_s = (mono_ms - prev_mono) as f64 / 1000.0;
+                        let rate = (total - prev_total) as f64 / elapsed_s;
+                        seen_keys.push(RuleKey {
                             metric: "net_errors",
-                            target: &iface.name,
-                            label: "Network drops/errors",
-                            value: rate,
-                            warning: 5.0,
-                            critical: 25.0,
-                            hysteresis: 2.0,
-                            unit: "/s",
-                            wall_ms,
-                            mono_ms,
-                        },
-                        Vec::new,
-                        &mut notifications,
-                    );
+                            target: iface.name.clone(),
+                        });
+                        inner.eval_numeric(
+                            RuleEval {
+                                metric: "net_errors",
+                                target: &iface.name,
+                                label: "Network drops/errors",
+                                value: rate,
+                                warning: 5.0,
+                                critical: 25.0,
+                                hysteresis: 2.0,
+                                unit: "/s",
+                                wall_ms,
+                                mono_ms,
+                            },
+                            Vec::new,
+                            &mut notifications,
+                        );
+                    }
                 }
+                inner
+                    .net_err_prev
+                    .retain(|name, _| seen_ifaces.contains(name.as_str()));
+            } else {
+                inner.net_err_prev.clear();
             }
-            inner
-                .net_err_prev
-                .retain(|name, _| seen_ifaces.contains(name.as_str()));
 
             // Disk capacity, temperature & fast-fill projection per real
             // writable volume (filtering Linux loop/squashfs/iso9660/zero-size/
             // duplicate-device mounts).
             if snapshot.disks.is_empty() {
                 inner.disk_free_baseline.clear();
-                if snapshot.disk.total.is_finite() && snapshot.disk.total > 0.0 {
+                if enabled_rules.disk
+                    && snapshot.disk.total.is_finite()
+                    && snapshot.disk.total > 0.0
+                {
                     seen_keys.push(RuleKey {
                         metric: "disk",
                         target: "/".into(),
@@ -797,33 +851,41 @@ impl AlertEngine {
                 }
             } else {
                 let alertable = alertable_disks(&snapshot.disks);
-                let seen_mounts: HashSet<&str> =
-                    alertable.iter().map(|d| d.mountpoint.as_str()).collect();
-                inner
-                    .disk_free_baseline
-                    .retain(|m, _| seen_mounts.contains(m.as_str()));
+                if enabled_rules.disk_growth {
+                    let seen_mounts: HashSet<&str> =
+                        alertable.iter().map(|d| d.mountpoint.as_str()).collect();
+                    inner
+                        .disk_free_baseline
+                        .retain(|m, _| seen_mounts.contains(m.as_str()));
+                } else {
+                    inner.disk_free_baseline.clear();
+                }
                 for disk in alertable {
-                    seen_keys.push(RuleKey {
-                        metric: "disk",
-                        target: disk.mountpoint.clone(),
-                    });
-                    inner.eval_numeric(
-                        RuleEval {
+                    if enabled_rules.disk {
+                        seen_keys.push(RuleKey {
                             metric: "disk",
-                            target: &disk.mountpoint,
-                            label: "Disk usage",
-                            value: disk.percent,
-                            warning: usage.disk.warning,
-                            critical: usage.disk.critical,
-                            hysteresis: UTIL_HYSTERESIS,
-                            unit: "%",
-                            wall_ms,
-                            mono_ms,
-                        },
-                        Vec::new,
-                        &mut notifications,
-                    );
-                    if let Some(disk_temp) = disk.temp.filter(|t| t.is_finite() && *t > 0.0) {
+                            target: disk.mountpoint.clone(),
+                        });
+                        inner.eval_numeric(
+                            RuleEval {
+                                metric: "disk",
+                                target: &disk.mountpoint,
+                                label: "Disk usage",
+                                value: disk.percent,
+                                warning: usage.disk.warning,
+                                critical: usage.disk.critical,
+                                hysteresis: UTIL_HYSTERESIS,
+                                unit: "%",
+                                wall_ms,
+                                mono_ms,
+                            },
+                            Vec::new,
+                            &mut notifications,
+                        );
+                    }
+                    if enabled_rules.disk_temp
+                        && let Some(disk_temp) = disk.temp.filter(|t| t.is_finite() && *t > 0.0)
+                    {
                         seen_keys.push(RuleKey {
                             metric: "disk_temp",
                             target: disk.mountpoint.clone(),
@@ -845,11 +907,13 @@ impl AlertEngine {
                             &mut notifications,
                         );
                     }
-                    seen_keys.push(RuleKey {
-                        metric: "disk_growth",
-                        target: disk.mountpoint.clone(),
-                    });
-                    inner.eval_disk_growth(disk, wall_ms, mono_ms, &mut notifications);
+                    if enabled_rules.disk_growth {
+                        seen_keys.push(RuleKey {
+                            metric: "disk_growth",
+                            target: disk.mountpoint.clone(),
+                        });
+                        inner.eval_disk_growth(disk, wall_ms, mono_ms, &mut notifications);
+                    }
                 }
             }
 
@@ -886,6 +950,7 @@ impl AlertEngine {
                 return (Vec::new(), inner.config.alerts.clone());
             }
             let cooldown_ms = inner.config.alerts.cooldown_seconds.saturating_mul(1000);
+            let enabled_rules = inner.config.alerts.rules;
             let snoozed = inner.is_snoozed_at(mono_ms);
             let mut notifications = Vec::new();
             let mut seen_keys = Vec::with_capacity(probes.len() * 3);
@@ -895,206 +960,51 @@ impl AlertEngine {
                 // Key by (name, url) so duplicate probe labels never flap.
                 let probe_target = format!("{}\0{}", probe.name, probe.url);
                 seen_probe_targets.insert(probe_target.clone());
-                let key = RuleKey {
-                    metric: "probe",
-                    target: probe_target.clone(),
-                };
-                seen_keys.push(key.clone());
-
-                if !probe.ok {
-                    let detail = match (probe.status_code, probe.error.as_deref()) {
-                        (Some(code), _) => format!("HTTP {code}"),
-                        (None, Some(err)) if !err.is_empty() => truncate_detail(err, 96),
-                        _ => "unreachable".into(),
+                if enabled_rules.probe {
+                    let key = RuleKey {
+                        metric: "probe",
+                        target: probe_target.clone(),
                     };
-                    let message = format!("Service {} is down ({detail})", probe.name);
-                    let existing_id = inner.rules.get(&key).and_then(|r| r.active_incident_id);
-                    if let Some(id) = existing_id {
-                        if let Some(incident) = inner.find_incident_mut(id)
-                            && incident.message != message
-                        {
-                            incident.message = message;
-                            inner.mark_changed();
-                        }
-                    } else {
-                        let id = inner.next_id;
-                        inner.next_id = inner.next_id.wrapping_add(1).max(1);
-                        let incident = Incident {
-                            id,
-                            metric: "probe".into(),
-                            target: probe.name.clone(),
-                            severity: AlertSeverity::Critical,
-                            active: true,
-                            started_ms: wall_ms,
-                            resolved_ms: None,
-                            peak: probe.latency_ms as f64,
-                            threshold: 0.0,
-                            unit: String::new(),
-                            message: message.clone(),
-                            top_processes: Vec::new(),
-                        };
-                        let should_notify = {
-                            let rule = inner.rules.entry(key).or_default();
-                            let notify = !snoozed
-                                && rule
-                                    .last_notified_mono_ms
-                                    .is_none_or(|t| mono_ms.saturating_sub(t) >= cooldown_ms);
-                            rule.active_incident_id = Some(id);
-                            rule.active_severity = Some(AlertSeverity::Critical);
-                            rule.notified_active = notify;
-                            rule.last_subject = probe.name.clone();
-                            rule.last_display_target = probe.name.clone();
-                            if notify {
-                                rule.last_notified_mono_ms = Some(mono_ms);
-                            }
-                            notify
-                        };
-                        if should_notify {
-                            notifications.push(AlertNotification {
-                                kind: NotificationKind::Critical,
-                                title: format!("{} is down", probe.name),
-                                body: message,
-                                metric: "probe".into(),
-                                target: probe.name.clone(),
-                                value: probe.latency_ms as f64,
-                                threshold: 0.0,
-                                unit: String::new(),
-                                top_processes: Vec::new(),
-                                timestamp_ms: wall_ms,
-                            });
-                        }
-                        inner.push_incident(incident);
-                    }
-                } else if let Some(rule) = inner.rules.get_mut(&key)
-                    && let Some(id) = rule.active_incident_id.take()
-                {
-                    let was_notified = rule.notified_active;
-                    rule.active_severity = None;
-                    rule.notified_active = false;
-                    if let Some(incident) = inner.find_incident_mut(id) {
-                        incident.active = false;
-                        incident.resolved_ms = Some(wall_ms.max(incident.started_ms));
-                        inner.mark_changed();
-                    }
-                    if was_notified && !snoozed {
-                        notifications.push(AlertNotification {
-                            kind: NotificationKind::Resolved,
-                            title: format!("{} recovered", probe.name),
-                            body: format!(
-                                "Service {} is back online ({} ms)",
-                                probe.name, probe.latency_ms
-                            ),
-                            metric: "probe".into(),
-                            target: probe.name.clone(),
-                            value: probe.latency_ms as f64,
-                            threshold: 0.0,
-                            unit: "ms".into(),
-                            top_processes: Vec::new(),
-                            timestamp_ms: wall_ms,
-                        });
-                    }
-                }
+                    seen_keys.push(key.clone());
 
-                // HTTPS TLS leaf certificate expiry alerting (<= 14 d warning,
-                // <= 3 d critical; resolves once renewed past 14 days).
-                let tls_key = RuleKey {
-                    metric: "probe_tls",
-                    target: format!("{}\0{}", probe.name, probe.url),
-                };
-                if let Some(days) = probe.tls_expiry_days {
-                    seen_keys.push(tls_key.clone());
-                    let tls_sev = if days <= 3 {
-                        Some((AlertSeverity::Critical, 3.0))
-                    } else if days <= 14 {
-                        Some((AlertSeverity::Warning, 14.0))
-                    } else {
-                        None
-                    };
-                    if let Some((sev, threshold)) = tls_sev {
-                        let when = if days < 0 {
-                            format!("expired {} days ago", -days)
-                        } else if days == 0 {
-                            "expires today".into()
-                        } else if days == 1 {
-                            "expires in 1 day".into()
-                        } else {
-                            format!("expires in {days} days")
-                        };
-                        let message = format!("TLS certificate for {} {when}", probe.name);
-                        let existing = inner
-                            .rules
-                            .get(&tls_key)
-                            .and_then(|r| r.active_incident_id.zip(r.active_severity));
-                        if let Some((id, prev_sev)) = existing {
-                            if let Some(incident) = inner.find_incident_mut(id) {
-                                let new_peak = incident.peak.min(days as f64);
-                                let escalated = sev == AlertSeverity::Critical
-                                    && incident.severity != AlertSeverity::Critical;
-                                if incident.message != message
-                                    || (new_peak - incident.peak).abs() > f64::EPSILON
-                                    || escalated
-                                {
-                                    incident.message = message.clone();
-                                    incident.peak = new_peak;
-                                    if sev == AlertSeverity::Critical {
-                                        incident.severity = AlertSeverity::Critical;
-                                        incident.threshold = threshold;
-                                    }
-                                    inner.mark_changed();
-                                }
-                            }
-                            if sev == AlertSeverity::Critical && prev_sev == AlertSeverity::Warning
+                    if !probe.ok {
+                        let detail = format_offline_probe_detail(probe);
+                        let message = format!("Service {} is down ({detail})", probe.name);
+                        let existing_id = inner.rules.get(&key).and_then(|r| r.active_incident_id);
+                        if let Some(id) = existing_id {
+                            if let Some(incident) = inner.find_incident_mut(id)
+                                && incident.message != message
                             {
-                                let notify = !snoozed;
-                                if let Some(rule) = inner.rules.get_mut(&tls_key) {
-                                    rule.active_severity = Some(AlertSeverity::Critical);
-                                    if notify {
-                                        rule.notified_active = true;
-                                        rule.last_notified_mono_ms = Some(mono_ms);
-                                    }
-                                }
-                                if notify {
-                                    notifications.push(AlertNotification {
-                                        kind: NotificationKind::Critical,
-                                        title: format!("TLS certificate critical: {}", probe.name),
-                                        body: message,
-                                        metric: "probe_tls".into(),
-                                        target: probe.name.clone(),
-                                        value: days as f64,
-                                        threshold,
-                                        unit: "d".into(),
-                                        top_processes: Vec::new(),
-                                        timestamp_ms: wall_ms,
-                                    });
-                                }
+                                incident.message = message;
+                                inner.mark_changed();
                             }
                         } else {
                             let id = inner.next_id;
                             inner.next_id = inner.next_id.wrapping_add(1).max(1);
                             let incident = Incident {
                                 id,
-                                metric: "probe_tls".into(),
+                                metric: "probe".into(),
                                 target: probe.name.clone(),
-                                severity: sev,
+                                severity: AlertSeverity::Critical,
                                 active: true,
                                 started_ms: wall_ms,
                                 resolved_ms: None,
-                                peak: days as f64,
-                                threshold,
-                                unit: "d".into(),
+                                peak: probe.latency_ms as f64,
+                                threshold: 0.0,
+                                unit: String::new(),
                                 message: message.clone(),
                                 top_processes: Vec::new(),
                             };
                             let should_notify = {
-                                let rule = inner.rules.entry(tls_key).or_default();
+                                let rule = inner.rules.entry(key).or_default();
                                 let notify = !snoozed
                                     && rule
                                         .last_notified_mono_ms
                                         .is_none_or(|t| mono_ms.saturating_sub(t) >= cooldown_ms);
                                 rule.active_incident_id = Some(id);
-                                rule.active_severity = Some(sev);
+                                rule.active_severity = Some(AlertSeverity::Critical);
                                 rule.notified_active = notify;
-                                rule.last_subject = format!("TLS certificate for {}", probe.name);
+                                rule.last_subject = probe.name.clone();
                                 rule.last_display_target = probe.name.clone();
                                 if notify {
                                     rule.last_notified_mono_ms = Some(mono_ms);
@@ -1103,24 +1013,21 @@ impl AlertEngine {
                             };
                             if should_notify {
                                 notifications.push(AlertNotification {
-                                    kind: match sev {
-                                        AlertSeverity::Critical => NotificationKind::Critical,
-                                        AlertSeverity::Warning => NotificationKind::Warning,
-                                    },
-                                    title: format!("TLS certificate expiring: {}", probe.name),
+                                    kind: NotificationKind::Critical,
+                                    title: format!("{} is down", probe.name),
                                     body: message,
-                                    metric: "probe_tls".into(),
+                                    metric: "probe".into(),
                                     target: probe.name.clone(),
-                                    value: days as f64,
-                                    threshold,
-                                    unit: "d".into(),
+                                    value: probe.latency_ms as f64,
+                                    threshold: 0.0,
+                                    unit: String::new(),
                                     top_processes: Vec::new(),
                                     timestamp_ms: wall_ms,
                                 });
                             }
                             inner.push_incident(incident);
                         }
-                    } else if let Some(rule) = inner.rules.get_mut(&tls_key)
+                    } else if let Some(rule) = inner.rules.get_mut(&key)
                         && let Some(id) = rule.active_incident_id.take()
                     {
                         let was_notified = rule.notified_active;
@@ -1134,97 +1041,294 @@ impl AlertEngine {
                         if was_notified && !snoozed {
                             notifications.push(AlertNotification {
                                 kind: NotificationKind::Resolved,
-                                title: format!("TLS certificate renewed: {}", probe.name),
+                                title: format!("{} recovered", probe.name),
                                 body: format!(
-                                    "TLS certificate for {} is valid for {days} days",
-                                    probe.name
+                                    "Service {} is back online ({} ms)",
+                                    probe.name, probe.latency_ms
                                 ),
-                                metric: "probe_tls".into(),
+                                metric: "probe".into(),
                                 target: probe.name.clone(),
-                                value: days as f64,
-                                threshold: 14.0,
-                                unit: "d".into(),
+                                value: probe.latency_ms as f64,
+                                threshold: 0.0,
+                                unit: "ms".into(),
                                 top_processes: Vec::new(),
                                 timestamp_ms: wall_ms,
                             });
                         }
                     }
-                } else if !probe.ok && inner.rules.contains_key(&tls_key) {
-                    // Keep any existing TLS expiry alert open while the probe is
-                    // still configured and failing (e.g. expired cert or transient
-                    // outage), rather than falsely reporting "TLS certificate cleared".
-                    seen_keys.push(tls_key);
+                }
+
+                // HTTPS TLS leaf certificate expiry alerting (<= 14 d warning,
+                // <= 3 d critical; resolves once renewed past 14 days).
+                if enabled_rules.probe_tls {
+                    let tls_key = RuleKey {
+                        metric: "probe_tls",
+                        target: format!("{}\0{}", probe.name, probe.url),
+                    };
+                    if let Some(days) = probe.tls_expiry_days {
+                        seen_keys.push(tls_key.clone());
+                        let tls_sev = if days <= 3 {
+                            Some((AlertSeverity::Critical, 3.0))
+                        } else if days <= 14 {
+                            Some((AlertSeverity::Warning, 14.0))
+                        } else {
+                            None
+                        };
+                        if let Some((sev, threshold)) = tls_sev {
+                            let when = if days < 0 {
+                                format!("expired {} days ago", -days)
+                            } else if days == 0 {
+                                "expires today".into()
+                            } else if days == 1 {
+                                "expires in 1 day".into()
+                            } else {
+                                format!("expires in {days} days")
+                            };
+                            let message = format!("TLS certificate for {} {when}", probe.name);
+                            let existing = inner
+                                .rules
+                                .get(&tls_key)
+                                .and_then(|r| r.active_incident_id.zip(r.active_severity));
+                            if let Some((id, prev_sev)) = existing {
+                                if let Some(incident) = inner.find_incident_mut(id) {
+                                    let new_peak = incident.peak.min(days as f64);
+                                    let escalated = sev == AlertSeverity::Critical
+                                        && incident.severity != AlertSeverity::Critical;
+                                    if incident.message != message
+                                        || (new_peak - incident.peak).abs() > f64::EPSILON
+                                        || escalated
+                                    {
+                                        incident.message = message.clone();
+                                        incident.peak = new_peak;
+                                        if sev == AlertSeverity::Critical {
+                                            incident.severity = AlertSeverity::Critical;
+                                            incident.threshold = threshold;
+                                        }
+                                        inner.mark_changed();
+                                    }
+                                }
+                                if sev == AlertSeverity::Critical
+                                    && prev_sev == AlertSeverity::Warning
+                                {
+                                    let notify = !snoozed;
+                                    if let Some(rule) = inner.rules.get_mut(&tls_key) {
+                                        rule.active_severity = Some(AlertSeverity::Critical);
+                                        if notify {
+                                            rule.notified_active = true;
+                                            rule.last_notified_mono_ms = Some(mono_ms);
+                                        }
+                                    }
+                                    if notify {
+                                        notifications.push(AlertNotification {
+                                            kind: NotificationKind::Critical,
+                                            title: format!(
+                                                "TLS certificate critical: {}",
+                                                probe.name
+                                            ),
+                                            body: message,
+                                            metric: "probe_tls".into(),
+                                            target: probe.name.clone(),
+                                            value: days as f64,
+                                            threshold,
+                                            unit: "d".into(),
+                                            top_processes: Vec::new(),
+                                            timestamp_ms: wall_ms,
+                                        });
+                                    }
+                                }
+                            } else {
+                                let id = inner.next_id;
+                                inner.next_id = inner.next_id.wrapping_add(1).max(1);
+                                let incident = Incident {
+                                    id,
+                                    metric: "probe_tls".into(),
+                                    target: probe.name.clone(),
+                                    severity: sev,
+                                    active: true,
+                                    started_ms: wall_ms,
+                                    resolved_ms: None,
+                                    peak: days as f64,
+                                    threshold,
+                                    unit: "d".into(),
+                                    message: message.clone(),
+                                    top_processes: Vec::new(),
+                                };
+                                let should_notify = {
+                                    let rule = inner.rules.entry(tls_key).or_default();
+                                    let notify = !snoozed
+                                        && rule.last_notified_mono_ms.is_none_or(|t| {
+                                            mono_ms.saturating_sub(t) >= cooldown_ms
+                                        });
+                                    rule.active_incident_id = Some(id);
+                                    rule.active_severity = Some(sev);
+                                    rule.notified_active = notify;
+                                    rule.last_subject =
+                                        format!("TLS certificate for {}", probe.name);
+                                    rule.last_display_target = probe.name.clone();
+                                    if notify {
+                                        rule.last_notified_mono_ms = Some(mono_ms);
+                                    }
+                                    notify
+                                };
+                                if should_notify {
+                                    notifications.push(AlertNotification {
+                                        kind: match sev {
+                                            AlertSeverity::Critical => NotificationKind::Critical,
+                                            AlertSeverity::Warning => NotificationKind::Warning,
+                                        },
+                                        title: format!("TLS certificate expiring: {}", probe.name),
+                                        body: message,
+                                        metric: "probe_tls".into(),
+                                        target: probe.name.clone(),
+                                        value: days as f64,
+                                        threshold,
+                                        unit: "d".into(),
+                                        top_processes: Vec::new(),
+                                        timestamp_ms: wall_ms,
+                                    });
+                                }
+                                inner.push_incident(incident);
+                            }
+                        } else if let Some(rule) = inner.rules.get_mut(&tls_key)
+                            && let Some(id) = rule.active_incident_id.take()
+                        {
+                            let was_notified = rule.notified_active;
+                            rule.active_severity = None;
+                            rule.notified_active = false;
+                            if let Some(incident) = inner.find_incident_mut(id) {
+                                incident.active = false;
+                                incident.resolved_ms = Some(wall_ms.max(incident.started_ms));
+                                inner.mark_changed();
+                            }
+                            if was_notified && !snoozed {
+                                notifications.push(AlertNotification {
+                                    kind: NotificationKind::Resolved,
+                                    title: format!("TLS certificate renewed: {}", probe.name),
+                                    body: format!(
+                                        "TLS certificate for {} is valid for {days} days",
+                                        probe.name
+                                    ),
+                                    metric: "probe_tls".into(),
+                                    target: probe.name.clone(),
+                                    value: days as f64,
+                                    threshold: 14.0,
+                                    unit: "d".into(),
+                                    top_processes: Vec::new(),
+                                    timestamp_ms: wall_ms,
+                                });
+                            }
+                        }
+                    } else if !probe.ok && inner.rules.contains_key(&tls_key) {
+                        // Keep any existing TLS expiry alert open while the probe is
+                        // still configured and failing (e.g. expired cert or transient
+                        // outage), rather than falsely reporting "TLS certificate cleared".
+                        seen_keys.push(tls_key);
+                    }
                 }
 
                 // Sustained slow service probe warning (>= 800 ms for 2
                 // consecutive sweeps; clears when < 700 ms or offline).
-                let slow_key = RuleKey {
-                    metric: "probe_slow",
-                    target: probe_target.clone(),
-                };
-                seen_keys.push(slow_key.clone());
-                if probe.ok && probe.latency_ms >= SLOW_PROBE_MS {
-                    let streak = inner.slow_probe_streaks.entry(probe_target).or_insert(0);
-                    *streak = streak.saturating_add(1);
-                    if *streak >= SLOW_PROBE_CONSECUTIVE {
-                        let message =
-                            format!("Service {} is slow ({} ms)", probe.name, probe.latency_ms);
-                        let existing_id = inner
-                            .rules
-                            .get(&slow_key)
-                            .and_then(|r| r.active_incident_id);
-                        if let Some(id) = existing_id {
-                            if let Some(incident) = inner.find_incident_mut(id) {
-                                let next_peak = incident.peak.max(probe.latency_ms as f64);
-                                let next_msg = format!(
-                                    "Service {} is slow (peak {} ms)",
-                                    probe.name,
-                                    next_peak.round() as u64
-                                );
-                                if next_peak > incident.peak || incident.message != next_msg {
-                                    incident.peak = next_peak;
-                                    incident.message = next_msg;
-                                    inner.mark_changed();
+                if enabled_rules.probe_slow {
+                    let slow_key = RuleKey {
+                        metric: "probe_slow",
+                        target: probe_target.clone(),
+                    };
+                    seen_keys.push(slow_key.clone());
+                    if probe.ok && probe.latency_ms >= SLOW_PROBE_MS {
+                        let streak = inner.slow_probe_streaks.entry(probe_target).or_insert(0);
+                        *streak = streak.saturating_add(1);
+                        if *streak >= SLOW_PROBE_CONSECUTIVE {
+                            let message =
+                                format!("Service {} is slow ({} ms)", probe.name, probe.latency_ms);
+                            let existing_id = inner
+                                .rules
+                                .get(&slow_key)
+                                .and_then(|r| r.active_incident_id);
+                            if let Some(id) = existing_id {
+                                if let Some(incident) = inner.find_incident_mut(id) {
+                                    let next_peak = incident.peak.max(probe.latency_ms as f64);
+                                    let next_msg = format!(
+                                        "Service {} is slow (peak {} ms)",
+                                        probe.name,
+                                        next_peak.round() as u64
+                                    );
+                                    if next_peak > incident.peak || incident.message != next_msg {
+                                        incident.peak = next_peak;
+                                        incident.message = next_msg;
+                                        inner.mark_changed();
+                                    }
                                 }
+                            } else {
+                                let id = inner.next_id;
+                                inner.next_id = inner.next_id.wrapping_add(1).max(1);
+                                let incident = Incident {
+                                    id,
+                                    metric: "probe_slow".into(),
+                                    target: probe.name.clone(),
+                                    severity: AlertSeverity::Warning,
+                                    active: true,
+                                    started_ms: wall_ms,
+                                    resolved_ms: None,
+                                    peak: probe.latency_ms as f64,
+                                    threshold: SLOW_PROBE_MS as f64,
+                                    unit: "ms".into(),
+                                    message: message.clone(),
+                                    top_processes: Vec::new(),
+                                };
+                                let should_notify = {
+                                    let rule = inner.rules.entry(slow_key).or_default();
+                                    let notify = !snoozed
+                                        && rule.last_notified_mono_ms.is_none_or(|t| {
+                                            mono_ms.saturating_sub(t) >= cooldown_ms
+                                        });
+                                    rule.active_incident_id = Some(id);
+                                    rule.active_severity = Some(AlertSeverity::Warning);
+                                    rule.notified_active = notify;
+                                    rule.last_subject = format!("Slow service {}", probe.name);
+                                    rule.last_display_target = probe.name.clone();
+                                    if notify {
+                                        rule.last_notified_mono_ms = Some(mono_ms);
+                                    }
+                                    notify
+                                };
+                                if should_notify {
+                                    notifications.push(AlertNotification {
+                                        kind: NotificationKind::Warning,
+                                        title: format!("{} is slow", probe.name),
+                                        body: message,
+                                        metric: "probe_slow".into(),
+                                        target: probe.name.clone(),
+                                        value: probe.latency_ms as f64,
+                                        threshold: SLOW_PROBE_MS as f64,
+                                        unit: "ms".into(),
+                                        top_processes: Vec::new(),
+                                        timestamp_ms: wall_ms,
+                                    });
+                                }
+                                inner.push_incident(incident);
                             }
-                        } else {
-                            let id = inner.next_id;
-                            inner.next_id = inner.next_id.wrapping_add(1).max(1);
-                            let incident = Incident {
-                                id,
-                                metric: "probe_slow".into(),
-                                target: probe.name.clone(),
-                                severity: AlertSeverity::Warning,
-                                active: true,
-                                started_ms: wall_ms,
-                                resolved_ms: None,
-                                peak: probe.latency_ms as f64,
-                                threshold: SLOW_PROBE_MS as f64,
-                                unit: "ms".into(),
-                                message: message.clone(),
-                                top_processes: Vec::new(),
-                            };
-                            let should_notify = {
-                                let rule = inner.rules.entry(slow_key).or_default();
-                                let notify = !snoozed
-                                    && rule
-                                        .last_notified_mono_ms
-                                        .is_none_or(|t| mono_ms.saturating_sub(t) >= cooldown_ms);
-                                rule.active_incident_id = Some(id);
-                                rule.active_severity = Some(AlertSeverity::Warning);
-                                rule.notified_active = notify;
-                                rule.last_subject = format!("Slow service {}", probe.name);
-                                rule.last_display_target = probe.name.clone();
-                                if notify {
-                                    rule.last_notified_mono_ms = Some(mono_ms);
-                                }
-                                notify
-                            };
-                            if should_notify {
+                        }
+                    } else if !probe.ok || probe.latency_ms < SLOW_PROBE_RECOVER_MS {
+                        inner.slow_probe_streaks.remove(&probe_target);
+                        if let Some(rule) = inner.rules.get_mut(&slow_key)
+                            && let Some(id) = rule.active_incident_id.take()
+                        {
+                            let was_notified = rule.notified_active;
+                            rule.active_severity = None;
+                            rule.notified_active = false;
+                            if let Some(incident) = inner.find_incident_mut(id) {
+                                incident.active = false;
+                                incident.resolved_ms = Some(wall_ms.max(incident.started_ms));
+                                inner.mark_changed();
+                            }
+                            if was_notified && !snoozed && probe.ok {
                                 notifications.push(AlertNotification {
-                                    kind: NotificationKind::Warning,
-                                    title: format!("{} is slow", probe.name),
-                                    body: message,
+                                    kind: NotificationKind::Resolved,
+                                    title: format!("{} latency recovered", probe.name),
+                                    body: format!(
+                                        "Service {} responded in {} ms",
+                                        probe.name, probe.latency_ms
+                                    ),
                                     metric: "probe_slow".into(),
                                     target: probe.name.clone(),
                                     value: probe.latency_ms as f64,
@@ -1234,45 +1338,17 @@ impl AlertEngine {
                                     timestamp_ms: wall_ms,
                                 });
                             }
-                            inner.push_incident(incident);
-                        }
-                    }
-                } else if !probe.ok || probe.latency_ms < SLOW_PROBE_RECOVER_MS {
-                    inner.slow_probe_streaks.remove(&probe_target);
-                    if let Some(rule) = inner.rules.get_mut(&slow_key)
-                        && let Some(id) = rule.active_incident_id.take()
-                    {
-                        let was_notified = rule.notified_active;
-                        rule.active_severity = None;
-                        rule.notified_active = false;
-                        if let Some(incident) = inner.find_incident_mut(id) {
-                            incident.active = false;
-                            incident.resolved_ms = Some(wall_ms.max(incident.started_ms));
-                            inner.mark_changed();
-                        }
-                        if was_notified && !snoozed && probe.ok {
-                            notifications.push(AlertNotification {
-                                kind: NotificationKind::Resolved,
-                                title: format!("{} latency recovered", probe.name),
-                                body: format!(
-                                    "Service {} responded in {} ms",
-                                    probe.name, probe.latency_ms
-                                ),
-                                metric: "probe_slow".into(),
-                                target: probe.name.clone(),
-                                value: probe.latency_ms as f64,
-                                threshold: SLOW_PROBE_MS as f64,
-                                unit: "ms".into(),
-                                top_processes: Vec::new(),
-                                timestamp_ms: wall_ms,
-                            });
                         }
                     }
                 }
             }
-            inner
-                .slow_probe_streaks
-                .retain(|target, _| seen_probe_targets.contains(target));
+            if enabled_rules.probe_slow {
+                inner
+                    .slow_probe_streaks
+                    .retain(|target, _| seen_probe_targets.contains(target));
+            } else {
+                inner.slow_probe_streaks.clear();
+            }
 
             inner.handle_unseen(
                 |k| matches!(k.metric, "probe" | "probe_tls" | "probe_slow"),
@@ -1332,6 +1408,9 @@ impl AlertEngine {
         let webhook_url = settings.webhook_url.trim();
         let has_webhook = !webhook_url.is_empty() && is_web_address(webhook_url);
         let format = resolve_webhook_format(webhook_url, &settings.webhook_format);
+        let raw_auth = settings.webhook_authorization.trim_matches(' ');
+        let webhook_auth =
+            (!raw_auth.is_empty() && is_webhook_auth_valid(raw_auth)).then(|| raw_auth.to_string());
 
         for note in notifications {
             if let Some(sink) = &desktop {
@@ -1348,10 +1427,13 @@ impl AlertEngine {
                     continue;
                 };
                 let url = webhook_url.to_string();
+                let auth = webhook_auth.clone();
                 let host = self.hostname.clone();
                 handle.spawn(async move {
                     let _permit = permit;
-                    if let Err(err) = dispatch_webhook(&client, &url, format, &host, &note).await {
+                    if let Err(err) =
+                        dispatch_webhook(&client, &url, auth.as_deref(), format, &host, &note).await
+                    {
                         tracing::warn!("Alert webhook delivery failed: {err}");
                     }
                 });
@@ -1385,12 +1467,29 @@ impl AlertEngine {
                 }
                 settings.webhook_format = lower;
             }
+            if let Some(auth) = req.webhook_authorization {
+                settings.webhook_authorization = auth.trim_matches(' ').to_string();
+            }
         }
         let webhook_url = settings.webhook_url.trim();
         if !webhook_url.is_empty() && !is_web_address(webhook_url) {
             return Err(AlertTestError::Invalid(
                 "The webhook address must start with http:// or https://.".into(),
             ));
+        }
+        let webhook_auth = settings.webhook_authorization.trim_matches(' ');
+        if !webhook_auth.is_empty() {
+            if webhook_auth.len() > MAX_WEBHOOK_AUTH_LEN {
+                return Err(AlertTestError::Invalid(format!(
+                    "The webhook authorisation header can't be longer than {MAX_WEBHOOK_AUTH_LEN} characters."
+                )));
+            }
+            if !is_webhook_auth_valid(webhook_auth) {
+                return Err(AlertTestError::Invalid(
+                    "The webhook authorisation header must use printable ASCII characters without line breaks."
+                        .into(),
+                ));
+            }
         }
 
         let note = AlertNotification {
@@ -1425,7 +1524,8 @@ impl AlertEngine {
                 AlertTestError::Delivery("Couldn't build an HTTP client for webhooks.".into())
             })?;
             let format = resolve_webhook_format(webhook_url, &settings.webhook_format);
-            dispatch_webhook(&client, webhook_url, format, &self.hostname, &note)
+            let auth = (!webhook_auth.is_empty()).then_some(webhook_auth);
+            dispatch_webhook(&client, webhook_url, auth, format, &self.hostname, &note)
                 .await
                 .map_err(AlertTestError::Delivery)?;
             sent_webhook = true;
@@ -1565,6 +1665,32 @@ impl EngineInner {
             }
         }
         self.rules.clear();
+        self.net_err_prev.clear();
+        self.slow_probe_streaks.clear();
+        self.disk_free_baseline.clear();
+        if any {
+            self.mark_changed();
+        }
+    }
+
+    /// Resolves active incidents and clears pending state/baselines for a
+    /// single disabled rule without emitting a recovery notification.
+    fn resolve_metric(&mut self, metric: &str, wall_ms: u64) {
+        let mut any = false;
+        for incident in &mut self.ring {
+            if incident.active && incident.metric == metric {
+                incident.active = false;
+                incident.resolved_ms = Some(wall_ms.max(incident.started_ms));
+                any = true;
+            }
+        }
+        self.rules.retain(|k, _| k.metric != metric);
+        match metric {
+            "net_errors" => self.net_err_prev.clear(),
+            "probe_slow" => self.slow_probe_streaks.clear(),
+            "disk_growth" => self.disk_free_baseline.clear(),
+            _ => {}
+        }
         if any {
             self.mark_changed();
         }
@@ -2543,9 +2669,37 @@ fn build_webhook_payload(
     }
 }
 
+/// Formats an offline probe reason for incident messages and alerts, keeping
+/// real transport/redirect errors intact even when a status code is present.
+fn format_offline_probe_detail(probe: &ProbeResult) -> String {
+    let expected = probe.expected_status.as_deref().filter(|s| !s.is_empty());
+    let err = probe
+        .error
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let is_mismatch_marker = match (expected, err) {
+        (Some(exp), Some(e)) => e.strip_prefix("expected ").is_some_and(|rest| rest == exp),
+        _ => false,
+    };
+    if let Some(e) = err
+        && !is_mismatch_marker
+    {
+        return truncate_detail(e, 96);
+    }
+    match (probe.status_code, expected) {
+        (Some(code), Some(exp)) => format!("HTTP {code}, expected {exp}"),
+        (Some(code), None) => format!("HTTP {code}"),
+        (None, _) => err
+            .map(|e| truncate_detail(e, 96))
+            .unwrap_or_else(|| "unreachable".into()),
+    }
+}
+
 async fn dispatch_webhook(
     client: &reqwest::Client,
     url: &str,
+    authorization: Option<&str>,
     format: WebhookFormat,
     host: &str,
     note: &AlertNotification,
@@ -2556,6 +2710,15 @@ async fn dispatch_webhook(
         .timeout(WEBHOOK_TIMEOUT)
         .header(reqwest::header::CONTENT_TYPE, content_type)
         .body(body);
+    if let Some(auth) = authorization
+        && !auth.is_empty()
+    {
+        let mut value = reqwest::header::HeaderValue::from_str(auth).map_err(|_| {
+            "The webhook authorisation header isn't a valid HTTP header value.".to_string()
+        })?;
+        value.set_sensitive(true);
+        req = req.header(reqwest::header::AUTHORIZATION, value);
+    }
     for (name, value) in extra_headers {
         req = req.header(name, value);
     }
@@ -2583,8 +2746,7 @@ mod tests {
                 desktop_notifications: true,
                 sustain_seconds,
                 cooldown_seconds,
-                webhook_url: String::new(),
-                webhook_format: "auto".into(),
+                ..AlertSettings::default()
             },
         )
     }
@@ -2801,6 +2963,7 @@ mod tests {
                 status_code: Some(503),
                 latency_ms: 420,
                 error: None,
+                expected_status: None,
                 tls_expiry_days: None,
                 uptime_percent: None,
                 history_ms: Vec::new(),
@@ -2812,6 +2975,7 @@ mod tests {
                 status_code: Some(200),
                 latency_ms: 20,
                 error: None,
+                expected_status: None,
                 tls_expiry_days: Some(9),
                 uptime_percent: None,
                 history_ms: Vec::new(),
@@ -2842,6 +3006,7 @@ mod tests {
                 status_code: Some(200),
                 latency_ms: 35,
                 error: None,
+                expected_status: None,
                 tls_expiry_days: None,
                 uptime_percent: None,
                 history_ms: Vec::new(),
@@ -2855,6 +3020,65 @@ mod tests {
         assert_eq!(notes.len(), 2);
         assert!(notes.iter().all(|n| n.kind == NotificationKind::Resolved));
         assert_eq!(engine.response(10).active_count, 0);
+
+        // Custom expected_status mismatch surfaces both HTTP code and expectation.
+        let mismatch = vec![ProbeResult {
+            name: "Gateway".into(),
+            url: "https://gw.example".into(),
+            ok: false,
+            status_code: Some(302),
+            latency_ms: 40,
+            error: Some("expected 200".into()),
+            expected_status: Some("200".into()),
+            tls_expiry_days: None,
+            uptime_percent: None,
+            history_ms: Vec::new(),
+        }];
+        let (notes, _) = engine.evaluate_probes_at(&mismatch, 92_000, 92_000);
+        assert_eq!(notes.len(), 1);
+        assert_eq!(
+            notes[0].body,
+            "Service Gateway is down (HTTP 302, expected 200)"
+        );
+
+        // Transport/redirect errors stay intact even when status_code or expected_status is set.
+        let non_mismatch = vec![
+            ProbeResult {
+                name: "Loop".into(),
+                url: "https://loop.example".into(),
+                ok: false,
+                status_code: Some(302),
+                latency_ms: 80,
+                error: Some("too many redirects".into()),
+                expected_status: Some("302".into()),
+                tls_expiry_days: None,
+                uptime_percent: None,
+                history_ms: Vec::new(),
+            },
+            ProbeResult {
+                name: "Timeout".into(),
+                url: "https://timeout.example".into(),
+                ok: false,
+                status_code: None,
+                latency_ms: 5000,
+                error: Some("operation timed out".into()),
+                expected_status: Some("200".into()),
+                tls_expiry_days: None,
+                uptime_percent: None,
+                history_ms: Vec::new(),
+            },
+        ];
+        let (notes, _) = engine.evaluate_probes_at(&non_mismatch, 122_000, 122_000);
+        let crit: Vec<&AlertNotification> = notes
+            .iter()
+            .filter(|n| n.kind == NotificationKind::Critical)
+            .collect();
+        assert_eq!(crit.len(), 2);
+        assert_eq!(crit[0].body, "Service Loop is down (too many redirects)");
+        assert_eq!(
+            crit[1].body,
+            "Service Timeout is down (operation timed out)"
+        );
     }
 
     #[test]
@@ -3010,6 +3234,7 @@ mod tests {
                     status_code: Some(500),
                     latency_ms: 10,
                     error: None,
+                    expected_status: None,
                     tls_expiry_days: None,
                     uptime_percent: None,
                     history_ms: Vec::new(),
@@ -3025,6 +3250,7 @@ mod tests {
                     status_code: Some(200),
                     latency_ms: 10,
                     error: None,
+                    expected_status: None,
                     tls_expiry_days: None,
                     uptime_percent: None,
                     history_ms: Vec::new(),
@@ -3051,6 +3277,7 @@ mod tests {
                 status_code: Some(200),
                 latency_ms: 25,
                 error: None,
+                expected_status: None,
                 tls_expiry_days: Some(2),
                 uptime_percent: Some(100.0),
                 history_ms: vec![Some(25)],
@@ -3071,6 +3298,7 @@ mod tests {
                 status_code: None,
                 latency_ms: 100,
                 error: Some("certificate expired".into()),
+                expected_status: None,
                 tls_expiry_days: None,
                 uptime_percent: Some(50.0),
                 history_ms: vec![Some(25), None],
@@ -3268,6 +3496,7 @@ mod tests {
                 status_code: ok.then_some(200),
                 latency_ms,
                 error: None,
+                expected_status: None,
                 tls_expiry_days: None,
                 uptime_percent: Some(100.0),
                 history_ms: Vec::new(),
@@ -3403,5 +3632,295 @@ mod tests {
         engine.evaluate_snapshot_at(&snap_cpu(15.0, None), 25_000, 25_000);
         assert!(rev_rx.has_changed().unwrap());
         assert!(state_rx.has_changed().unwrap());
+    }
+
+    #[test]
+    fn per_rule_toggles_gate_evaluation_resolve_live_and_gate_background_probes() {
+        let mut settings = AlertSettings {
+            sustain_seconds: 2,
+            cooldown_seconds: 0,
+            ..AlertSettings::default()
+        };
+        settings.rules.cpu = false;
+        let engine = AlertEngine::new(
+            UsageThresholds::default(),
+            TempThresholds::default(),
+            settings.clone(),
+        );
+
+        // CPU rule is disabled while memory remains enabled.
+        let mut snap = snap_cpu(98.0, None);
+        snap.mem.percent = 92.0;
+        engine.evaluate_snapshot_at(&snap, 0, 0);
+        let (notes, _) = engine.evaluate_snapshot_at(&snap, 2_000, 2_000);
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].metric, "memory");
+        assert_eq!(engine.response(10).active_count, 1);
+
+        // Disabling ``memory`` live resolves its active incident immediately
+        // without emitting a recovery webhook and bumps state + revision.
+        let mut state_rx = engine.state_watch();
+        let mut rev_rx = engine.subscribe_revision();
+        let _ = state_rx.borrow_and_update();
+        let _ = rev_rx.borrow_and_update();
+
+        settings.rules.memory = false;
+        engine.configure(
+            UsageThresholds::default(),
+            TempThresholds::default(),
+            settings.clone(),
+        );
+        assert_eq!(engine.response(10).active_count, 0);
+        assert_eq!(engine.level(), AlertLevel::Ok);
+        assert!(state_rx.has_changed().unwrap());
+        assert!(rev_rx.has_changed().unwrap());
+
+        // Disabling all three probe rules disables background probe sweeps.
+        assert!(engine.should_run_background_probes(Duration::from_secs(28)));
+        settings.rules.probe = false;
+        settings.rules.probe_slow = false;
+        settings.rules.probe_tls = false;
+        engine.configure(
+            UsageThresholds::default(),
+            TempThresholds::default(),
+            settings.clone(),
+        );
+        assert!(!engine.should_run_background_probes(Duration::from_secs(28)));
+
+        // Even an explicit probe evaluation opens no incidents while all three
+        // probe rules are off.
+        let failing_probe = vec![ProbeResult {
+            name: "API".into(),
+            url: "https://api.example.com".into(),
+            ok: false,
+            status_code: Some(503),
+            latency_ms: 1_200,
+            error: Some("service unavailable".into()),
+            expected_status: None,
+            tls_expiry_days: Some(2),
+            uptime_percent: Some(0.0),
+            history_ms: Vec::new(),
+        }];
+        let (notes, _) = engine.evaluate_probes_at(&failing_probe, 5_000, 5_000);
+        assert!(notes.is_empty());
+        assert_eq!(engine.response(10).active_count, 0);
+
+        // Re-enabling only ``probe_tls`` allows background sweeps and TLS alerts.
+        settings.rules.probe_tls = true;
+        engine.configure(
+            UsageThresholds::default(),
+            TempThresholds::default(),
+            settings.clone(),
+        );
+        assert!(engine.should_run_background_probes(Duration::from_secs(0)));
+        let (notes, _) = engine.evaluate_probes_at(&failing_probe, 6_000, 6_000);
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].metric, "probe_tls");
+
+        // Disabling a stateful rule (``probe_slow``) clears its active incident
+        // and consecutive streak so re-enabling starts fresh from 0 streaks.
+        settings.rules.probe_slow = true;
+        engine.configure(
+            UsageThresholds::default(),
+            TempThresholds::default(),
+            settings.clone(),
+        );
+        let slow_ok = vec![ProbeResult {
+            name: "API".into(),
+            url: "https://api.example.com".into(),
+            ok: true,
+            status_code: Some(200),
+            latency_ms: 950,
+            error: None,
+            expected_status: None,
+            tls_expiry_days: None,
+            uptime_percent: Some(100.0),
+            history_ms: Vec::new(),
+        }];
+        engine.evaluate_probes_at(&slow_ok, 10_000, 10_000);
+        let (notes, _) = engine.evaluate_probes_at(&slow_ok, 40_000, 40_000);
+        assert!(notes.iter().any(|n| n.metric == "probe_slow"));
+        settings.rules.probe_slow = false;
+        engine.configure(
+            UsageThresholds::default(),
+            TempThresholds::default(),
+            settings.clone(),
+        );
+        assert!(
+            engine
+                .response(10)
+                .events
+                .iter()
+                .all(|e| !(e.active && e.metric == "probe_slow"))
+        );
+        settings.rules.probe_slow = true;
+        engine.configure(
+            UsageThresholds::default(),
+            TempThresholds::default(),
+            settings,
+        );
+        // First slow sweep after re-enabling must NOT fire immediately (streak was cleared).
+        let (notes, _) = engine.evaluate_probes_at(&slow_ok, 70_000, 70_000);
+        assert!(notes.iter().all(|n| n.metric != "probe_slow"));
+    }
+
+    #[tokio::test]
+    async fn webhook_authorization_is_sent_on_live_and_test_dispatches_and_redacted() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::sync::mpsc;
+
+        // Debug redaction on TestAlertRequest.
+        let req = TestAlertRequest {
+            desktop_notifications: Some(false),
+            webhook_url: Some("https://ntfy.example.com/secret-topic".into()),
+            webhook_format: Some("ntfy".into()),
+            webhook_authorization: Some("Bearer tk_super_secret_99".into()),
+        };
+        let dbg = format!("{req:?}");
+        assert!(!dbg.contains("secret-topic"));
+        assert!(!dbg.contains("tk_super_secret_99"));
+        assert!(dbg.contains("<redacted>"));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let _ = tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+
+        let url = format!("http://127.0.0.1:{port}/ntfy");
+        let engine = AlertEngine::new(
+            UsageThresholds::default(),
+            TempThresholds::default(),
+            AlertSettings {
+                enabled: true,
+                desktop_notifications: false,
+                sustain_seconds: 1,
+                cooldown_seconds: 0,
+                webhook_url: url.clone(),
+                webhook_format: "ntfy".into(),
+                webhook_authorization: "Bearer tk_saved_token".into(),
+                rules: crate::config::AlertRules::default(),
+            },
+        );
+
+        // 1. Live alert dispatch sends the saved Authorization header verbatim.
+        let note = AlertNotification {
+            kind: NotificationKind::Warning,
+            title: "CPU usage warning".into(),
+            body: "CPU stayed above 80%".into(),
+            metric: "cpu".into(),
+            target: String::new(),
+            value: 88.0,
+            threshold: 80.0,
+            unit: "%".into(),
+            top_processes: Vec::new(),
+            timestamp_ms: 1_000,
+        };
+        let saved = AlertSettings {
+            enabled: true,
+            desktop_notifications: false,
+            webhook_url: url.clone(),
+            webhook_format: "ntfy".into(),
+            webhook_authorization: "Bearer tk_saved_token".into(),
+            ..AlertSettings::default()
+        };
+        engine.dispatch(vec![note], &saved);
+        let live_raw = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            live_raw
+                .lines()
+                .any(|l| l.eq_ignore_ascii_case("authorization: Bearer tk_saved_token")),
+            "missing saved Authorization header in:\n{live_raw}"
+        );
+
+        // 2. ``send_test(None)`` inherits the saved Authorization header.
+        let inherited = engine.send_test(None).await.unwrap();
+        assert_eq!(inherited, "Test alert sent to webhook.");
+        let inherited_raw = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            inherited_raw
+                .lines()
+                .any(|l| l.eq_ignore_ascii_case("authorization: Bearer tk_saved_token")),
+            "send_test(None) should inherit saved Authorization header:\n{inherited_raw}"
+        );
+
+        // 3. ``send_test`` forwards an unsaved Authorization override.
+        let ok = engine
+            .send_test(Some(TestAlertRequest {
+                desktop_notifications: Some(false),
+                webhook_url: Some(url.clone()),
+                webhook_format: Some("ntfy".into()),
+                webhook_authorization: Some("Bearer tk_override_token".into()),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(ok, "Test alert sent to webhook.");
+        let test_raw = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            test_raw
+                .lines()
+                .any(|l| l.eq_ignore_ascii_case("authorization: Bearer tk_override_token")),
+            "missing override Authorization header in:\n{test_raw}"
+        );
+
+        // 4. Explicit empty ``webhook_authorization`` override omits the header.
+        let cleared = engine
+            .send_test(Some(TestAlertRequest {
+                desktop_notifications: Some(false),
+                webhook_url: Some(url.clone()),
+                webhook_format: Some("ntfy".into()),
+                webhook_authorization: Some(String::new()),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(cleared, "Test alert sent to webhook.");
+        let cleared_raw = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !cleared_raw
+                .lines()
+                .any(|l| l.to_ascii_lowercase().starts_with("authorization:")),
+            "empty override must omit Authorization header:\n{cleared_raw}"
+        );
+
+        // 5. Invalid header value (CRLF) is rejected before sending and never leaked.
+        let err = engine
+            .send_test(Some(TestAlertRequest {
+                desktop_notifications: Some(false),
+                webhook_url: Some(url),
+                webhook_format: Some("ntfy".into()),
+                webhook_authorization: Some("Bearer leaked_secret\r\nX-Evil: 1".into()),
+            }))
+            .await
+            .unwrap_err();
+        match err {
+            AlertTestError::Invalid(msg) => {
+                assert!(msg.contains("authorisation"));
+                assert!(!msg.contains("leaked_secret"));
+            }
+            other => panic!("expected Invalid, got {other:?}"),
+        }
+
+        server.abort();
     }
 }

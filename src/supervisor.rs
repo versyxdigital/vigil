@@ -133,6 +133,7 @@ impl Supervisor {
         let probes = Arc::new(ProbeRunner::new(
             server::probes_client().unwrap_or_else(|_| reqwest::Client::new()),
         ));
+        probes.set_configured(!settings.probes.is_empty());
         let api_token = Arc::new(ArcSwap::from_pointee(settings.api_token.clone()));
         let (auth_epoch, _) = watch::channel(0u64);
         let push_interval_ms = Arc::new(AtomicU64::new(sampler.interval().as_millis() as u64));
@@ -334,12 +335,18 @@ impl Supervisor {
     async fn restart(&mut self) -> Result<(), String> {
         tracing::info!("Restarting");
         self.stop().await;
-        self.adopt(config::read_settings());
+        self.adopt(config::read_settings(), true);
         self.start().await
     }
 
     /// Takes on the settings that apply without touching the listener.
-    fn adopt(&mut self, settings: Settings) {
+    ///
+    /// ``persisted`` is ``true`` when ``settings`` was just read from disk
+    /// (``restart``), so ``ProbeRunner`` can notify ``revision_tx`` watchers
+    /// right away. During ``apply`` (called before ``Panel::change`` writes
+    /// ``settings.json``), non-empty probe changes only invalidate the cache
+    /// so ``WM_PROBES_REV`` waits until the new file is atomically on disk.
+    fn adopt(&mut self, settings: Settings, persisted: bool) {
         self.max_ws
             .store(settings.max_ws_connections, Ordering::Release);
         self.sampler.set_interval(settings.ws_push_interval);
@@ -352,10 +359,21 @@ impl Supervisor {
             self.sampler.interval().as_millis() as u64,
             Ordering::Release,
         );
-        if self.settings.probes != settings.probes
-            || (self.settings.probe_timeout - settings.probe_timeout).abs() > f64::EPSILON
-        {
-            self.probes.invalidate();
+        let probes_changed = self.settings.probes != settings.probes
+            || (self.settings.probe_timeout - settings.probe_timeout).abs() > f64::EPSILON;
+        if probes_changed {
+            if settings.probes.is_empty() {
+                self.probes
+                    .clear_empty(crate::server::probes::probe_timeout(settings.probe_timeout));
+                self.sampler.alerts().evaluate_probes_and_dispatch(&[]);
+            } else if persisted {
+                self.probes.reload_configured();
+            } else {
+                self.probes.set_configured(true);
+                self.probes.invalidate();
+            }
+        } else {
+            self.probes.set_configured(!settings.probes.is_empty());
         }
         if self.settings.api_token != settings.api_token {
             self.api_token.store(Arc::new(settings.api_token.clone()));
@@ -415,7 +433,7 @@ impl Supervisor {
         if port_set {
             self.search = false;
         }
-        self.adopt(new);
+        self.adopt(new, false);
         self.publish();
         Ok(())
     }
@@ -911,5 +929,47 @@ mod tests {
         assert!(Arc::ptr_eq(&this_run(&s), &run));
         assert_eq!(s.status().borrow().address, "localhost");
         s.stop().await;
+    }
+
+    #[tokio::test]
+    async fn removing_all_probes_clears_configured_flag_cache_and_active_probe_alerts() {
+        let port = free_port();
+        let mut initial = settings(port);
+        initial.probes = vec![config::Probe {
+            name: "API".into(),
+            url: "https://api.example.com".into(),
+            expected_status: None,
+        }];
+        let mut s = Supervisor::new(initial, None, None, false, Arc::new(AtomicUsize::new(0)));
+        s.stay_up();
+        assert!(s.probes().has_configured());
+
+        // Trigger an active probe outage alert.
+        s.sampler_alerts().evaluate_probes_at(
+            &[crate::server::probes::ProbeResult {
+                name: "API".into(),
+                url: "https://api.example.com".into(),
+                ok: false,
+                status_code: Some(502),
+                latency_ms: 120,
+                error: None,
+                expected_status: None,
+                tls_expiry_days: None,
+                uptime_percent: Some(0.0),
+                history_ms: vec![None],
+            }],
+            1_000,
+            1_000,
+        );
+        assert_eq!(s.sampler_alerts().response(10).active_count, 1);
+
+        // Removing all probes clears configured state, caches empty results, and
+        // immediately resolves active probe incidents.
+        let mut cleared = settings(port);
+        cleared.probes.clear();
+        s.apply(cleared, false, false).await.unwrap();
+        assert!(!s.probes().has_configured());
+        assert_eq!(s.probes().cached_if_present(), Some(Vec::new()));
+        assert_eq!(s.sampler_alerts().response(10).active_count, 0);
     }
 }

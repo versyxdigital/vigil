@@ -46,16 +46,20 @@ src/
 │                        install eligibility, atomic .new/.old swap with rollback,
 │                        relaunch handoff and shared UpdateManager state machine
 ├── alerts.rs            sustained-breach alert engine (hysteresis, escalation, cooldowns,
-│                        maintenance snooze/mute, wake-from-sleep grace, swap/battery/PSI/
-│                        net-error/slow-probe/fast-fill-disk/probe-outage/TLS-expiry rules),
-│                        bounded 100-entry in-memory incident ring (GET /events), top-3
-│                        process capture at onset, revision watch (subscribe_revision) for
-│                        compact window updates, desktop sink hook and async webhook dispatcher
+│                        maintenance snooze/mute, wake-from-sleep grace, per-rule enable
+│                        switches for all 15 rules, swap/battery/PSI/net-error/slow-probe/
+│                        fast-fill-disk/probe-outage/TLS-expiry rules), bounded 100-entry
+│                        in-memory incident ring (GET /events), top-3 process capture at
+│                        onset, revision watch (subscribe_revision) for compact window
+│                        updates, desktop sink hook and async webhook dispatcher with
+│                        optional redacted Authorization header
 ├── config.rs            settings.json: load (first-run defaults, legacy directory migration,
 │                        BOM), peek_settings (a read that never writes), validate,
-│                        is_web_address, is_probe_address, parse_tcp_target, merged,
-│                        atomic save; utilisation & temperature thresholds, alert settings,
-│                        optional api_token; MIN_/MAX_PROBE_TIMEOUT;
+│                        is_web_address, is_probe_address, parse_tcp_target,
+│                        parse_expected_status, matches_expected_status,
+│                        is_webhook_auth_valid, merged, atomic save; utilisation &
+│                        temperature thresholds, alert settings (with AlertRules &
+│                        redacted webhook_authorization), optional api_token; MIN_/MAX_PROBE_TIMEOUT;
 │                        window.json (private port, Compact/HUD/Full/Settings places,
 │                        theme, live, always-on-top pin, HUD mode, HudPrefs overlay/opacity/
 │                        taskbar/segment toggles, expanded panel states, active GPU adapter
@@ -67,7 +71,7 @@ src/
 │                        quantised CPU/RAM tray meter icon & alert badge renderer
 ├── diagnostics.rs       privacy-safe Markdown diagnostics summary builder (used by native
 │                        Settings → About → Copy Markdown and compact window diagnostics
-│                        copy; redacts tokens/webhooks)
+│                        copy; redacts tokens, webhooks and authorisation headers)
 ├── log.rs               tracing: stdout, app.log (4 MiB cap; written only while logging
 │                        is on) and the last 2000 lines in memory; level and on/off
 │                        changed at run time; colour decisions
@@ -917,8 +921,10 @@ renderer, with no WebView2, no GPU and no windowing library.
   compact service rows in HUD mode.
   Service checks run on the runtime thread through the shared
   `Arc<ProbeRunner>` (15 s TTL single-flight cache, reading the settings file
-  on the blocking pool), at once on opening and then every 30 seconds (in HUD
-  mode only when cached probes are stale), and
+  on the blocking pool), once on opening and then every 30 seconds while checks
+  are configured (disarming `SERVICES_TIMER` whenever the list is empty so
+  fresh installs incur zero idle polling; in HUD mode only when cached probes
+  are stale), and
   come back over a channel and `WM_SERVICES`. The layout's buttons post
   `WM_ASKED` with an `Ask` (minimise, full dashboard, Settings, live/pause
   toggle, Alerts drawer toggle, HUD alert-dot jump to Alerts/Services, quick
@@ -1273,7 +1279,9 @@ jobs; without one the tray opens the settings file instead.
 - **The rules are the page's.** `form.rs` works out, for each form, what
   differs, what is wrong, and the JSON to send, with the page's wording; a
   check's address must pass `config::is_probe_address` (`http://`, `https://`
-  or `tcp://host:port`), and an optional `api_token` must contain cookie-safe
+  or `tcp://host:port`) and any non-empty `expected_status` must pass
+  `config::parse_expected_status` on HTTP/HTTPS checks only, and an optional
+  `api_token` must contain cookie-safe
   printable ASCII up to 256 characters, as in `Settings::validate`. The server
   form is compared with the address and port a start would use (the
   supervisor's `Status`, so a `--address` or `--port` counts); the others with
@@ -1348,8 +1356,8 @@ Windows; under systemd, the `HOME` of the unit's `User=`):
 | `ws_push_interval` | `1.0` | 0.1–3600 seconds | from the next tick: the running sampler is retimed |
 | `usage_thresholds` | CPU, memory, disk 80/95, GPU 85/95 | `cpu`, `gpu`, `memory` and `disk` pairs with `0 < warning < critical <= 100` | from the next sampler tick |
 | `temp_thresholds` | CPU 75/90 °C, GPU 80/92 °C, disk 55/65 °C | `cpu`, `gpu` and `disk` pairs with `0 < warning < critical <= 150` | from the next sampler tick |
-| `alerts` | enabled, desktop on, sustain 10 s, cooldown 300 s, no webhook, format `"auto"` | `enabled`, `desktop_notifications`, `sustain_seconds` (`1..=3600`), `cooldown_seconds` (`0..=86400`), empty or `http(s)://` `webhook_url`, `webhook_format` (`auto`, `generic`, `ntfy`, `discord`, `slack`) | at once in `AlertEngine` (disabling resolves active incidents) |
-| `probes` | two `{name, url}` checks, `edcs.app` and `api.edcs.app` | at most 50; each needs a name and an `http://`, `https://` or `tcp://host:port` target, in any letter case (saved as typed) | invalidates `ProbeRunner` cache immediately |
+| `alerts` | enabled, desktop on, sustain 10 s, cooldown 300 s, no webhook, format `"auto"`, empty `webhook_authorization`, all 15 `rules` on | `enabled`, `desktop_notifications`, `sustain_seconds` (`1..=3600`), `cooldown_seconds` (`0..=86400`), empty or `http(s)://` `webhook_url`, `webhook_format` (`auto`, `generic`, `ntfy`, `discord`, `slack`), empty or printable-ASCII `webhook_authorization` up to 1024 chars without line breaks (redacted from `Debug`, logs and diagnostics), and optional per-rule `rules` booleans (`cpu`, `cpu_temp`, `gpu`, `gpu_temp`, `memory`, `swap`, `disk`, `disk_temp`, `disk_growth`, `battery`, `pressure`, `net_errors`, `probe`, `probe_slow`, `probe_tls`) | at once in `AlertEngine` (disabling alerts globally or turning off individual rules resolves their active incidents and clears pending timers/baselines immediately) |
+| `probes` | `[]` (empty on fresh installs) | at most 50; each needs a name, an `http://`, `https://` or `tcp://host:port` target in any letter case (saved as typed), and an optional HTTP/HTTPS-only `expected_status` (up to 16 comma-separated 3-digit codes `100`–`599`, inclusive ranges like `200-299`, or classes `1xx`–`5xx`; omitted for default `200..=399`) | invalidates `ProbeRunner` cache immediately (clearing all checks empties cached results and resolves active probe incidents) |
 | `probe_timeout` | `5.0` | 0.1–120 seconds | invalidates `ProbeRunner` cache immediately |
 | `api_token` | `""` | empty or cookie-safe printable ASCII up to 256 chars (no spaces, `"`, `,`, `;` or `\`) | hot-reloaded at once; setting or rotating a non-empty token bumps `auth_epoch` and closes open public WebSockets with Close `1008` |
 | `logging_enabled` | `true` | `true` / `false` | at once (with `RUST_LOG` set, to `app.log` only) |
@@ -1535,11 +1543,11 @@ the browser and so needs no collector.
 | `tray.rs`, `window.rs`, `frame.rs`, `native/shell.rs` | Windows | the menu's status words, tooltip, colour-code stripping, the menu's dot, `PendingUrl` coalescing, the sign-out wait (`ShutDown`); the page's words and theme script, theme canvas colour (`canvas_colorref`), coordinate packing, which links leave, closing again or mid-borrow, a quit while the control is made (`not_made`); the place check; position decoding, right-button capture and lost mouse capture (`WM_CAPTURECHANGED`, `WM_CANCELMODE`) |
 | `sampler.rs`, `history.rs`, `systemd.rs` | every platform | the tick's range; the `Clock` taking on a new period (from the last tick, no burst, ending with its `Sampler`); `set_interval` passing on only real changes; the real sampler starting at an interval set while stopped, and retimed without starting again; `SamplerDemand` dormant/active wake-up rules; lazy `CachedJson` on-demand serialisation and generation reuse; `SamplerStats` EMA, self-footprint and `is_healthy` staleness window; `HistoryStore` ring capping (including CPU/GPU temperatures), per-mount alignment/pruning, single-disk zero-rate fallback and `f32` overflow clamping; `systemd::parse_watchdog_usec` |
 | `supervisor.rs` | every platform | binds real `127.0.0.1` ports: stop and start, moving ports, a taken port leaving the server as it was, a live cap change, a CLI port holding until one is chosen, `run` answering commands; a server that stops by itself ending a run nothing else can end, and not one that stays up; in a searching copy, choosing the configured port or the one in use, and a new address keeping the port found; the same address by another name. It never starts the sampler |
-| `alerts.rs` | every platform | sustained breach timing, recovery hysteresis, cooldowns, maintenance mute/snooze and wake-from-sleep grace, swap/battery/PSI/network-error-burst/slow-probe/fast-fill-disk rules, top-3 process capture, webhook payload formatting (`generic`, `ntfy`, `discord`, `slack`), probe outage & HTTPS TLS expiry rules (including keeping active TLS alerts open while an expired-cert HTTPS probe is down) |
-| `diagnostics.rs` | every platform | privacy-safe Markdown snapshot rendering (token/webhook redaction, disk filtering/deduplication, failed HTTP status formatting, CPU process fallback) |
+| `alerts.rs` | every platform | sustained breach timing, recovery hysteresis, cooldowns, maintenance mute/snooze and wake-from-sleep grace, per-rule enable/disable gating and live incident/baseline clearing across all 15 rules, `AlertRules::any_probe_enabled()` background probe gating, swap/battery/PSI/network-error-burst/slow-probe/fast-fill-disk rules, top-3 process capture, webhook payload formatting (`generic`, `ntfy`, `discord`, `slack`), optional redacted `Authorization` header delivery (`dispatch` & `send_test`) and `TestAlertRequest` `Debug` redaction, probe outage & HTTPS TLS expiry rules (including keeping active TLS alerts open while an expired-cert HTTPS probe is down) |
+| `diagnostics.rs` | every platform | privacy-safe Markdown snapshot rendering (token, webhook URL and authorisation header redaction, disk filtering/deduplication, failed HTTP status formatting, CPU process fallback) |
 | `updater.rs` | every platform | SemVer 2.0.0 parsing and ordering, pinned HTTPS and redirect downgrade allowlist, `SHA256SUMS.txt` parsing (BOM/CRLF/GNU `*`/conflicting-entry rejection), install eligibility detection, verified `.new`/`.old` swap and automatic rollback, `.old`/staging cleanup, and end-to-end mock loopback HTTP checks (ETag `304`, rate limits, streaming download, PE + SHA-256 verification and mismatch rejection) |
-| `server/mod.rs` (`bind_tests` & router tests), `server/auth.rs`, `server/control.rs`, `server/http.rs`, `server/metrics_export.rs`, `server/probes.rs`, `server/worker.rs`, `server/ws.rs` | every platform | `resolve_addr`, `browsable`, the port search, route-layered public auth, unauthenticated `GET /healthz` (200 ok / 503 stale, no dormant demand wake), and `DELETE /auth` cookie clearing; constant-time token matching, multiple `Cookie` headers, conditional `Secure` attribute, `Cache-Control: no-store`; `If-None-Match` / `ETag` `304` handling on `/system`, `/network` and static assets; the `Host` and `Origin` allow-lists, `control::guard` exercised end-to-end as axum middleware (disallowed/missing `Host`, `/control/session` cookie exchange, Bearer & cookie auth, CSRF `Origin` enforcement), `/control/alerts/snooze`, and `/control/update/*` preference/refusal paths; single-use worker ID generation, claiming and automatic expiry; WebSocket `Slot` reservation/demand accounting, `400`/`403`/`503` (worker ID preservation at capacity), live `WsSystemView` push loop, client close, `1001 Going Away` shutdown close, and `1008` auth-epoch rotation close; Prometheus 0.0.4 exposition (`vigil_build_info`, GPU power/fan, disk saturation/await/queue/per-mount rates, net errors/drops/speed, probe uptime, alerts snoozed, label escaping, orphan header prevention, duplicate label deduplication); `ProbeRunner` timeout clamping, single-flight coalescing & leader-cancellation wakeup, `tcp://` & IPv6 probing, and X.509 ASN.1 `Validity.notAfter` DER parsing |
-| `config.rs`, `log.rs` | every platform | `window.json` from older versions (including HUD strip toggles and `process_sort`), partial settings, `validate` (HTTP/HTTPS/TCP/IPv6 addresses, cookie-safe `api_token`, thresholds and alerts), `is_web_address`, `is_probe_address`, `Debug` secret redaction, `merged`, the BOM, `peek_settings` never writing, each settings problem logged once; the log file written only while logging is on, the log buffer's numbering, the level directive |
+| `server/mod.rs` (`bind_tests` & router tests), `server/auth.rs`, `server/control.rs`, `server/http.rs`, `server/metrics_export.rs`, `server/probes.rs`, `server/worker.rs`, `server/ws.rs` | every platform | `resolve_addr`, `browsable`, the port search, route-layered public auth, unauthenticated `GET /healthz` (200 ok / 503 stale, no dormant demand wake), and `DELETE /auth` cookie clearing; constant-time token matching, multiple `Cookie` headers, conditional `Secure` attribute, `Cache-Control: no-store`; `If-None-Match` / `ETag` `304` handling on `/system`, `/network` and static assets; the `Host` and `Origin` allow-lists, `control::guard` exercised end-to-end as axum middleware (disallowed/missing `Host`, `/control/session` cookie exchange, Bearer & cookie auth, CSRF `Origin` enforcement), `/control/alerts/snooze`, and `/control/update/*` preference/refusal paths; single-use worker ID generation, claiming and automatic expiry; WebSocket `Slot` reservation/demand accounting, `400`/`403`/`503` (worker ID preservation at capacity), live `WsSystemView` push loop, client close, `1001 Going Away` shutdown close, and `1008` auth-epoch rotation close; Prometheus 0.0.4 exposition (`vigil_build_info`, GPU power/fan, disk saturation/await/queue/per-mount rates, net errors/drops/speed, probe uptime, alerts snoozed, label escaping, orphan header prevention, duplicate label deduplication); `ProbeRunner` timeout clamping, single-flight coalescing & leader-cancellation wakeup, custom `expected_status` evaluation (`405` no-fallback & cache keying), `tcp://` & IPv6 probing, and X.509 ASN.1 `Validity.notAfter` DER parsing |
+| `config.rs`, `log.rs` | every platform | `window.json` from older versions (including HUD strip toggles and `process_sort`), partial settings, `validate` (HTTP/HTTPS/TCP/IPv6 addresses, `expected_status` parsing/matching/forgiving deserialisation/TCP rejection, cookie-safe `api_token`, thresholds, per-rule `alerts.rules` and `alerts.webhook_authorization`), `is_web_address`, `is_probe_address`, `is_webhook_auth_valid`, `Debug` secret redaction, `merged` (including nested unknown-key rejection on `alerts.rules`), the BOM, `peek_settings` never writing, each settings problem logged once; the log file written only while logging is on, the log buffer's numbering, the level directive |
 | `snapshot.rs` | every platform | the wire format: temperature 0, `gpu` null, `disks` and `io`, when `processes_by_gpu` and process `gpu` appear, and omission of internal `member_pids` |
 | `metrics/` | every platform, except as noted | `temp_parse` (including corrupt-header overflow bounds), `gpu_counters` (multi-GPU ordering and counter sums), `gpu_nvidia_linux` (PCI display filter, bus ID normalisation, temperature plausibility), `smbios` (type, maker, speed MT/s, DIMM slots), `mem` (swap conversions), `cgroup` (Linux cgroup v2 `memory.max`, `inactive_file` and working-set calculation), `pressure` (`/proc/pressure` parser), `battery` (Windows status mapping and Linux sysfs/UPS/signed-current parsing), `disk` (block device stripping, saturation/await/queue-depth computation, hwmon & Windows temperature descriptor parsing; one volume-counter test on Windows only), CPU brand tidying, per-core sanitisation and Unix temperature plausibility, uptime wording, `without_marks`, GPU memory, process list tie-breaking, instance counts, GPU ordering, direct `collect_top` / `collect_top_cpu` / `collect_top_gpu` / `detect_pss` coverage, `smaps_rollup` PSS parsing and streaming PSS top-N bound, network aggregate + per-adapter rates and link speeds; `gpu_linux` multi-GPU & hwmon power/fan tests over a made-up `/sys/class/drm`, on Linux only; on Windows, `gpu_windows` smoke, TDR recovery and memory-counter retry tests, and `temp_windows` WMI naming and empty-namespace fallback |
 

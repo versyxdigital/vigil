@@ -1,12 +1,32 @@
 <script setup lang="ts">
+import { computed, getCurrentInstance } from "vue";
+import type { Pinia } from "pinia";
 import SectionHeader from "@/components/SectionHeader.vue";
-import { serviceLabel as labelFor, useProbes } from "@/composables/useProbes";
+import { serviceLabel as labelFor, useProbes, type ServiceState } from "@/composables/useProbes";
+import { useWindowFrame } from "@/composables/useWindowFrame";
+import { useControlStore } from "@/stores/control";
 import { config } from "@/config";
 
 const LATENCY_SCALE_MS = 1500;
 const SLOW_MS = config.services.thresholds.slow;
 
-const { state, overall, now } = useProbes();
+const pinia = getCurrentInstance()?.appContext.config.globalProperties.$pinia as
+  | Pinia
+  | undefined;
+const control = pinia ? useControlStore(pinia) : null;
+const { framed, ask } = useWindowFrame();
+const { state, overall, now, loaded, refreshing, refresh } = useProbes();
+
+const subtitle = computed(() => {
+  if (!loaded.value) return "Checking…";
+  if (state.value.length === 0) return "No checks configured";
+  return `${state.value.length} monitored`;
+});
+const canOpenControlSettings = computed(() => !framed.value && Boolean(control?.available));
+
+function openNativeSettings() {
+  ask("settings");
+}
 
 function isWebUrl(url: string): boolean {
   return /^https?:\/\//i.test(url);
@@ -14,6 +34,36 @@ function isWebUrl(url: string): boolean {
 
 function isTcpUrl(url: string): boolean {
   return /^tcp:\/\//i.test(url);
+}
+
+function codeBadgeClass(svc: ServiceState): string {
+  if (svc.status === "offline") return "code-mismatch";
+  if (svc.statusCode == null) return "";
+  if (svc.expectedStatus && svc.statusCode >= 400) return "code-2xx";
+  return `code-${Math.floor(svc.statusCode / 100)}xx`;
+}
+
+function codeBadgeTitle(svc: ServiceState): string | undefined {
+  if (svc.statusCode == null) return undefined;
+  if (svc.status === "offline") {
+    const expected = svc.expectedStatus?.trim() || null;
+    const err = svc.error?.trim() || null;
+    if (err && (!expected || err !== `expected ${expected}`)) {
+      return `HTTP ${svc.statusCode} (${err})`;
+    }
+    if (expected) {
+      return `HTTP ${svc.statusCode} (expected ${expected})`;
+    }
+    return `HTTP ${svc.statusCode}`;
+  }
+  if (svc.expectedStatus) {
+    return `HTTP ${svc.statusCode} (matches expected ${svc.expectedStatus})`;
+  }
+  return `HTTP ${svc.statusCode}`;
+}
+
+function offlineDetail(svc: ServiceState): string {
+  return svc.error || (svc.statusCode != null ? `HTTP ${svc.statusCode}` : "no response");
 }
 
 function tlsTone(days: number): "ok" | "warn" | "crit" {
@@ -63,7 +113,7 @@ function relTime(ts: number | null): string {
   <div class="card panel-card">
     <SectionHeader
       title="Service Status"
-      :subtitle="`${state.length} monitored`"
+      :subtitle="subtitle"
       icon="fa-solid fa-heart-pulse"
     >
       <template #right>
@@ -75,6 +125,49 @@ function relTime(ts: number | null): string {
     </SectionHeader>
 
     <div class="service-list">
+      <div v-if="!loaded" class="service-empty" role="status">
+        <span class="empty-title">Checking configured services…</span>
+      </div>
+      <div v-else-if="state.length === 0" class="service-empty">
+        <div class="empty-icon" aria-hidden="true">
+          <font-awesome-icon icon="fa-solid fa-heart-pulse" />
+        </div>
+        <div class="empty-title">No service checks configured</div>
+        <p class="empty-desc">
+          Monitor HTTP, HTTPS or TCP endpoints for availability, latency and TLS expiry.
+        </p>
+        <div class="empty-actions">
+          <button
+            v-if="framed"
+            type="button"
+            class="empty-btn empty-btn-primary"
+            @click="openNativeSettings"
+          >
+            <font-awesome-icon icon="fa-solid fa-gear" />
+            <span>Configure in Settings</span>
+          </button>
+          <RouterLink
+            v-else-if="canOpenControlSettings"
+            to="/settings"
+            class="empty-btn empty-btn-primary"
+          >
+            <font-awesome-icon icon="fa-solid fa-gear" />
+            <span>Configure in Settings</span>
+          </RouterLink>
+          <button
+            type="button"
+            class="empty-btn"
+            :disabled="refreshing"
+            @click="refresh"
+          >
+            <font-awesome-icon icon="fa-solid fa-arrow-rotate-right" />
+            <span>{{ refreshing ? "Checking…" : "Recheck" }}</span>
+          </button>
+        </div>
+        <p v-if="!framed && !canOpenControlSettings" class="empty-hint">
+          Add entries under <code>probes</code> in <code>settings.json</code> or in Vigil Settings.
+        </p>
+      </div>
       <div
         v-for="(svc, idx) in state"
         :key="`${svc.name}\0${svc.url}\0${idx}`"
@@ -89,7 +182,8 @@ function relTime(ts: number | null): string {
             <span
               v-if="svc.statusCode != null"
               class="code-badge"
-              :class="`code-${Math.floor(svc.statusCode / 100)}xx`"
+              :class="codeBadgeClass(svc)"
+              :title="codeBadgeTitle(svc)"
               >{{ svc.statusCode }}</span
             >
             <span v-else-if="isTcpUrl(svc.url)" class="code-badge code-tcp">TCP</span>
@@ -125,8 +219,8 @@ function relTime(ts: number | null): string {
               <span class="latency-pending">—</span>
             </template>
             <template v-else-if="svc.status === 'offline'">
-              <span class="latency-error" :title="svc.error ?? 'no response'">
-                {{ svc.error ?? "no response" }}
+              <span class="latency-error" :title="offlineDetail(svc)">
+                {{ offlineDetail(svc) }}
               </span>
             </template>
             <template v-else>
@@ -234,6 +328,101 @@ function relTime(ts: number | null): string {
 .tone-degraded    { color: var(--status-warn); }
 .tone-down        { color: var(--status-crit); }
 .tone-pending     { color: var(--text-dim); }
+.tone-idle        { color: var(--text-muted); }
+
+/* ---------- Empty state ---------- */
+.service-empty {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 0.45rem;
+  padding: 1.5rem 1.4rem;
+}
+.empty-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  background: var(--bg-elevated);
+  color: var(--text-muted);
+  font-size: 0.9rem;
+  margin-bottom: 0.1rem;
+}
+.empty-title {
+  font-size: var(--fs-body);
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+.empty-desc {
+  margin: 0;
+  max-width: 38ch;
+  font-size: var(--fs-caption);
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+.empty-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-top: 0.35rem;
+}
+.empty-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.35rem 0.7rem;
+  border-radius: 6px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-size: var(--fs-caption);
+  font-weight: 600;
+  text-decoration: none;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+.empty-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+.empty-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.empty-btn:focus-visible {
+  outline: 2px solid var(--accent-ink);
+  outline-offset: 2px;
+}
+.empty-btn-primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-on);
+}
+.empty-btn-primary:hover:not(:disabled) {
+  background: var(--accent-highlight);
+  border-color: var(--accent-highlight);
+  color: var(--accent-on);
+}
+.empty-hint {
+  margin: 0.25rem 0 0;
+  font-size: var(--fs-micro);
+  color: var(--text-dim);
+}
+.empty-hint code {
+  font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: inherit;
+  color: var(--text-muted);
+  background: var(--bg-elevated);
+  padding: 0.05rem 0.3rem;
+  border-radius: 4px;
+}
 
 /* ---------- Rows ---------- */
 .service-list {
@@ -272,10 +461,16 @@ function relTime(ts: number | null): string {
   padding: 2px 7px; border-radius: 5px;
   letter-spacing: 0.04em;
 }
+.code-1xx { background: var(--bg-elevated); color: var(--status-info); }
 .code-2xx { background: var(--bg-elevated); color: var(--status-ok); }
 .code-3xx { background: var(--bg-elevated); color: var(--status-info); }
 .code-4xx { background: var(--bg-elevated); color: var(--status-warn); }
-.code-5xx { background: var(--bg-elevated);  color: var(--status-crit); }
+.code-5xx { background: var(--bg-elevated); color: var(--status-crit); }
+.code-mismatch {
+  background: color-mix(in srgb, var(--status-crit) 14%, transparent);
+  color: var(--status-crit);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--status-crit) 35%, transparent);
+}
 .code-tcp { background: var(--bg-elevated); color: var(--status-info); }
 
 .meta-badge {

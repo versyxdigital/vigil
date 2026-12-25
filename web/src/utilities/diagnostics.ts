@@ -1,7 +1,7 @@
 /**
  * Privacy-safe diagnostics export builders (Markdown & JSON) for the web
  * dashboard. Mirrors the Rust builder in ``src/diagnostics.rs`` and omits
- * credentials, API tokens and webhook URLs.
+ * credentials, API tokens, webhook URLs and webhook authorisation headers.
  */
 import type { SystemResponse, RealtimeSystemResponse } from "@/interfaces/SystemResponse";
 import type { ServiceState } from "@/composables/useProbes";
@@ -37,6 +37,18 @@ function num(value: number | null | undefined, digits = 1): string {
 
 function pickLive<T>(live: boolean | undefined, rt: T | null | undefined, stat: T): T {
   return live && rt !== undefined && rt !== null ? rt : stat;
+}
+
+function formatOfflineProbeReason(p: ServiceState): string {
+  const expected = p.expectedStatus?.trim() || null;
+  const err = p.error?.trim() || null;
+  const isMismatchMarker = Boolean(expected && err && err === `expected ${expected}`);
+  if (err && !isMismatchMarker) return err;
+  if (p.statusCode != null && expected) {
+    return `HTTP ${p.statusCode}, expected ${expected}`;
+  }
+  if (p.statusCode != null) return `HTTP ${p.statusCode}`;
+  return err ?? "unreachable";
 }
 
 /** Builds a clean, privacy-safe Markdown diagnostics summary for bug reports. */
@@ -165,7 +177,7 @@ export function buildDiagnosticsMarkdown(input: DiagnosticsInput): string {
     for (const p of probes) {
       const status =
         p.status === "offline"
-          ? `DOWN (${p.error ?? (p.statusCode != null ? `HTTP ${p.statusCode}` : "unreachable")})`
+          ? `DOWN (${formatOfflineProbeReason(p)})`
           : `OK (${p.latency ?? 0} ms)`;
       const tls = p.tlsExpiryDays != null ? ` · TLS ${p.tlsExpiryDays}d` : "";
       const up = p.uptimePercent != null ? ` · ${p.uptimePercent.toFixed(1)}% uptime` : "";
@@ -237,6 +249,7 @@ export function buildDiagnosticsJson(input: DiagnosticsInput): Record<string, un
       url: sanitiseProbeUrl(p.url),
       status: p.status,
       status_code: p.statusCode,
+      ...(p.expectedStatus ? { expected_status: p.expectedStatus } : {}),
       latency_ms: p.latency,
       error: p.error,
       tls_expiry_days: p.tlsExpiryDays ?? null,

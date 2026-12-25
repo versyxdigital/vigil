@@ -1,8 +1,8 @@
 //! One-click Markdown diagnostics report builder shared by native Settings
 //! (About tab -> Copy diagnostics) and unit tests.
 //!
-//! Strictly excludes sensitive configuration fields such as ``api_token`` or
-//! ``alerts.webhook_url``.
+//! Strictly excludes sensitive configuration fields such as ``api_token``,
+//! ``alerts.webhook_url``, or ``alerts.webhook_authorization``.
 
 use std::fmt::Write;
 
@@ -202,11 +202,7 @@ pub fn build_markdown(
             let status = if p.ok {
                 format!("OK ({} ms)", p.latency_ms)
             } else {
-                let reason = match (&p.error, p.status_code) {
-                    (Some(err), _) => err.clone(),
-                    (None, Some(code)) => format!("HTTP {code}"),
-                    (None, None) => "unreachable".into(),
-                };
+                let reason = format_offline_probe_reason(p);
                 format!("DOWN ({reason})")
             };
             let tls = p
@@ -262,6 +258,25 @@ pub fn build_markdown(
     out
 }
 
+fn format_offline_probe_reason(p: &ProbeResult) -> String {
+    let expected = p.expected_status.as_deref().filter(|s| !s.is_empty());
+    let err = p.error.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let is_mismatch_marker = match (expected, err) {
+        (Some(exp), Some(e)) => e.strip_prefix("expected ").is_some_and(|rest| rest == exp),
+        _ => false,
+    };
+    if let Some(e) = err
+        && !is_mismatch_marker
+    {
+        return e.to_string();
+    }
+    match (p.status_code, expected) {
+        (Some(code), Some(exp)) => format!("HTTP {code}, expected {exp}"),
+        (Some(code), None) => format!("HTTP {code}"),
+        (None, _) => err.unwrap_or("unreachable").to_string(),
+    }
+}
+
 fn or_dash(s: &str) -> &str {
     let trimmed = s.trim();
     if trimmed.is_empty() { "–" } else { trimmed }
@@ -314,17 +329,56 @@ mod tests {
             },
             ..Default::default()
         };
-        let probes = vec![ProbeResult {
-            name: "Main API".into(),
-            url: "https://api.example".into(),
-            ok: true,
-            status_code: Some(200),
-            latency_ms: 34,
-            error: None,
-            tls_expiry_days: Some(45),
-            uptime_percent: Some(100.0),
-            history_ms: vec![Some(34)],
-        }];
+        let probes = vec![
+            ProbeResult {
+                name: "Main API".into(),
+                url: "https://api.example".into(),
+                ok: true,
+                status_code: Some(200),
+                latency_ms: 34,
+                error: None,
+                expected_status: None,
+                tls_expiry_days: Some(45),
+                uptime_percent: Some(100.0),
+                history_ms: vec![Some(34)],
+            },
+            ProbeResult {
+                name: "Auth".into(),
+                url: "https://auth.example".into(),
+                ok: false,
+                status_code: Some(302),
+                latency_ms: 52,
+                error: Some("expected 200".into()),
+                expected_status: Some("200".into()),
+                tls_expiry_days: None,
+                uptime_percent: Some(50.0),
+                history_ms: vec![Some(40), None],
+            },
+            ProbeResult {
+                name: "RedirectLoop".into(),
+                url: "https://loop.example".into(),
+                ok: false,
+                status_code: Some(302),
+                latency_ms: 90,
+                error: Some("too many redirects".into()),
+                expected_status: Some("302".into()),
+                tls_expiry_days: None,
+                uptime_percent: Some(0.0),
+                history_ms: vec![None],
+            },
+            ProbeResult {
+                name: "TimeoutWithExpect".into(),
+                url: "https://slow.example".into(),
+                ok: false,
+                status_code: None,
+                latency_ms: 5000,
+                error: Some("operation timed out".into()),
+                expected_status: Some("200".into()),
+                tls_expiry_days: None,
+                uptime_percent: Some(0.0),
+                history_ms: vec![None],
+            },
+        ];
         let incidents = vec![Incident {
             id: 1,
             metric: "cpu".into(),
@@ -351,6 +405,9 @@ mod tests {
         assert!(report.contains("18.2 MiB RSS"));
         assert!(report.contains("Main API"));
         assert!(report.contains("TLS 45d"));
+        assert!(report.contains("**Auth** — DOWN (HTTP 302, expected 200)"));
+        assert!(report.contains("**RedirectLoop** — DOWN (too many redirects)"));
+        assert!(report.contains("**TimeoutWithExpect** — DOWN (operation timed out)"));
         assert!(report.contains("[RESOLVED] CPU usage reached 85%"));
     }
 }

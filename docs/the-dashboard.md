@@ -43,8 +43,8 @@ web/src
 │   ├── charts/        GaugeChart, RealtimeLineChart, NetworkTrafficChart, DiskIoChart,
 │   │                  BarChart, PieChart
 │   └── compact/       CompactDashboard, CompactCard, SparkLine, CompactProcesses, CompactServices
-├── utilities/         frame-loop, chart-window, csv-export, diagnostics, hardware, format-size,
-│                      format-rate, usage, color-map, icons, resize-observer
+├── utilities/         frame-loop, chart-window, csv-export, diagnostics, probe-status,
+│                      hardware, format-size, format-rate, usage, color-map, icons, resize-observer
 ├── plugins/           http.ts (native fetch GET wrapper the system store uses)
 ├── interfaces/        payload and control API types
 └── assets/            main.scss (light base, window rules), dark.scss, _variables.scss
@@ -82,7 +82,7 @@ talks to whichever listener served it and has no API URL settings.
 |---|---|---|---|
 | `app.name` | `VITE_APP_NAME` | `Vigil` | Navbar eyebrow, the footer's "Powered by" link, the tab title suffix (`Host Overview \| Vigil`) |
 | `app.title` | `VITE_APP_TITLE` | `System Monitor` | Navbar title |
-| `app.version` | `VITE_APP_VERSION` (set by `build.rs` to the crate version), else `APP_VERSION` in `version.ts` | `1.10.1` | Footer pill `v…` |
+| `app.version` | `VITE_APP_VERSION` (set by `build.rs` to the crate version), else `APP_VERSION` in `version.ts` | `1.11.0` | Footer pill `v…` |
 | `app.deployment` | `VITE_DEPLOY_REGION`, `VITE_DEPLOY_INSTANCE` | empty | One navbar chip `REGION · INSTANCE` (upper-cased, hidden in the compact layout), and a footer pill each |
 | `api.connectionType` | `VITE_CONNECTION_TYPE` | `websocket` | The mode of a browser's first visit to that origin only (see [Stores](#stores)) |
 | `api.urls` | origin | — | `http`, `worker` (`/worker`), `websocket` (`ws(s)://…/connect`) |
@@ -91,7 +91,7 @@ talks to whichever listener served it and has no API URL settings.
 
 In the full dashboard's window the navbar's brand is the logo alone
 (`PageHeader` is left out), so neither name nor title appears there.
-Under `npm run dev` the footer shows `1.10.1` unless `VITE_APP_VERSION` is
+Under `npm run dev` the footer shows `1.11.0` unless `VITE_APP_VERSION` is
 set.
 
 ## Routing
@@ -415,27 +415,38 @@ this layout, and its wording mirrors these components.
 
 [useProbes.ts](../web/src/composables/useProbes.ts) serves `ServiceStatus`
 (full) and `CompactServices` (compact); only one is mounted at a time. On
-mount it GETs `/probes` with `cache: "no-store"` and `credentials: "same-origin"`,
-then every 30 s until unmount, plus a 1 s clock for "Ns ago". Both timers pause
-while `document.hidden` is true or while the auth gate is locked (aborting any
-in-flight request), resuming when visible or unlocked again and refreshing at
-once if stale; unmounting aborts any in-flight request. On the collector,
-`ProbeRunner` deduplicates concurrent requests and caches completed sweeps for
-15 s (invalidated immediately when Settings saves checks).
+mount it GETs `/probes` with `cache: "no-store"` and `credentials: "same-origin"`.
+When checks are configured it polls every 30 s until unmount and runs a 1 s
+clock for "Ns ago"; when `/probes` returns an empty list, both timers stay
+stopped so fresh installations with no configured checks incur zero idle
+polling or clock ticks (until a manual **Recheck** or remount finds checks).
+Both timers also pause while `document.hidden` is true or while the auth gate
+is locked (aborting any in-flight request), resuming when visible or unlocked
+again and refreshing at once if stale; unmounting aborts any in-flight request.
+On the collector, `ProbeRunner` deduplicates concurrent requests and caches
+completed sweeps for 15 s (invalidated immediately when Settings saves checks).
 
 A check is Offline if not `ok`, Slow if `latency_ms` ≥ 800, else Online.
-The summary reads Checking (no results), All Down or "N Down" if any are
-offline, Degraded if any are slow, else All Operational. If `/probes` returns
-401, `useAuthStore().requireAuth()` opens `AuthGate` without writing an offline
-row; any other failure shows one offline row named "probe service".
-`ServiceStatus` renders clickable links only for `http(s)://` URLs (showing
-`tcp://` targets as plain text with a `TCP` badge), displays optional TLS
-expiry (`TLS Nd`) and rolling uptime percentage badges, and replaces the
-latency bar with a compact 30-tick history strip once at least two samples
-have been collected. `CompactServices` is hidden while there are no results
-and lists only slow and offline checks until its header is pressed (its
-expanded state is remembered in `localStorage` under
-`vigil:compact-services-open`).
+The summary reads Checking (before the first response), Not configured (loaded
+with no checks), All Down or "N Down" if any are offline, Degraded if any are
+slow, else All Operational. If `/probes` returns 401,
+`useAuthStore().requireAuth()` opens `AuthGate` without writing an offline row;
+any other failure shows one offline row named "probe service". `ServiceStatus`
+shows a clean empty state when no checks are configured (with a contextual
+**Configure in Settings** action in WebView2 or dev control mode, a
+`settings.json` hint in public browsers, and a manual **Recheck** button),
+renders clickable links only for `http(s)://` URLs (showing `tcp://` targets as
+plain text with a `TCP` badge), colours HTTP status badges by match outcome
+(highlighting mismatches critically with tooltips such as
+`HTTP 302 (expected 200)` and showing `expected …` or `HTTP <code>` on failure,
+while colouring explicitly expected `4xx`/`5xx` successes green), displays
+optional TLS expiry (`TLS Nd`) and
+rolling uptime percentage badges, and replaces the latency bar with a compact
+30-tick history strip once at least two samples have been collected.
+`CompactServices` is hidden while there are no results, mirrors the critical
+mismatch pill and offline HTTP detail, and lists only slow and
+offline checks until its header is pressed (its expanded state is remembered in
+`localStorage` under `vigil:compact-services-open`).
 
 ## Charts and the shared frame clock
 
@@ -594,10 +605,15 @@ rest), and only changed keys are sent. Validation mirrors the collector's
 up to 256 chars with no spaces, `"`, `,`, `;` or `\`, limit 0–10000, interval
 0.1–3600 s, timeout 0.1–120 s, at most 50 checks, names required, addresses
 starting with `http://`, `https://` or `tcp://host:port` in any letter case,
+optional HTTP/HTTPS-only `expected_status` validated via `probe-status.ts` for
+up to 16 comma-separated 3-digit codes `100`–`599`, inclusive ranges or
+`1xx`–`5xx` classes,
 utilisation pairs
 `0 < warning < critical <= 100`, temperature pairs
 `0 < warning < critical <= 150`, alert sustain `1–3600` s, cooldown
-`0–86400` s, optional `http(s)://` webhook URL and format). Saved `"WARN"`
+`0–86400` s, optional `http(s)://` webhook URL and format, optional
+printable-ASCII `webhook_authorization` header up to 1024 characters without
+line breaks, and per-rule alert toggles under `alerts.rules`). Saved `"WARN"`
 log levels are shown as `WARNING`. Scrolling up in the log pauses Follow;
 scrolling back to the bottom turns it on again. Success notes clear after
 4 s; errors stay. The Server form follows address and port changes made
@@ -625,28 +641,29 @@ corrupting `loading.loaded`, `POST`/`DELETE /auth`, error handling; control:
 detect deduplication and retry on transient errors, save, errors, logs, and
 all updater actions + skipped-version suppression;
 theme: default, dark/light/auto cycle, matchMedia Auto listener, IPC, no echo; loading), `useCompactLayout`,
-`useProbes` (visibility pause/resume, 401 auth locking, unmount abort),
+`useProbes` (visibility pause/resume, empty-probe idle timer suppression and manual refresh, 401 auth locking, unmount abort),
 `useEvents` (poll cadence, skew alignment, snooze state, auth pause),
 `plugins/http` (query params, network and HTTP error propagation), the
 utilities (`frame-loop` with fake timers, `csv-export` RFC 4180 serialisation,
-`diagnostics` Markdown/JSON export and probe URL sanitisation, `hardware`,
+`diagnostics` Markdown/JSON export and probe URL sanitisation, `probe-status`
+expected HTTP status normalisation and validation, `hardware`,
 `format-size`, `format-rate`, `usage`, `color-map`, `icons` library
 completeness, `chart-window` hover/summary helpers), the live
 charts' readout arrows, pause behaviour and unmount/intro lifecycle
 (`NetworkTrafficChart`, `DiskIoChart`, `RealtimeLineChart`, `BarChart`,
 `PieChart`), `IncidentTimeline` (snooze pill & incident rendering),
 `SettingsView` (initial-load recovery, `WARN` normalisation, log scroll follow,
-stable check row keys, `api_token` & `tcp://` validation, maintenance alert
-mute/resume controls, and the Updates card across available, downloading, ready
-and error states),
+stable check row keys, `api_token`, `tcp://` & `expected_status` validation, maintenance alert
+mute/resume controls, per-rule alert toggle diffs, webhook authorisation header
+validation and `Send test` forwarding, and the Updates card across available,
+downloading, ready and error states),
 and the components `CompactDashboard` (expandable per-core CPU and network
 interface drawers with `localStorage` persistence), `CompactProcesses`,
-`CompactServices`, `CpuDetail`, `GpuDetail`,
+`CompactServices` (expanded persistence and expected-status mismatch pills), `ServiceStatus` (initial loading, empty states across browser/WebView2/control modes, expected-status match/mismatch badges, and in-flight Recheck button), `CpuDetail`, `GpuDetail`,
 `UsageDetail`, `PlatformDetail`, `DiskList`, `StatCard`, `DataTable` (first order,
 column sort direction, a sort kept through new data, optional-key column
 alignment, an empty list), `PageHeader` and `PageLoading`.
-Nothing tests `GaugeChart`, `SparkLine`, `ServiceStatus`, `SiteNavbar` or
-`useWindowFrame`.
+Nothing tests `GaugeChart`, `SparkLine`, `SiteNavbar` or `useWindowFrame`.
 
 `npm run test:e2e` runs the Playwright smoke test
 [e2e/dashboard.spec.ts](../web/e2e/dashboard.spec.ts) in headless
@@ -658,7 +675,7 @@ reaching a real collector. Outside CI it uses a dev server already on
 8888 instead, with that server's own proxy. The test answers `/system`,
 `/probes`, `/events`, `/history`, `/auth/status`, `/worker`, `/control`
 (404, as on the public server) and the `/connect` WebSocket itself, in
-the browser. Every test also checks that the page threw nothing. The six
+the browser. Every test also checks that the page threw nothing. The eight
 tests:
 
 - **Live:** the LIVE chip, the four stat cards, every section header, the
@@ -678,6 +695,12 @@ tests:
   worker id.
 - **Reconnect after the feed goes quiet:** the page closes the silent
   socket itself and is LIVE again on a second worker id.
+- **Empty probes state:** when `/probes` returns `[]`, `Service Status`
+  displays `Not configured` and the clean empty-state card with a single
+  initial fetch.
+- **Custom expected HTTP status:** verifies an explicitly expected `401`
+  renders online (`code-2xx`) while a mismatched `302` expecting `200`
+  renders offline (`code-mismatch`) with `expected 200`.
 
 Run `npx playwright install chromium` once first locally. CI runs
 `npm run test:e2e` automatically in the `dashboard` job with a cached

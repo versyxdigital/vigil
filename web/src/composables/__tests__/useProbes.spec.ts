@@ -117,6 +117,7 @@ describe("useProbes", () => {
           url: "https://example.com",
           ok: true,
           status_code: 200,
+          expected_status: "200, 204",
           latency_ms: 35,
           error: null,
           tls_expiry_days: 12,
@@ -127,6 +128,7 @@ describe("useProbes", () => {
     );
     const { wrapper, state } = mountProbes();
     await settle();
+    expect(state.value[0].expectedStatus).toBe("200, 204");
     expect(state.value[0].tlsExpiryDays).toBe(12);
     expect(state.value[0].uptimePercent).toBe(98.5);
     expect(state.value[0].historyMs).toEqual([30, 35, null]);
@@ -142,5 +144,54 @@ describe("useProbes", () => {
     expect(auth.authenticated).toBe(false);
     expect(authMount.state.value).toEqual([]);
     authMount.wrapper.unmount();
+  });
+
+  it("stops all polling and clock timers when no probes are configured and resumes on manual refresh", async () => {
+    fetchMock.mockImplementationOnce(() => probesResponse([]));
+    const { wrapper, state, overall, loaded, refresh } = mountProbes();
+    expect(loaded.value).toBe(false);
+    expect(overall.value).toEqual({ tone: "pending", label: "Checking" });
+
+    await settle();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(loaded.value).toBe(true);
+    expect(state.value).toEqual([]);
+    expect(overall.value).toEqual({ tone: "idle", label: "Not configured" });
+    // Zero background timers while empty.
+    expect(vi.getTimerCount()).toBe(0);
+
+    // Advancing time or toggling tab visibility does not poll when unconfigured.
+    await vi.advanceTimersByTimeAsync(config.services.pollInterval * 3);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    hide(true);
+    hide(false);
+    await settle();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+
+    // Manual refresh picks up newly added checks and starts timers cleanly.
+    fetchMock.mockImplementation(() =>
+      probesResponse([
+        { name: "API", url: "https://api.example.com", ok: true, status_code: 200, latency_ms: 25, error: null },
+      ]),
+    );
+    await refresh();
+    await settle();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(state.value).toHaveLength(1);
+    expect(overall.value).toEqual({ tone: "operational", label: "All Operational" });
+    expect(vi.getTimerCount()).toBe(2);
+
+    // Clearing all checks later stops both timers and returns to the idle state.
+    fetchMock.mockImplementationOnce(() => probesResponse([]));
+    await vi.advanceTimersByTimeAsync(config.services.pollInterval);
+    await settle();
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(state.value).toEqual([]);
+    expect(overall.value).toEqual({ tone: "idle", label: "Not configured" });
+    expect(vi.getTimerCount()).toBe(0);
+
+    wrapper.unmount();
+    expect(vi.getTimerCount()).toBe(0);
   });
 });

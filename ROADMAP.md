@@ -2,7 +2,7 @@
 
 This document tracks prioritised features, compact desktop ergonomics, HUD strip
 upgrades, telemetry parity, and platform improvements for **Vigil** (current
-release: **v1.10.1**).
+release: **v1.11.0**).
 
 > **For contributors & AI coding agents:** Consult this roadmap before planning
 > or scoping new feature work, work through prioritised milestones in order
@@ -162,21 +162,21 @@ Vigil ships as one self-contained Rust binary organised across three surfaces:
 
 ---
 
-## 11. Flexible Alerting, Probes & Turnkey Defaults *(Next Up)*
+## 11. Flexible Alerting, Probes & Turnkey Defaults *(Shipped in v1.11.0)*
 
-- `[ ]` **Turnkey First-Run Polish with Empty Default Probes**
+- `[x]` **Turnkey First-Run Polish with Empty Default Probes** *(v1.11.0)*
   - **Target layers:** `collector-core`, `native-desktop`, `web-dashboard`
-  - **Scope:** Replace the personal default probe targets (`edcs.app` and `api.edcs.app`) in `src/config.rs` with an empty default probe list for fresh installations while preserving any existing probes in `settings.json`, and ensure Compact, Settings, and the web dashboard (`ServiceStatus` / `CompactServices`) present clean, helpful empty states with zero unnecessary probe polling when none are configured.
-- `[ ]` **Per-Rule Alert Toggles & Webhook Authorisation Header**
+  - **Scope:** Replaced the personal default probe targets (`edcs.app` and `api.edcs.app`) in `src/config.rs` with an empty default probe list (`[]`) for fresh installations while preserving any existing probes in `settings.json`, and updated Compact, Settings, and the web dashboard (`ServiceStatus` / `CompactServices`) with clean, helpful empty states and zero idle probe polling when none are configured.
+- `[x]` **Per-Rule Alert Toggles & Webhook Authorisation Header** *(v1.11.0)*
   - **Target layers:** `collector-core`, `native-desktop`, `web-dashboard`
-  - **Scope:** Add optional per-rule alert enable/disable toggles in `AlertSettings` (`src/config.rs`, `src/alerts.rs`, native and web Settings) so individual rules (CPU/GPU/RAM/disk utilisation, temperatures, swap pressure, low battery, Linux PSI, network error bursts, fast-filling disks, slow probes, service outages, and TLS expiry) can be disabled without muting all alerts, plus an optional custom `Authorization` header (e.g. Bearer token for private `ntfy` or authenticated webhook endpoints) redacted from `Debug`, logs, and diagnostics exports.
-- `[ ]` **Configurable Expected HTTP Status Codes on Service Probes**
+  - **Scope:** Added optional per-rule alert enable/disable toggles in `AlertSettings` (`alerts.rules` across `src/config.rs`, `src/alerts.rs`, native Settings, and web Settings) so any of the 15 alert rules (CPU/GPU/RAM/disk utilisation, temperatures, swap pressure, low battery, Linux PSI, network error bursts, fast-filling disks, slow probes, service outages, and TLS expiry) can be disabled without muting all alerts, plus an optional custom `Authorization` header (`alerts.webhook_authorization`, e.g. Bearer token for private `ntfy` or authenticated webhook endpoints) redacted from `Debug`, logs, and diagnostics exports.
+- `[x]` **Configurable Expected HTTP Status Codes on Service Probes** *(v1.11.0)*
   - **Target layers:** `collector-core`, `native-desktop`, `web-dashboard`
-  - **Scope:** Allow each HTTP/HTTPS probe in `settings.json` and Settings to specify optional expected status codes or ranges (defaulting to standard `2xx`/`3xx` when unset, backwards-compatible with existing configs), validated in `Settings::validate`, evaluated in `ProbeRunner` (`src/server/probes.rs`), and surfaced clearly on failure in Compact and the web dashboard.
+  - **Scope:** Allowed each HTTP/HTTPS probe in `settings.json` and Settings to specify optional expected status codes, comma-separated lists, inclusive ranges, or `1xx`–`5xx` status classes via `expected_status` (defaulting to standard `2xx`/`3xx` when unset, backwards-compatible with existing configs), validated in `Settings::validate` and Settings forms, evaluated in `ProbeRunner` (`src/server/probes.rs`, accepting `HEAD` `405` directly when expected), and surfaced clearly on mismatch across Compact, the web dashboard, Alerts, and Diagnostics.
 
 ---
 
-## 12. Cross-Platform Telemetry Parity & Temperature Units *(Planned)*
+## 12. Cross-Platform Telemetry Parity & Temperature Units *(Next Up)*
 
 - `[ ]` **Linux Intel GPU & Per-Process GPU Telemetry**
   - **Target layers:** `collector-core`

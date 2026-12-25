@@ -152,7 +152,6 @@ async fn main() -> anyhow::Result<()> {
         sampler_json: supervisor.sampler_json(),
         stats: supervisor.sampler_stats(),
         alerts: supervisor.sampler_alerts(),
-        #[cfg(any(windows, test))]
         probes: supervisor.probes(),
         updater: updater.clone(),
         started: Instant::now(),
@@ -343,7 +342,9 @@ async fn main() -> anyhow::Result<()> {
                     _ = stop.notified() => break,
                     _ = ticker.tick() => {}
                 }
-                if !alerts.should_run_background_probes(Duration::from_secs(28)) {
+                if !probes.has_configured()
+                    || !alerts.should_run_background_probes(Duration::from_secs(28))
+                {
                     continue;
                 }
                 let result = probes.run().await;

@@ -14,6 +14,7 @@ interface ProbeResult {
   url: string;
   ok: boolean;
   status_code: number | null;
+  expected_status?: string | null;
   latency_ms: number;
   error: string | null;
   tls_expiry_days?: number | null;
@@ -27,6 +28,7 @@ export interface ServiceState {
   status: ServiceStatusName;
   latency: number | null;
   statusCode: number | null;
+  expectedStatus: string | null;
   error: string | null;
   checkedAt: number | null;
   tlsExpiryDays: number | null;
@@ -35,7 +37,7 @@ export interface ServiceState {
 }
 
 export interface ServicesOverall {
-  tone: "pending" | "operational" | "degraded" | "down";
+  tone: "pending" | "idle" | "operational" | "degraded" | "down";
   label: string;
 }
 
@@ -63,6 +65,8 @@ export function useProbes() {
     | undefined;
   const auth = pinia ? useAuthStore(pinia) : null;
   const state = ref<ServiceState[]>([]);
+  const loaded = ref(false);
+  const refreshing = ref(false);
   const now = ref(Date.now());
 
   let pollTimer: ReturnType<typeof setInterval> | null = null;
@@ -78,6 +82,7 @@ export function useProbes() {
     inFlight?.abort();
     const controller = new AbortController();
     inFlight = controller;
+    refreshing.value = true;
     try {
       const response = await fetch(probesUrl, {
         cache: "no-store",
@@ -94,12 +99,17 @@ export function useProbes() {
       const checkedAt = Date.now();
       lastCompletedAt = checkedAt;
       now.value = checkedAt;
-      state.value = body.probes.map((p) => ({
+      const list = Array.isArray(body.probes) ? body.probes : [];
+      state.value = list.map((p) => ({
         name: p.name,
         url: p.url,
         status: classify(p),
         latency: p.latency_ms,
         statusCode: p.status_code,
+        expectedStatus:
+          typeof p.expected_status === "string" && p.expected_status.trim()
+            ? p.expected_status.trim()
+            : null,
         error: p.error,
         checkedAt,
         tlsExpiryDays:
@@ -112,6 +122,13 @@ export function useProbes() {
             : null,
         historyMs: Array.isArray(p.history_ms) ? p.history_ms : [],
       }));
+      loaded.value = true;
+      if (state.value.length === 0) {
+        // Zero probes configured: stay completely idle with no background timers.
+        stopTimers();
+      } else {
+        startTimers();
+      }
     } catch (err) {
       if (disposed || controller.signal.aborted) return;
       const checkedAt = Date.now();
@@ -124,6 +141,7 @@ export function useProbes() {
           status: "offline",
           latency: null,
           statusCode: null,
+          expectedStatus: null,
           error: err instanceof Error ? err.message : "unreachable",
           checkedAt,
           tlsExpiryDays: null,
@@ -131,13 +149,24 @@ export function useProbes() {
           historyMs: [],
         },
       ];
+      loaded.value = true;
+      startTimers();
     } finally {
-      if (inFlight === controller) inFlight = null;
+      if (inFlight === controller) {
+        inFlight = null;
+        refreshing.value = false;
+      }
     }
   }
 
   const overall = computed<ServicesOverall>(() => {
-    if (state.value.length === 0 || state.value.every((s) => s.status === "pending")) {
+    if (!loaded.value) {
+      return { tone: "pending", label: "Checking" };
+    }
+    if (state.value.length === 0) {
+      return { tone: "idle", label: "Not configured" };
+    }
+    if (state.value.every((s) => s.status === "pending")) {
       return { tone: "pending", label: "Checking" };
     }
     const offline = state.value.filter((s) => s.status === "offline").length;
@@ -165,6 +194,7 @@ export function useProbes() {
 
   function startTimers() {
     if (disposed || document.hidden || isLocked()) return;
+    if (loaded.value && state.value.length === 0) return;
     if (pollTimer === null) {
       pollTimer = setInterval(() => void refresh(), pollInterval);
     }
@@ -175,18 +205,25 @@ export function useProbes() {
     }
   }
 
+  function resumeIfActive() {
+    if (loaded.value && state.value.length === 0) return;
+    now.value = Date.now();
+    if (lastCompletedAt === 0 || Date.now() - lastCompletedAt >= pollInterval) {
+      void refresh();
+    } else {
+      startTimers();
+    }
+  }
+
   function onVisibilityChange() {
     if (disposed) return;
     if (document.hidden || isLocked()) {
       stopTimers();
       inFlight?.abort();
       inFlight = null;
+      refreshing.value = false;
     } else {
-      now.value = Date.now();
-      if (lastCompletedAt === 0 || Date.now() - lastCompletedAt >= pollInterval) {
-        void refresh();
-      }
-      startTimers();
+      resumeIfActive();
     }
   }
 
@@ -199,12 +236,9 @@ export function useProbes() {
           stopTimers();
           inFlight?.abort();
           inFlight = null;
+          refreshing.value = false;
         } else if (!document.hidden) {
-          now.value = Date.now();
-          if (lastCompletedAt === 0 || Date.now() - lastCompletedAt >= pollInterval) {
-            void refresh();
-          }
-          startTimers();
+          resumeIfActive();
         }
       },
     );
@@ -214,7 +248,6 @@ export function useProbes() {
     document.addEventListener("visibilitychange", onVisibilityChange);
     if (!document.hidden && !isLocked()) {
       void refresh();
-      startTimers();
     }
   });
 
@@ -224,7 +257,8 @@ export function useProbes() {
     stopTimers();
     inFlight?.abort();
     inFlight = null;
+    refreshing.value = false;
   });
 
-  return { state, overall, now };
+  return { state, overall, now, loaded, refreshing, refresh };
 }

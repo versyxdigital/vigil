@@ -416,6 +416,7 @@ mod bind_tests {
                 status_code: Some(502),
                 latency_ms: 210,
                 error: None,
+                expected_status: None,
                 tls_expiry_days: None,
                 uptime_percent: None,
                 history_ms: Vec::new(),

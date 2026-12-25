@@ -1925,6 +1925,8 @@ fn service_row(probe: &ProbeResult) -> ServiceRow {
         probe
             .error
             .clone()
+            .filter(|e| !e.is_empty())
+            .or_else(|| probe.status_code.map(|code| format!("HTTP {code}")))
             .unwrap_or_else(|| "no response".to_string())
     } else {
         probe.latency_ms.to_string()
@@ -2841,6 +2843,7 @@ mod tests {
             url: "https://example.com".into(),
             ok,
             status_code: ok.then_some(200),
+            expected_status: None,
             latency_ms,
             error: None,
             tls_expiry_days: None,
@@ -2860,6 +2863,22 @@ mod tests {
         assert_eq!(down.status, status::OFFLINE);
         assert_eq!(down.detail, "no response");
         assert_eq!(down.code, "");
+
+        let mut http_fail = probe(false, 80);
+        http_fail.status_code = Some(502);
+        let http_fail_row = service_row(&http_fail);
+        assert_eq!(http_fail_row.status, status::OFFLINE);
+        assert_eq!(http_fail_row.code, "502");
+        assert_eq!(http_fail_row.detail, "HTTP 502");
+
+        let mut mismatch = probe(false, 45);
+        mismatch.status_code = Some(302);
+        mismatch.expected_status = Some("200".into());
+        mismatch.error = Some("expected 200".into());
+        let mismatch_row = service_row(&mismatch);
+        assert_eq!(mismatch_row.status, status::OFFLINE);
+        assert_eq!(mismatch_row.code, "302");
+        assert_eq!(mismatch_row.detail, "expected 200");
 
         // TLS expiry badge thresholds match alerts.rs (<= 14 d warn, <= 3 d crit).
         assert_eq!(format_tls_badge(None), ("".into(), 0));
