@@ -1225,7 +1225,8 @@ npm run test:e2e     # the dashboard in a real browser
 `npm run test:e2e` is a Playwright smoke test in Chromium (run
 `npx playwright install chromium` once first). It starts the dev server
 on :8888, or uses one already running there, and answers every API call
-itself, so no collector is needed. CI doesn't run it.
+itself, so no collector is needed. CI runs it in headless Chromium as
+part of the `dashboard` job on `main`, `develop` and pull requests.
 
 `npm run dev` forwards `/system`, `/worker`, `/connect` and the other API
 paths to Vigil on `127.0.0.1:4500`, so run it alongside

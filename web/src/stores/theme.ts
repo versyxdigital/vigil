@@ -101,9 +101,6 @@ export const useThemeStore = defineStore("theme", {
       body.dataset.theme = active;
       this.active = active;
     },
-    getActiveTheme(): ActiveTheme {
-      return isActiveTheme(body.dataset.theme) ? body.dataset.theme : "dark";
-    },
   },
   persist: {
     storage: localStorage,

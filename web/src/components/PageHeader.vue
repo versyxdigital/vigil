@@ -54,12 +54,6 @@ withDefaults(
   letter-spacing: -0.01em;
   color: var(--text-primary);
 }
-body[data-theme="dark"] .page-header:not(.is-compact) .page-title {
-  color: var(--text-primary);
-}
-body[data-theme="dark"] .page-header:not(.is-compact) .eyebrow {
-  color: var(--text-muted);
-}
 
 @media (max-width: 575.98px) {
   .page-title { font-size: var(--fs-body); }

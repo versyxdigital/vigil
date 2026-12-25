@@ -2,7 +2,7 @@
 
 This document tracks prioritised features, compact desktop ergonomics, HUD strip
 upgrades, telemetry parity, and platform improvements for **Vigil** (current
-release: **v1.10.0**).
+release: **v1.10.1**).
 
 > **For contributors & AI coding agents:** Consult this roadmap before planning
 > or scoping new feature work, work through prioritised milestones in order
@@ -145,3 +145,56 @@ Vigil ships as one self-contained Rust binary organised across three surfaces:
 - `[x]` **Follow Windows System Theme (Auto Light / Dark)** *(v1.10.0)*
   - **Target layers:** `collector-core`, `native-desktop`, `web-dashboard`
   - **Scope:** Added `ThemeMode` (`Dark`, `Light`, `Auto`, persisted backwards-compatibly in `window.json` via `theme` alongside legacy `light`) that reads Windows' `AppsUseLightTheme` registry preference (`desktop::system_prefers_dark`) and listens live to `WM_SETTINGCHANGE` (`ImmersiveColorSet`) on `VigilCollectorTray`, keeping Compact (title-bar cycling button, `T` shortcut, and `Theme ▸` menu), Settings (3-way `Dark | Light | Auto` picker), WebView2 (`theme:dark` / `theme:light` / `theme:auto` IPC and `{ mode, active }` `vigil:theme` events), and standalone browser `matchMedia` Auto mode in lockstep.
+
+---
+
+## 10. Codebase Hygiene & Verification Hardening *(Shipped in v1.10.1)*
+
+- `[x]` **Dead-Code Sweep & Dashboard Documentation Sync** *(v1.10.1)*
+  - **Target layers:** `web-dashboard`
+  - **Scope:** Removed unused `web/src/interfaces/ColorMap.ts`, legacy helpers/types/actions (`mapTextContrast`, `mapSpeedtestColor`, `SystemMetrics`/`SystemMetric`/`SystemMetricTrack`, `useSystemStore::setConnectionType`, `useThemeStore::getActiveTheme`, unused `HttpMaker` verb methods, dead `BarChart`/`PieChart`/`DataTable` props and vertical/nested modes, duplicate `formatAdapterRate`), unused `@fortawesome/free-regular-svg-icons` dependency, 34 unused Font Awesome icon imports, dead SCSS/duplicate dark-theme rules, and stale legacy references/`## Leftovers` in `docs/the-dashboard.md`; added `color-map` and bidirectional `icons` registry unit tests.
+- `[x]` **Backend Unit-Test Coverage Gaps** *(v1.10.1)*
+  - **Target layers:** `collector-core`
+  - **Scope:** Added unit tests covering WebSocket upgrades, capacity caps (preserving worker IDs on `503`), `POST /worker` end-to-end handshake, live `WsSystemView` push/interval updates, client/abrupt close, `1001` shutdown close, and `1008` auth-epoch close (`src/server/ws.rs`); single-use worker ID generation, claiming, and expiry (`src/server/worker.rs`); `control::guard` exercised end-to-end as axum middleware on `private_router` (`src/server/control.rs`); and direct `collect_top`, `collect_top_cpu`, `collect_top_gpu`, `detect_pss`, `smaps_rollup` PSS parsing, ascending PSS detection, and streaming PSS top-N bound coverage (`src/metrics/process.rs`).
+- `[x]` **Playwright E2E Smoke Suite in CI** *(v1.10.1)*
+  - **Target layers:** `web-dashboard`
+  - **Scope:** Wired `npm run test:e2e` (`web/e2e/dashboard.spec.ts`) into `.github/workflows/ci.yml`'s `dashboard` job with OS/arch/version-keyed `chromium-headless-shell` caching, failure-only trace artifact upload, interactive live ↔ static navbar toggle coverage, compact-window `pageerror` checks, and deterministic disconnect reconnects; synced `README.md`, `web/README.md`, `docs/the-dashboard.md`, `docs/ARCHITECTURE.md`, and `AGENTS.md`.
+
+---
+
+## 11. Flexible Alerting, Probes & Turnkey Defaults *(Next Up)*
+
+- `[ ]` **Turnkey First-Run Polish with Empty Default Probes**
+  - **Target layers:** `collector-core`, `native-desktop`, `web-dashboard`
+  - **Scope:** Replace the personal default probe targets (`edcs.app` and `api.edcs.app`) in `src/config.rs` with an empty default probe list for fresh installations while preserving any existing probes in `settings.json`, and ensure Compact, Settings, and the web dashboard (`ServiceStatus` / `CompactServices`) present clean, helpful empty states with zero unnecessary probe polling when none are configured.
+- `[ ]` **Per-Rule Alert Toggles & Webhook Authorisation Header**
+  - **Target layers:** `collector-core`, `native-desktop`, `web-dashboard`
+  - **Scope:** Add optional per-rule alert enable/disable toggles in `AlertSettings` (`src/config.rs`, `src/alerts.rs`, native and web Settings) so individual rules (CPU/GPU/RAM/disk utilisation, temperatures, swap pressure, low battery, Linux PSI, network error bursts, fast-filling disks, slow probes, service outages, and TLS expiry) can be disabled without muting all alerts, plus an optional custom `Authorization` header (e.g. Bearer token for private `ntfy` or authenticated webhook endpoints) redacted from `Debug`, logs, and diagnostics exports.
+- `[ ]` **Configurable Expected HTTP Status Codes on Service Probes**
+  - **Target layers:** `collector-core`, `native-desktop`, `web-dashboard`
+  - **Scope:** Allow each HTTP/HTTPS probe in `settings.json` and Settings to specify optional expected status codes or ranges (defaulting to standard `2xx`/`3xx` when unset, backwards-compatible with existing configs), validated in `Settings::validate`, evaluated in `ProbeRunner` (`src/server/probes.rs`), and surfaced clearly on failure in Compact and the web dashboard.
+
+---
+
+## 12. Cross-Platform Telemetry Parity & Temperature Units *(Planned)*
+
+- `[ ]` **Linux Intel GPU & Per-Process GPU Telemetry**
+  - **Target layers:** `collector-core`
+  - **Scope:** Extend Linux GPU collection (`src/metrics/gpu_linux.rs`, `src/metrics/gpu_nvidia_linux.rs`) to read Intel GPUs (`i915` / `xe` DRM sysfs and `hwmon`, respecting runtime-PM suspend status) alongside AMD and NVIDIA, and collect Linux per-process GPU utilisation (`fdinfo` for AMD/Intel and NVML for NVIDIA) to populate `processes_by_gpu` and `Process.gpu` on Linux while preserving dormant scan throttling.
+- `[ ]` **macOS Disk I/O, Network Counters & Apple Silicon GPU Telemetry**
+  - **Target layers:** `collector-core`
+  - **Scope:** Close the remaining macOS collector gaps (`src/metrics/disk.rs`, `src/metrics/net.rs`, `src/metrics/gpu.rs`) without requiring elevated privileges: disk read/write throughput and IOPS via `IOKit` (`IOBlockStorageDriver`), network link speed and packet drop/error counters, and Apple Silicon GPU utilisation and temperature via `IOKit` / `IOReport` (falling back gracefully on unsupported hardware).
+- `[ ]` **Display Temperature Unit Toggle (`°C` / `°F`)**
+  - **Target layers:** `collector-core`, `native-desktop`, `web-dashboard`
+  - **Scope:** Add a persisted temperature display unit preference (`°C` default or `°F`) across Compact (cards, tooltips, and Temps-mode sparkline inspection), the 36 px HUD strip, Settings, and the web dashboard (stat cards, disk list, and Temps-mode live charts), keeping wire JSON payloads, Prometheus `GET /metrics`, and `settings.json` thresholds canonical in `°C` and converting cleanly at presentation boundaries.
+
+---
+
+## 13. Multi-Platform Releases & Package Managers *(Planned · Feature-Complete Target)*
+
+- `[ ]` **Linux & macOS Release Binaries**
+  - **Target layers:** `collector-core`, `native-desktop`, `web-dashboard`
+  - **Scope:** Extend `.github/workflows/release.yml` to build, smoke-test, and publish prebuilt Linux (`x86_64` and `aarch64`) and macOS (`arm64` and `x86_64`) archives alongside Windows `vigil.exe` with unified `SHA256SUMS.txt` verification, keeping the Windows self-updater's `vigil.exe` asset matching and PE/SHA-256 verification (`src/updater.rs`) intact.
+- `[ ]` **Package Manager Distribution (WinGet, Scoop, Homebrew & `.deb`)**
+  - **Target layers:** `collector-core`, `native-desktop`, `web-dashboard`
+  - **Scope:** Add reproducible packaging templates and release automation for Windows WinGet and Scoop manifests, a macOS Homebrew formula, and Linux `.deb` packages (bundling `systemd/vigil.service`), with installation and upgrade instructions in `README.md` to mark Vigil feature-complete.

@@ -163,10 +163,4 @@ const pressureSummary = computed(() => {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: var(--fs-caption);
 }
-
-body[data-theme="dark"] .distro       { color: var(--text-primary); }
-body[data-theme="dark"] .metric-label { color: var(--text-muted); }
-body[data-theme="dark"] .metric-rows  { border-top-color: var(--border-subtle); }
-body[data-theme="dark"] .row-label    { color: var(--text-muted); }
-body[data-theme="dark"] .row-value    { color: var(--text-secondary); }
 </style>

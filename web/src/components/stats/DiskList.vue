@@ -203,16 +203,7 @@ const size = (gib: number) => formatSize(gib, "GiB", 1);
   padding: 1rem 0;
 }
 
-body[data-theme="dark"] .disk-mount { color: var(--text-primary); }
-body[data-theme="dark"] .disk-sub   { color: var(--text-muted); }
-body[data-theme="dark"] .disk-fs    {
-  background: var(--border-default);
-  color: var(--text-secondary);
-}
-body[data-theme="dark"] .disk-usage          { color: var(--text-secondary); }
-body[data-theme="dark"] .disk-usage .total   { color: var(--text-muted); }
-body[data-theme="dark"] .disk-usage .unit    { color: var(--text-dim); }
-body[data-theme="dark"] .disk-usage .separator { color: var(--text-dim); }
-body[data-theme="dark"] .disk-bar    { background: var(--border-default); }
-body[data-theme="dark"] .disk-empty  { color: var(--text-muted); }
+body[data-theme="dark"] .disk-fs          { background: var(--border-default); }
+body[data-theme="dark"] .disk-usage .total { color: var(--text-muted); }
+body[data-theme="dark"] .disk-bar          { background: var(--border-default); }
 </style>

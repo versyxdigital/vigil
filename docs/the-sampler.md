@@ -805,14 +805,12 @@ pin the temperature and `null`-or-left-out rules above.
 | [metrics/cpu.rs](../src/metrics/cpu.rs) | 4 | brand strings tidied into models, per-core sanitisation, Unix component plausibility filtering, thermal-zone parsing |
 | [metrics/mod.rs](../src/metrics/mod.rs) | 1 | `without_marks` |
 | [metrics/platform.rs](../src/metrics/platform.rs) | 1 | `format_uptime` |
-| [metrics/process.rs](../src/metrics/process.rs) | 2 | deterministic tie-breaking for memory/CPU lists, instance counts and the order of the list by GPU |
+| [metrics/process.rs](../src/metrics/process.rs) | 8 | member-PID selection, deterministic tie-breaking for memory/CPU/GPU lists, `smaps_rollup` PSS parsing, ascending PSS detection (`detect_pss_with`), streaming PSS top-N bound (`rank_top_pss`), empty-system handling, and direct `collect_top` / `collect_top_cpu` / `collect_top_gpu` / `detect_pss` collection on the live host |
 
 `gpu_counters.rs`, `gpu_nvidia_linux.rs` and `temp_parse.rs` are compiled
 under `cfg(test)` on every platform, as are the pure parsers in `disk.rs`,
-`battery.rs`, `pressure.rs` and `net.rs`, so their tests run anywhere.
-`pdh.rs` has no unit tests, and nothing unit-tests `collect_top`,
-`collect_top_cpu`, `collect_top_gpu`, `detect_pss` or the streaming PSS
-loop.
+`battery.rs`, `pressure.rs`, `net.rs` and `process.rs`, so their tests run
+anywhere. `pdh.rs` has no unit tests.
 
 ## Performance budget
 

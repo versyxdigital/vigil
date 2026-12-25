@@ -12,7 +12,7 @@ const loader = useLoadingStore();
     <div class="mask">
       <font-awesome-icon
         v-if="loader.error"
-        icon="fa-solid fa-exclamation-triangle"
+        icon="fa-solid fa-triangle-exclamation"
         class="text-danger fa-4x"
       />
       <div class="loader" v-else>

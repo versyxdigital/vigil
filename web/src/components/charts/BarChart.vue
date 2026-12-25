@@ -12,13 +12,8 @@ const valueOf = (d: Datum, key: string): number => {
 
 const props = withDefaults(
   defineProps<{
-    metric?: string;
     id: string;
-    title?: string;
     series: Datum[];
-    legend?: boolean;
-    yAxisText?: string;
-    xAxisText?: string;
     sortKey?: string;
     sortOrder?: "asc" | "desc";
     topN?: number;
@@ -186,18 +181,5 @@ const hovered = ref<string | null>(null);
   .bar-value {
     font-size: 0.85rem;
   }
-}
-
-body[data-theme="dark"] .bar-rank-num {
-  color: var(--text-muted);
-}
-body[data-theme="dark"] .bar-name {
-  color: var(--text-secondary);
-}
-body[data-theme="dark"] .bar-value {
-  color: var(--text-primary);
-}
-body[data-theme="dark"] .bar-track {
-  background: var(--bg-elevated);
 }
 </style>

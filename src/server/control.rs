@@ -878,4 +878,401 @@ mod tests {
         let err = c.panel.snooze_alerts(2000).unwrap_err();
         assert_eq!(err.code, StatusCode::BAD_REQUEST);
     }
+
+    async fn spawn_private_server() -> (
+        u16,
+        Control,
+        Arc<tokio::sync::Notify>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use std::sync::atomic::AtomicU64;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let sampler = crate::sampler::Sampler::new(
+            1.0,
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        );
+        let alerts = sampler.alerts();
+        let probes = Arc::new(ProbeRunner::new(
+            crate::server::probes_client().expect("probes client"),
+        ));
+        let (commands, _) = mpsc::unbounded_channel();
+        let (_, status) = watch::channel(Status::default());
+        let control = Control {
+            token: "secret-token".into(),
+            port,
+            panel: Panel {
+                commands,
+                status,
+                active_ws: Arc::new(AtomicUsize::new(0)),
+                max_ws: Arc::new(AtomicUsize::new(20)),
+                sampler_json: sampler.json(),
+                stats: sampler.stats(),
+                alerts: alerts.clone(),
+                probes: probes.clone(),
+                updater: UpdateManager::for_tests(),
+                started: Instant::now(),
+            },
+        };
+        let (_, closing) = watch::channel(false);
+        let state = crate::server::AppState {
+            sampler_json: sampler.json(),
+            stats: sampler.stats(),
+            demand: sampler.demand(),
+            history: Arc::new(crate::history::HistoryStore::with_capacity(8)),
+            alerts,
+            probes,
+            workers: Arc::new(crate::server::worker::WorkerRegistry::new()),
+            max_ws: Arc::new(AtomicUsize::new(8)),
+            push_interval_ms: Arc::new(AtomicU64::new(1000)),
+            active_ws: Arc::new(AtomicUsize::new(0)),
+            closing,
+            auth_epoch: None,
+        };
+        let app = crate::server::private_router(state, control.clone());
+        let stop = Arc::new(tokio::sync::Notify::new());
+        let stop_rx = stop.clone();
+        let task = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async move { stop_rx.notified().await })
+                .await
+                .unwrap();
+        });
+        (port, control, stop, task)
+    }
+
+    async fn raw_http(port: u16, raw_request: &str) -> (u16, String) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        stream.write_all(raw_request.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            stream.read_to_end(&mut buf),
+        )
+        .await
+        .expect("timed out reading raw HTTP response")
+        .unwrap();
+        let text = String::from_utf8_lossy(&buf).into_owned();
+        let status = text
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse().ok())
+            .expect("HTTP status code");
+        (status, text)
+    }
+
+    #[tokio::test]
+    async fn guard_middleware_rejects_disallowed_or_missing_host() {
+        let (port, _control, stop, task) = spawn_private_server().await;
+
+        // HTTP/1.0 without Host passes hyper straight to ``control::guard``,
+        // verifying the middleware's missing-Host rejection directly.
+        let (status, body) = raw_http(port, "GET /control/status HTTP/1.0\r\n\r\n").await;
+        assert_eq!(status, 403);
+        assert!(body.contains("This address isn't served here."), "{body}");
+
+        let (status, body) = raw_http(
+            port,
+            &format!(
+                "GET /control/status HTTP/1.1\r\nHost: evil.example:{port}\r\n\
+                 Authorization: Bearer secret-token\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(status, 403);
+        assert!(body.contains("This address isn't served here."), "{body}");
+
+        // Disallowed Host is also rejected on /control/session before the handler runs.
+        let (status, body) = raw_http(
+            port,
+            &format!(
+                "GET /control/session?token=secret-token HTTP/1.1\r\n\
+                 Host: evil.example:{port}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(status, 403);
+        assert!(body.contains("This address isn't served here."), "{body}");
+
+        let wrong_port = port.wrapping_add(1).max(1);
+        let (status, body) = raw_http(
+            port,
+            &format!(
+                "GET /control/status HTTP/1.1\r\nHost: 127.0.0.1:{wrong_port}\r\n\
+                 Authorization: Bearer secret-token\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(status, 403);
+        assert!(body.contains("This address isn't served here."), "{body}");
+
+        // Valid Hosts (case-insensitive localhost and IPv6 loopback) pass the
+        // Host check and reach token validation (401 without credentials).
+        for host in [format!("LOCALHOST:{port}"), format!("[::1]:{port}")] {
+            let (status, _) = raw_http(
+                port,
+                &format!(
+                    "GET /control/status HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+                ),
+            )
+            .await;
+            assert_eq!(status, 401, "expected 401 for allowed Host {host}");
+        }
+
+        stop.notify_one();
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn guard_middleware_session_endpoint_exchanges_token_for_cookie() {
+        let (port, _control, stop, task) = spawn_private_server().await;
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+
+        // /control/session bypasses guard's token gate and validates the query token itself.
+        let bad = client
+            .get(format!(
+                "http://127.0.0.1:{port}/control/session?token=wrong"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), 401);
+        assert!(bad.headers().get(reqwest::header::SET_COOKIE).is_none());
+        let bad_body: serde_json::Value =
+            serde_json::from_slice(&bad.bytes().await.unwrap()).unwrap();
+        assert_eq!(bad_body["error"], "That link has expired.");
+
+        // Valid token redirects to / with an HttpOnly SameSite=Strict session cookie.
+        let root = client
+            .get(format!(
+                "http://127.0.0.1:{port}/control/session?token=secret-token"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(root.status(), 303);
+        assert_eq!(root.headers().get(reqwest::header::LOCATION).unwrap(), "/");
+        assert_eq!(
+            root.headers().get(reqwest::header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
+        let set_cookie = root
+            .headers()
+            .get(reqwest::header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            set_cookie.starts_with("vigil_session=secret-token;"),
+            "{set_cookie}"
+        );
+        assert!(set_cookie.contains("HttpOnly"), "{set_cookie}");
+        assert!(set_cookie.contains("SameSite=Strict"), "{set_cookie}");
+
+        // Round-tripping the issued Set-Cookie pair unlocks /control/status.
+        let cookie_pair = set_cookie.split(';').next().unwrap();
+        let status = client
+            .get(format!("http://127.0.0.1:{port}/control/status"))
+            .header(reqwest::header::COOKIE, cookie_pair)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(status.status(), 200);
+
+        // next=settings redirects to /settings; arbitrary/external next falls back to /.
+        let settings = client
+            .get(format!(
+                "http://127.0.0.1:{port}/control/session?token=secret-token&next=settings"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(settings.status(), 303);
+        assert_eq!(
+            settings.headers().get(reqwest::header::LOCATION).unwrap(),
+            "/settings"
+        );
+
+        let external = client
+            .get(format!(
+                "http://127.0.0.1:{port}/control/session?token=secret-token&next=http://evil.example"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(external.status(), 303);
+        assert_eq!(
+            external.headers().get(reqwest::header::LOCATION).unwrap(),
+            "/"
+        );
+
+        stop.notify_one();
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn guard_middleware_enforces_token_and_csrf_origin_rules() {
+        let (port, control, stop, task) = spawn_private_server().await;
+        let client = reqwest::Client::new();
+        let base = format!("http://127.0.0.1:{port}");
+
+        // Unauthenticated requests to both control and dashboard routes are refused with 401.
+        assert_eq!(
+            client
+                .get(format!("{base}/control/status"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+        assert_eq!(
+            client
+                .get(format!("{base}/"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+        assert_eq!(
+            client
+                .get(format!("{base}/control/status"))
+                .bearer_auth("wrong-token")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+        assert_eq!(
+            client
+                .get(format!("{base}/control/status"))
+                .header(reqwest::header::COOKIE, "vigil_session=wrong-token")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+
+        // Bearer header authorises GET and mutating POST even when Origin is foreign.
+        let status_res = client
+            .get(format!("{base}/control/status"))
+            .bearer_auth("secret-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(status_res.status(), 200);
+        let body: serde_json::Value =
+            serde_json::from_slice(&status_res.bytes().await.unwrap()).unwrap();
+        assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
+
+        let bearer_post = client
+            .post(format!("{base}/control/alerts/snooze"))
+            .bearer_auth("secret-token")
+            .header(reqwest::header::ORIGIN, "http://evil.example")
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(r#"{"minutes":15}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bearer_post.status(), 200);
+        assert!(control.panel.status().alerts_snoozed_until_ms.is_some());
+
+        // Cookie auth authorises safe methods (GET, OPTIONS) even with foreign Origin.
+        let cookie_get = client
+            .get(format!("{base}/control/status"))
+            .header(reqwest::header::COOKIE, "vigil_session=secret-token")
+            .header(reqwest::header::ORIGIN, "http://evil.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cookie_get.status(), 200);
+
+        let cookie_options = client
+            .request(reqwest::Method::OPTIONS, format!("{base}/system"))
+            .header(reqwest::header::COOKIE, "vigil_session=secret-token")
+            .header(reqwest::header::ORIGIN, "http://evil.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cookie_options.status(), 204);
+
+        // Cookie auth on mutating POST/PUT rejects foreign or "null" Origin (403)
+        // without mutating state.
+        for bad_origin in ["http://evil.example", "null"] {
+            let cross_site = client
+                .post(format!("{base}/control/alerts/snooze"))
+                .header(reqwest::header::COOKIE, "vigil_session=secret-token")
+                .header(reqwest::header::ORIGIN, bad_origin)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(r#"{"minutes":0}"#)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(cross_site.status(), 403, "origin={bad_origin}");
+            let err_body: serde_json::Value =
+                serde_json::from_slice(&cross_site.bytes().await.unwrap()).unwrap();
+            assert_eq!(err_body["error"], "That request came from another site.");
+        }
+        assert!(
+            control.panel.status().alerts_snoozed_until_ms.is_some(),
+            "rejected cross-site request must not clear snooze"
+        );
+
+        let cross_site_put = client
+            .put(format!("{base}/control/settings"))
+            .header(reqwest::header::COOKIE, "vigil_session=secret-token")
+            .header(reqwest::header::ORIGIN, "http://evil.example")
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(r#"{}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cross_site_put.status(), 403);
+
+        // Cookie auth on mutating POST succeeds with matching Origin (IPv4 or IPv6
+        // loopback) or omitted Origin.
+        for allowed_origin in [base.clone(), format!("http://[::1]:{port}")] {
+            let same_origin = client
+                .post(format!("{base}/control/alerts/snooze"))
+                .header(reqwest::header::COOKIE, "vigil_session=secret-token")
+                .header(reqwest::header::ORIGIN, &allowed_origin)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(r#"{"minutes":0}"#)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(same_origin.status(), 200, "origin={allowed_origin}");
+            assert_eq!(control.panel.status().alerts_snoozed_until_ms, None);
+        }
+
+        let no_origin = client
+            .post(format!("{base}/control/alerts/snooze"))
+            .header(reqwest::header::COOKIE, "vigil_session=secret-token")
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(r#"{"minutes":30}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(no_origin.status(), 200);
+        assert!(control.panel.status().alerts_snoozed_until_ms.is_some());
+
+        stop.notify_one();
+        task.await.unwrap();
+    }
 }

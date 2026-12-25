@@ -1,5 +1,3 @@
-import type { SystemMetric, SystemMetricTrack } from "./types/SystemTypes";
-
 export interface CpuInformation {
   /** The processor's model, e.g. "Intel Core i7-11700". Empty where it
    *  doesn't say; older collectors leave it out. */
@@ -132,9 +130,4 @@ export interface ProcessInformation {
   gpu?: number;
   /** Number of grouped processes sharing this name when more than one. */
   count?: number;
-}
-
-export interface SystemMetrics {
-  metric: SystemMetric;
-  track: SystemMetricTrack;
 }

@@ -238,9 +238,6 @@ const formatSuffix = computed(() => props.format.replace("{y}", "").trim());
   display: inline-block;
 }
 
-body[data-theme="dark"] .gauge-title {
-  color: var(--text-muted);
-}
 body[data-theme="dark"] .gauge-svg-wrap {
   color: #ffffff;
 }

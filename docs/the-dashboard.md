@@ -38,16 +38,14 @@ web/src
 ├── composables/       useWindowFrame, useCompactLayout, useProbes, useEvents, useDocumentTitle
 ├── components/        SiteNavbar (with diagnostics export & Sign Out), SiteFooter, SiteLogo,
 │   │                  PageHeader, PageLoading, AuthGate, SectionHeader, ServiceStatus,
-│   │                  IncidentTimeline, DataTable, SortToolbar (unused)
+│   │                  IncidentTimeline, DataTable
 │   ├── stats/         StatCard, PlatformDetail, CpuDetail, GpuDetail, UsageDetail, DiskList
 │   ├── charts/        GaugeChart, RealtimeLineChart, NetworkTrafficChart, DiskIoChart,
 │   │                  BarChart, PieChart
 │   └── compact/       CompactDashboard, CompactCard, SparkLine, CompactProcesses, CompactServices
 ├── utilities/         frame-loop, chart-window, csv-export, diagnostics, hardware, format-size,
 │                      format-rate, usage, color-map, icons, resize-observer
-├── plugins/           http.ts (native fetch wrapper the system store uses), websocket.ts (unused)
-├── injection.ts       provide/inject keys for the two plugins (unused)
-├── enums/             status codes the plugins switch on; SystemMetrics (unused)
+├── plugins/           http.ts (native fetch GET wrapper the system store uses)
 ├── interfaces/        payload and control API types
 └── assets/            main.scss (light base, window rules), dark.scss, _variables.scss
 ```
@@ -84,7 +82,7 @@ talks to whichever listener served it and has no API URL settings.
 |---|---|---|---|
 | `app.name` | `VITE_APP_NAME` | `Vigil` | Navbar eyebrow, the footer's "Powered by" link, the tab title suffix (`Host Overview \| Vigil`) |
 | `app.title` | `VITE_APP_TITLE` | `System Monitor` | Navbar title |
-| `app.version` | `VITE_APP_VERSION` (set by `build.rs` to the crate version), else `APP_VERSION` in `version.ts` | `1.10.0` | Footer pill `v…` |
+| `app.version` | `VITE_APP_VERSION` (set by `build.rs` to the crate version), else `APP_VERSION` in `version.ts` | `1.10.1` | Footer pill `v…` |
 | `app.deployment` | `VITE_DEPLOY_REGION`, `VITE_DEPLOY_INSTANCE` | empty | One navbar chip `REGION · INSTANCE` (upper-cased, hidden in the compact layout), and a footer pill each |
 | `api.connectionType` | `VITE_CONNECTION_TYPE` | `websocket` | The mode of a browser's first visit to that origin only (see [Stores](#stores)) |
 | `api.urls` | origin | — | `http`, `worker` (`/worker`), `websocket` (`ws(s)://…/connect`) |
@@ -93,7 +91,7 @@ talks to whichever listener served it and has no API URL settings.
 
 In the full dashboard's window the navbar's brand is the logo alone
 (`PageHeader` is left out), so neither name nor title appears there.
-Under `npm run dev` the footer shows `1.10.0` unless `VITE_APP_VERSION` is
+Under `npm run dev` the footer shows `1.10.1` unless `VITE_APP_VERSION` is
 set.
 
 ## Routing
@@ -117,7 +115,7 @@ title (`Host Overview | Vigil`, `Settings | Vigil`).
 |---|---|---|
 | `system` ([system.ts](../web/src/stores/system.ts)) | `data` (the last `/system`), `realtime` (the last WebSocket frame), `history`, `longHistory` (non-reactive via `markRaw`), `historySeeded`, `historyHydrated`, `connection`, `connectionType`, `live`, `failed`, `running`, `poll`, `retry` and `retryDelay` (the back-off), `overdue` and `frameGaps` (the watchdog), `attempt`; the getter `status` for the chip | `system`: `{connectionType}` |
 | `theme` ([theme.ts](../web/src/stores/theme.ts)) | `theme`, `active` | `theme`: `{theme, active}` |
-| `control` ([control.ts](../web/src/stores/control.ts)) | `available`, `status`, `settings`, `logs`, `newestLog` | nothing |
+| `control` ([control.ts](../web/src/stores/control.ts)) | `available`, `status`, `settings`, `update`, `logs`, `newestLog` | nothing |
 | `auth` ([auth.ts](../web/src/stores/auth.ts)) | `required`, `authenticated`, `checked`, `busy`, `error`, and `locked` getter for optional `api_token` sessions (`GET /auth/status`, `POST /auth`, `DELETE /auth`) | nothing (`HttpOnly` cookie `vigil_auth`) |
 | `loading` ([loading.ts](../web/src/stores/loading.ts)) | `loaded`, `error`, `message` for the overlay; `toggle()` clears `error` | nothing |
 
@@ -614,6 +612,7 @@ folders. CI runs, in `web/`:
 npm run type-check                               # vue-tsc
 npx vitest run --environment jsdom --root src/   # unit tests, once
 npm run build-only
+npm run test:e2e                                 # Playwright smoke test in Chromium
 ```
 
 `npm run test:unit` is the same Vitest run in watch mode. The specs cover
@@ -627,10 +626,12 @@ detect deduplication and retry on transient errors, save, errors, logs, and
 all updater actions + skipped-version suppression;
 theme: default, dark/light/auto cycle, matchMedia Auto listener, IPC, no echo; loading), `useCompactLayout`,
 `useProbes` (visibility pause/resume, 401 auth locking, unmount abort),
-`useEvents` (poll cadence, skew alignment, snooze state, auth pause), the
+`useEvents` (poll cadence, skew alignment, snooze state, auth pause),
+`plugins/http` (query params, network and HTTP error propagation), the
 utilities (`frame-loop` with fake timers, `csv-export` RFC 4180 serialisation,
 `diagnostics` Markdown/JSON export and probe URL sanitisation, `hardware`,
-`format-size`, `format-rate`, `chart-window` hover/summary helpers), the live
+`format-size`, `format-rate`, `usage`, `color-map`, `icons` library
+completeness, `chart-window` hover/summary helpers), the live
 charts' readout arrows, pause behaviour and unmount/intro lifecycle
 (`NetworkTrafficChart`, `DiskIoChart`, `RealtimeLineChart`, `BarChart`,
 `PieChart`), `IncidentTimeline` (snooze pill & incident rendering),
@@ -655,9 +656,10 @@ server on port 8888 with `VIGIL_COLLECTOR_URL=http://127.0.0.1:9`, where
 nothing listens, so a call the test doesn't answer fails rather than
 reaching a real collector. Outside CI it uses a dev server already on
 8888 instead, with that server's own proxy. The test answers `/system`,
-`/probes`, `/worker`, `/control` (404, as on the public server) and the
-`/connect` WebSocket itself, in the browser. Every test also checks that
-the page threw nothing. The five tests:
+`/probes`, `/events`, `/history`, `/auth/status`, `/worker`, `/control`
+(404, as on the public server) and the `/connect` WebSocket itself, in
+the browser. Every test also checks that the page threw nothing. The six
+tests:
 
 - **Live:** the LIVE chip, the four stat cards, every section header, the
   uptime from the feed, the service row, the readouts' arrows and three
@@ -665,6 +667,9 @@ the page threw nothing. The five tests:
 - **Static**, from the mode remembered in `localStorage`: the STATIC
   chip, the cards without the live charts, no `/worker` call and no
   socket.
+- **Live ↔ static switching:** toggling the navbar connection switch
+  closes the WebSocket, hides the live charts, updates `localStorage` to
+  `"http"`, and switching back opens a fresh worker id and socket.
 - **Threshold colouring in the compact window:** at 420×650 with
   `window.ipc`, the title-bar status dot and assistive text, and live
   `usage_thresholds` applying critical styling to the CPU compact card.
@@ -674,11 +679,12 @@ the page threw nothing. The five tests:
 - **Reconnect after the feed goes quiet:** the page closes the silent
   socket itself and is LIVE again on a second worker id.
 
-Run `npx playwright install chromium` once first. CI doesn't run it.
-Where Playwright's own Chromium won't install (seen with very new Node.js
-versions), the suite also runs in an installed Google Chrome, with a
-config of your own that extends `playwright.config.ts` and sets
-`use.channel` to `"chrome"`.
+Run `npx playwright install chromium` once first locally. CI runs
+`npm run test:e2e` automatically in the `dashboard` job with a cached
+Chromium install. Where Playwright's own Chromium won't install (seen
+with very new Node.js versions), the suite also runs in an installed
+Google Chrome, with a config of your own that extends
+`playwright.config.ts` and sets `use.channel` to `"chrome"`.
 
 ## Development workflow
 
@@ -724,20 +730,3 @@ Windows targets, when `Cargo.toml` or `SOURCE_DATE_EPOCH` changes.
   `prebuild`, rewrites the tracked `src/version.ts` from
   `web/package.json`. `build.rs` uses `build-only` so it never touches
   `web/src`, which would rerun it on every cargo invocation.
-
-## Leftovers
-
-Code a maintainer might take for a feature:
-
-- [plugins/websocket.ts](../web/src/plugins/websocket.ts)'s
-  `WebsocketMaker` never opens a socket; the system store opens its own.
-  `main.ts` provides it and `http` (`useWebsocket`, `useHttp`, keys in
-  `injection.ts`), but nothing injects them.
-- The system store's `setConnectionType` has no caller; `connect()` sets
-  `connectionType` itself.
-- `main.scss` draws `.settings-root` at `zoom: 0.8` under
-  `html.vigil-compact`, but `vigil-compact` is set only in the full
-  dashboard's window, where the gear opens the native Settings window, so
-  the Settings page is never drawn there and the rule never applies.
-- `SortToolbar.vue` and the usage, speedtest and contrast maps in
-  `color-map.ts` are unused.

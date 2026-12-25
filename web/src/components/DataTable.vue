@@ -27,12 +27,9 @@ function sortRows<T extends Record<string, unknown>>(
 }
 
 const props = defineProps<{
-  type: string;
-  data: any;
-  nested?: boolean;
+  data: ReadonlyArray<object>;
   sortKey?: string;
   sortOrder?: string;
-  excludeColumns?: Array<string>;
 }>();
 
 // Resource columns sort largest first when switched to; identifiers and names
@@ -66,12 +63,13 @@ const effectiveSortKey = computed(() => {
   return headers.value[0];
 });
 
-// The rows as shown: the data given, in that order. A nested table is a
-// single object, one row, with nothing to sort.
+// The rows as shown, sorted by the active column.
 const tableData = computed(() =>
-  props.nested
-    ? props.data
-    : sortRows(props.data ?? [], effectiveSortKey.value, tableSortOrder.value),
+  sortRows(
+    (props.data ?? []) as Array<Record<string, unknown>>,
+    effectiveSortKey.value,
+    tableSortOrder.value,
+  ),
 );
 
 // Process memory (``mem``) arrives in MiB; show it in MiB / GiB / TiB.
@@ -93,27 +91,16 @@ const isNumeric = (value: unknown): boolean => {
   return false;
 };
 
-const getFilteredHeaders = (headers: string[]) => {
-  if (props.excludeColumns && props.excludeColumns.length > 0) {
-    return headers.filter((header) => !props.excludeColumns?.includes(header));
-  }
-  return headers;
-};
-
-// The columns: the nested object's keys, or the ordered union of keys across
-// every row so an optional column (like ``gpu``) stays aligned under its
-// header. None when there are no rows yet.
+// The ordered union of keys across every row so an optional column (like
+// ``gpu``) stays aligned under its header. None when there are no rows yet.
 const headers = computed(() => {
-  if (props.nested) {
-    return getFilteredHeaders(Object.keys(props.data ?? {}));
-  }
   const seen = new Set<string>();
   for (const row of props.data ?? []) {
     if (row && typeof row === "object") {
       for (const key of Object.keys(row)) seen.add(key);
     }
   }
-  return getFilteredHeaders([...seen]);
+  return [...seen];
 });
 
 const changeOrder = (key: string) => {
@@ -124,47 +111,10 @@ const changeOrder = (key: string) => {
     tableSortOrder.value = DESC_FIRST_COLUMNS.has(key) ? "desc" : "asc";
   }
 };
-
-const transpose = () => {
-  const response: Array<{ header: string; value: string }> = [];
-
-  for (const key in props.data) {
-    let value = props.data[key];
-
-    if (Number.isInteger(value)) {
-      value = parseFloat(props.data[key]).toFixed(2);
-    }
-
-    response.push({
-      header: formatHeader(key),
-      value,
-    });
-  }
-
-  return response;
-};
-
-const verticalData = computed(() => {
-  const data = transpose();
-  return sortRows(data, props.sortKey, tableSortOrder.value);
-});
 </script>
 
 <template>
-  <table
-    v-if="type === 'vertical'"
-    class="data-table table table-sm table-borderless table-responsive"
-  >
-    <tr v-for="(content, key) in verticalData" :key="key">
-      <th>{{ content.header }}</th>
-      <td :class="{ mono: isNumeric(content.value) }">{{ content.value }}</td>
-    </tr>
-  </table>
-
-  <table
-    v-else
-    class="data-table table table-sm table-striped table-responsive-sm"
-  >
+  <table class="data-table table table-sm table-striped table-responsive-sm">
     <thead>
       <tr>
         <th
@@ -189,18 +139,7 @@ const verticalData = computed(() => {
         </th>
       </tr>
     </thead>
-    <tbody v-if="nested">
-      <tr>
-        <td
-          v-for="(object, key) in headers"
-          :key="key"
-          :class="{ mono: isNumeric(tableData[object]) }"
-        >
-          {{ tableData[object] }}
-        </td>
-      </tr>
-    </tbody>
-    <tbody v-else>
+    <tbody>
       <tr v-for="(object, key) in tableData" :key="key">
         <td
           v-for="column in headers"
@@ -294,22 +233,5 @@ const verticalData = computed(() => {
   font-size: var(--fs-caption);
   color: var(--text-secondary);
   white-space: nowrap;
-}
-
-/* Vertical (key/value) variant — header column reads as an eyebrow label */
-.data-table.table-borderless th {
-  font-family: "IBM Plex Sans", "Inter", system-ui, sans-serif;
-  font-size: var(--fs-micro);
-  font-weight: 600;
-  letter-spacing: 0.16em;
-  text-transform: uppercase;
-  color: var(--text-muted);
-  border: none;
-  white-space: nowrap;
-  width: 1%;
-  padding-right: 1rem;
-}
-.data-table.table-borderless td {
-  border: none;
 }
 </style>

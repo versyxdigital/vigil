@@ -93,6 +93,11 @@ impl SamplerDemand {
         }
     }
 
+    #[cfg(test)]
+    pub fn ws_viewers(&self) -> usize {
+        self.ws_viewers.load(Ordering::Acquire)
+    }
+
     /// Records whether the native compact window is currently visible and
     /// displaying its process list (closed, minimised, or HUD strip → false).
     #[cfg(any(windows, test))]

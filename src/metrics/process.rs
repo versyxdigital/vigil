@@ -49,13 +49,8 @@ fn username_of(proc_: &sysinfo::Process, users: &Users) -> Option<String> {
         .filter(|n| !n.is_empty())
 }
 
-#[cfg(target_os = "linux")]
-fn read_pss_kb(pid: u32) -> Option<u64> {
-    // /proc/<pid>/smaps_rollup is the cheap PSS source — the kernel
-    // pre-aggregates the per-mapping smaps into one rollup entry. Reading
-    // requires root or same-uid; AccessDenied surfaces here as ``None`` so
-    // the caller falls back to RSS for that process individually.
-    let raw = std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")).ok()?;
+#[cfg(any(target_os = "linux", test))]
+fn parse_pss_kb(raw: &str) -> Option<u64> {
     for line in raw.lines() {
         if let Some(rest) = line.strip_prefix("Pss:") {
             let val = rest.split_whitespace().next()?;
@@ -65,6 +60,16 @@ fn read_pss_kb(pid: u32) -> Option<u64> {
     None
 }
 
+#[cfg(target_os = "linux")]
+fn read_pss_kb(pid: u32) -> Option<u64> {
+    // /proc/<pid>/smaps_rollup is the cheap PSS source — the kernel
+    // pre-aggregates the per-mapping smaps into one rollup entry. Reading
+    // requires root or same-uid; AccessDenied surfaces here as ``None`` so
+    // the caller falls back to RSS for that process individually.
+    let raw = std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")).ok()?;
+    parse_pss_kb(&raw)
+}
+
 #[cfg(not(target_os = "linux"))]
 fn read_pss_kb(_pid: u32) -> Option<u64> {
     None
@@ -72,22 +77,20 @@ fn read_pss_kb(_pid: u32) -> Option<u64> {
 
 static PSS_SUPPORTED: OnceLock<bool> = OnceLock::new();
 
-#[cfg(target_os = "linux")]
-fn detect_pss(sys: &System) -> bool {
-    let own_pid = std::process::id();
+#[cfg(any(target_os = "linux", test))]
+fn detect_pss_with(
+    own_pid: u32,
+    candidates: &[u32],
+    read_pss: impl Fn(u32) -> Option<u64>,
+    pid_exists: impl Fn(u32) -> bool,
+) -> bool {
     // Sort foreign userland PIDs ascending so the probe sees the same first
-    // candidate the Python collector does (psutil iterates /proc in
-    // listdir order, which on Linux is pid-ascending). Skipping kernel
-    // threads prevents a kernel thread (whose smaps_rollup is empty even
-    // for root, for instance PID 2 when Vigil runs as PID 1 in a container)
-    // from making us cache RSS forever.
-    let mut pids: Vec<u32> = sys
-        .processes()
+    // candidate psutil does (psutil iterates /proc in listdir order, which on
+    // Linux is pid-ascending).
+    let mut pids: Vec<u32> = candidates
         .iter()
-        .filter_map(|(pid, proc_)| {
-            let id = pid.as_u32();
-            (id != own_pid && !skip_process(*pid, proc_)).then_some(id)
-        })
+        .copied()
+        .filter(|&id| id != own_pid)
         .collect();
     pids.sort_unstable();
 
@@ -96,13 +99,13 @@ fn detect_pss(sys: &System) -> bool {
         // is available; first one whose isn't proves the opposite.
         // ``None`` here covers both EACCES (which is the load-bearing
         // signal) and ENOENT (process exited mid-probe — try the next).
-        match read_pss_kb(p) {
+        match read_pss(p) {
             Some(_) => return true,
             None => {
                 // Distinguish "doesn't exist" from "denied" via a fresh
                 // existence check; if the directory is still there but
                 // we couldn't read smaps_rollup, that's denied.
-                if std::path::Path::new(&format!("/proc/{p}")).exists() {
+                if pid_exists(p) {
                     return false;
                 }
                 // Process raced away — keep looking.
@@ -111,6 +114,22 @@ fn detect_pss(sys: &System) -> bool {
         }
     }
     false
+}
+
+#[cfg(target_os = "linux")]
+fn detect_pss(sys: &System) -> bool {
+    let own_pid = std::process::id();
+    // Skipping kernel threads prevents a kernel thread (whose smaps_rollup is
+    // empty even for root, for instance PID 2 when Vigil runs as PID 1 in a
+    // container) from making us cache RSS forever.
+    let pids: Vec<u32> = sys
+        .processes()
+        .iter()
+        .filter_map(|(pid, proc_)| (!skip_process(*pid, proc_)).then_some(pid.as_u32()))
+        .collect();
+    detect_pss_with(own_pid, &pids, read_pss_kb, |p| {
+        std::path::Path::new(&format!("/proc/{p}")).exists()
+    })
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -162,6 +181,36 @@ fn gpu_of(gpu: &GpuByProcess, pid: u32) -> f64 {
         .unwrap_or(0.0)
 }
 
+/// Streaming top-N by PSS. Walks RSS-descending ``entries``, keeping the
+/// top ``top_n`` by PSS seen so far (sorted desc), and stops once the next
+/// candidate's RSS no longer exceeds the smallest PSS in the running top-N.
+/// Because RSS is monotone descending and PSS <= RSS, no later entry can
+/// break into the top-N.
+fn rank_top_pss(
+    entries: Vec<(String, Aggregated)>,
+    top_n: usize,
+    group_pss: impl Fn(&Aggregated) -> f64,
+) -> Vec<(String, Aggregated)> {
+    let mut top: Vec<(String, Aggregated)> = Vec::with_capacity(top_n + 1);
+    for (name, mut agg) in entries {
+        if top.len() == top_n && agg.mem_mb <= top[top_n - 1].1.mem_mb {
+            break;
+        }
+        agg.mem_mb = group_pss(&agg);
+        top.push((name, agg));
+        top.sort_by(|a, b| {
+            by_mem(
+                (a.1.mem_mb, a.1.cpu_pct, &a.0),
+                (b.1.mem_mb, b.1.cpu_pct, &b.0),
+            )
+        });
+        if top.len() > top_n {
+            top.pop();
+        }
+    }
+    top
+}
+
 pub fn collect_top(sys: &System, users: &Users, gpu: &GpuByProcess) -> Vec<Process> {
     // First pass: aggregate by name using RSS only. PSS would require a
     // /proc/<pid>/smaps_rollup syscall per process — hundreds per slow tick
@@ -197,33 +246,8 @@ pub fn collect_top(sys: &System, users: &Users, gpu: &GpuByProcess) -> Vec<Proce
 
     const TOP_N: usize = 10;
 
-    let final_entries: Vec<(String, Aggregated)> = if pss_supported(sys) {
-        // Streaming top-N by PSS. Walk RSS-descending, keeping the top-N
-        // by PSS seen so far (sorted desc). Stop once the next candidate's
-        // RSS no longer exceeds the smallest PSS in the running top-N —
-        // RSS is monotone descending and PSS ≤ RSS, so no later entry can
-        // break in either. Exact result; typically ~10-20 groups' PSS is
-        // read on a normal system (one smaps_rollup per member pid),
-        // degrading to reading all entries only under pathological
-        // shared-page compression.
-        let mut top: Vec<(String, Aggregated)> = Vec::with_capacity(TOP_N + 1);
-        for (name, mut agg) in entries.into_iter() {
-            if top.len() == TOP_N && agg.mem_mb <= top[TOP_N - 1].1.mem_mb {
-                break;
-            }
-            agg.mem_mb = group_pss_mb(sys, &agg);
-            top.push((name, agg));
-            top.sort_by(|a, b| {
-                by_mem(
-                    (a.1.mem_mb, a.1.cpu_pct, &a.0),
-                    (b.1.mem_mb, b.1.cpu_pct, &b.0),
-                )
-            });
-            if top.len() > TOP_N {
-                top.pop();
-            }
-        }
-        top
+    let final_entries: Vec<(String, Aggregated)> = if !entries.is_empty() && pss_supported(sys) {
+        rank_top_pss(entries, TOP_N, |agg| group_pss_mb(sys, agg))
     } else {
         entries.truncate(TOP_N);
         entries
@@ -331,7 +355,7 @@ pub fn collect_top_cpu(sys: &System, users: &Users, gpu: &GpuByProcess) -> Vec<P
     // Memory for the ten that made it, by the accounting ``collect_top``
     // uses, so a process in both lists shows one figure. Where that is PSS
     // it costs a read per member, which is why it waits until here.
-    let pss = pss_supported(sys);
+    let pss = !entries.is_empty() && pss_supported(sys);
 
     entries
         .into_iter()
@@ -393,7 +417,7 @@ pub fn collect_top_gpu(sys: &System, users: &Users, gpu: &GpuByProcess) -> Vec<P
     entries.truncate(TOP_N);
 
     // Memory by the accounting the other two lists use.
-    let pss = pss_supported(sys);
+    let pss = !entries.is_empty() && pss_supported(sys);
 
     entries
         .into_iter()
@@ -480,7 +504,16 @@ fn by_gpu(a: (f64, f64, &str), b: (f64, f64, &str)) -> std::cmp::Ordering {
 
 #[cfg(test)]
 mod tests {
-    use super::{by_cpu, by_gpu, by_mem, select_member_pids};
+    use std::cell::{Cell, RefCell};
+    use std::collections::HashMap;
+
+    use sysinfo::{Pid, ProcessesToUpdate, System, Users};
+
+    use super::{
+        Aggregated, by_cpu, by_gpu, by_mem, collect_top, collect_top_cpu, collect_top_gpu,
+        detect_pss, detect_pss_with, display_name, parse_pss_kb, process_metric_label,
+        rank_top_pss, refresh_kind, select_member_pids,
+    };
 
     #[test]
     fn select_member_pids_puts_representative_first_sorts_and_caps() {
@@ -545,5 +578,219 @@ mod tests {
                 "explorer.exe",
             ]
         );
+    }
+
+    #[test]
+    fn parse_pss_kb_extracts_value_and_handles_missing_or_corrupt_lines() {
+        let sample = "\
+55c9c2000000-7ffd00000000 ---p 00000000 00:00 0          [rollup]
+Rss:               12400 kB
+Pss:                6144 kB
+Pss_Anon:           4096 kB
+";
+        assert_eq!(parse_pss_kb(sample), Some(6144));
+        assert_eq!(parse_pss_kb("Pss:\t0 kB\n"), Some(0));
+        assert_eq!(parse_pss_kb("Rss: 120 kB\n"), None);
+        assert_eq!(parse_pss_kb("Pss: not-a-number kB\n"), None);
+        assert_eq!(parse_pss_kb(""), None);
+    }
+
+    #[test]
+    fn detect_pss_with_probes_ascending_skips_own_and_exited_and_stops_on_denied() {
+        // Skips own_pid and vanished PID (5), then succeeds on first readable PID (10).
+        let probed = RefCell::new(Vec::new());
+        let supported = detect_pss_with(
+            3,
+            &[20, 3, 10, 5],
+            |pid| {
+                probed.borrow_mut().push(pid);
+                (pid == 10).then_some(2048)
+            },
+            |pid| pid != 5,
+        );
+        assert!(supported);
+        assert_eq!(*probed.borrow(), vec![5, 10]);
+
+        // Stops at the first existing denied PID without probing later candidates.
+        let probed = RefCell::new(Vec::new());
+        let supported = detect_pss_with(
+            1,
+            &[30, 12, 1, 8],
+            |pid| {
+                probed.borrow_mut().push(pid);
+                (pid == 30).then_some(4096)
+            },
+            |pid| pid >= 8,
+        );
+        assert!(!supported);
+        assert_eq!(*probed.borrow(), vec![8]);
+
+        // Empty or self-only lists report false.
+        assert!(!detect_pss_with(42, &[], |_| Some(1), |_| true));
+        assert!(!detect_pss_with(42, &[42], |_| Some(1), |_| true));
+    }
+
+    #[test]
+    fn rank_top_pss_stops_at_rss_bound_and_reorders_shared_memory_groups() {
+        let make = |name: &str, rss: f64, pid: u32| {
+            (
+                name.to_string(),
+                Aggregated {
+                    mem_mb: rss,
+                    cpu_pct: 1.0,
+                    gpu_pct: 0.0,
+                    pids: vec![pid],
+                    usernames: Default::default(),
+                },
+            )
+        };
+        // Entries sorted by RSS descending. Group #1 has huge RSS (500) but
+        // heavily shared pages (PSS 50); group #4 has RSS 120 / PSS 110 so it
+        // breaks into top-3; groups #5..#6 have RSS <= 110 (the 3rd-place PSS)
+        // and must not even be probed.
+        let entries = vec![
+            make("shared-giant", 500.0, 1),
+            make("steady-a", 300.0, 2),
+            make("steady-b", 200.0, 3),
+            make("compact-c", 120.0, 4),
+            make("tail-d", 100.0, 5),
+            make("tail-e", 40.0, 6),
+        ];
+        let pss_by_pid = HashMap::from([
+            (1u32, 50.0),
+            (2, 250.0),
+            (3, 180.0),
+            (4, 110.0),
+            (5, 100.0),
+            (6, 40.0),
+        ]);
+        let probes = Cell::new(0usize);
+        let top = rank_top_pss(entries, 3, |agg| {
+            probes.set(probes.get() + 1);
+            pss_by_pid[&agg.pids[0]]
+        });
+        let names: Vec<&str> = top.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["steady-a", "steady-b", "compact-c"]);
+        assert_eq!(
+            probes.get(),
+            4,
+            "entries with RSS <= smallest PSS in top-3 must be skipped"
+        );
+    }
+
+    #[test]
+    fn collectors_return_empty_on_unpopulated_system() {
+        let sys = System::new().unwrap();
+        let users = Users::new().unwrap();
+        assert!(collect_top(&sys, &users, &None).is_empty());
+        assert!(collect_top_cpu(&sys, &users, &None).is_empty());
+        assert!(collect_top_gpu(&sys, &users, &None).is_empty());
+        assert!(collect_top_gpu(&sys, &users, &Some(HashMap::new())).is_empty());
+    }
+
+    #[test]
+    fn direct_collectors_and_detect_pss_work_on_real_system() {
+        let mut sys = System::new().unwrap();
+        sys.refresh_processes_specifics(ProcessesToUpdate::All, true, refresh_kind());
+        let users = Users::new_with_refreshed_list().unwrap();
+
+        let own_pid = std::process::id();
+        let own_name = sys
+            .process(Pid::from_u32(own_pid))
+            .map(display_name)
+            .expect("current test process must be visible in sysinfo");
+
+        let pss_direct = detect_pss(&sys);
+        let label = process_metric_label(&sys);
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert!(!pss_direct);
+            assert_eq!(label, "rss");
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _ = pss_direct;
+            assert_eq!(
+                label,
+                if super::pss_supported(&sys) {
+                    "pss"
+                } else {
+                    "rss"
+                }
+            );
+        }
+
+        let by_mem_list = collect_top(&sys, &users, &None);
+        assert!(!by_mem_list.is_empty());
+        assert!(by_mem_list.len() <= 10);
+        // Primary memory key is preserved monotonically across ``round2``
+        // (exact unrounded tie-breaks are verified deterministically in
+        // ``memory_and_cpu_lists_break_ties_deterministically``).
+        for pair in by_mem_list.windows(2) {
+            assert!(pair[0].mem >= pair[1].mem);
+        }
+        for proc_ in &by_mem_list {
+            assert!(!proc_.name.is_empty());
+            assert!(proc_.gpu.is_none());
+            if cfg!(windows) {
+                assert_ne!(proc_.pid, 0);
+            }
+            if proc_.pid != 0 {
+                assert!(!proc_.member_pids.is_empty());
+                assert!(proc_.member_pids.len() <= 5);
+                assert_eq!(proc_.member_pids[0], proc_.pid);
+            }
+            if let Some(count) = proc_.count {
+                assert!(count >= 2);
+            }
+        }
+
+        let by_cpu_list = collect_top_cpu(&sys, &users, &None);
+        assert!(!by_cpu_list.is_empty());
+        assert!(by_cpu_list.len() <= 10);
+        for pair in by_cpu_list.windows(2) {
+            assert!(pair[0].cpu >= pair[1].cpu);
+        }
+        for proc_ in &by_cpu_list {
+            assert!(!proc_.name.is_empty());
+            assert!(proc_.gpu.is_none());
+            if cfg!(windows) {
+                assert_ne!(proc_.pid, 0);
+            }
+            if proc_.pid != 0 {
+                assert_eq!(proc_.member_pids[0], proc_.pid);
+            }
+        }
+
+        // Without per-process GPU data, collect_top_gpu stays empty.
+        assert!(collect_top_gpu(&sys, &users, &None).is_empty());
+
+        // With synthetic GPU data pinning our own PID at 87.5%, collect_top_gpu
+        // places our process group first and populates gpu across all lists.
+        let gpu_map = Some(HashMap::from([(own_pid, 87.5)]));
+        let top_gpu = collect_top_gpu(&sys, &users, &gpu_map);
+        assert!(!top_gpu.is_empty());
+        assert!(top_gpu.len() <= 10);
+        assert_eq!(top_gpu[0].name, own_name);
+        assert_eq!(top_gpu[0].gpu, Some(87.5));
+        for pair in top_gpu.windows(2) {
+            let a_gpu = pair[0].gpu.unwrap_or(0.0);
+            let b_gpu = pair[1].gpu.unwrap_or(0.0);
+            assert!(a_gpu >= b_gpu);
+            if a_gpu == b_gpu {
+                assert!(pair[0].cpu >= pair[1].cpu);
+            }
+        }
+
+        let mem_with_gpu = collect_top(&sys, &users, &gpu_map);
+        assert!(mem_with_gpu.iter().all(|p| p.gpu.is_some()));
+        let cpu_with_gpu = collect_top_cpu(&sys, &users, &gpu_map);
+        assert!(cpu_with_gpu.iter().all(|p| p.gpu.is_some()));
+
+        // Values exceeding 100% (shared engines) clamp cleanly to 100.0%.
+        let clamped_map = Some(HashMap::from([(own_pid, 145.0)]));
+        let top_gpu_clamped = collect_top_gpu(&sys, &users, &clamped_map);
+        assert_eq!(top_gpu_clamped[0].name, own_name);
+        assert_eq!(top_gpu_clamped[0].gpu, Some(100.0));
     }
 }

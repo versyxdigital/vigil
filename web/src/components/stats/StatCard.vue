@@ -79,9 +79,6 @@ const loader = useLoadingStore();
   font-size: var(--fs-caption);
 }
 
-body[data-theme="dark"] .stat-body {
-  background: var(--bg-surface);
-}
 body[data-theme="dark"] .stat-loading {
   color: var(--text-dim);
 }
