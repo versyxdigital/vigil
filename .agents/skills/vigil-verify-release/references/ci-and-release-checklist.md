@@ -4,7 +4,7 @@ Reference details for the `vigil-verify-release` skill.
 
 ## 1. GitHub Actions CI Matrix (`.github/workflows/ci.yml`)
 
-1. **`dashboard` job (Ubuntu, Node 22, cwd `web/`)**:
+1. **`dashboard` job (`ubuntu-24.04`, Node 22, cwd `web/`)**:
    - `npm ci --no-audit --no-fund`
    - `npm run type-check` (`vue-tsc --noEmit -p tsconfig.vitest.json --composite false`)
    - `npx vitest run --environment jsdom --root src/`

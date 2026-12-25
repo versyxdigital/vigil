@@ -7,10 +7,12 @@ on:
 
 jobs:
   # The Vue dashboard in web/: type check, unit tests, build, and Playwright
-  # E2E smoke tests. The Rust jobs below build it again (via build.rs) to embed it.
+  # E2E smoke tests. Pinned to ubuntu-24.04 because Playwright 1.59 publishes
+  # Linux Chromium binaries up to Ubuntu 24.04. The Rust jobs below build it
+  # again (via build.rs) to embed it.
   dashboard:
     name: dashboard
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     defaults:
       run:
         working-directory: web
