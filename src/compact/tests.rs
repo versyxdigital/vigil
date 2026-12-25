@@ -2964,3 +2964,143 @@ fn sparkline_hover_crosshair_floating_pill_and_clear_transitions_work_cleanly() 
     hidpi.save("compact-spark-hover-150");
     assert_eq!((hidpi.frame.width, hidpi.frame.height), (630, 990));
 }
+
+#[test]
+fn card_visibility_secondary_drives_summary_and_content_height() {
+    use crate::native::ui::ReadingBand;
+
+    // Multi-drive host (3 disks: C:, D: Games, E: Backup) with secondary drives collapsed.
+    let mut shown = Shown::of(with_more_disks, 420, 760, 1.0, true);
+    let full_h = shown.ui.get_compact_content_height();
+    assert_eq!(shown.ui.get_disks().row_count(), 3);
+    assert_eq!(shown.ui.get_secondary_disks_count(), 0);
+
+    // Collapsing secondary drives keeps C: as the sole full Disk card and
+    // groups D: + E: into the expandable OTHER DRIVES summary row.
+    shown.ui.set_collapse_secondary_disks(true);
+    let snap = with_more_disks(0);
+    view::show(&shown.ui, &snap);
+    shown.paint();
+    assert_eq!(shown.ui.get_disks().row_count(), 1);
+    assert_eq!(shown.ui.get_secondary_disks_count(), 2);
+    assert_eq!(shown.ui.get_secondary_disks().row_count(), 0);
+    assert_eq!(shown.ui.get_secondary_disks_band(), ReadingBand::Warning);
+    let collapsed_h = shown.ui.get_compact_content_height();
+    assert!(
+        collapsed_h < full_h - 40.0,
+        "collapsing 2 secondary drives into 1 summary card should shrink height ({collapsed_h} vs {full_h})"
+    );
+    shown.save("compact-secondary-drives-collapsed");
+
+    // Expanding OTHER DRIVES populates the secondary drive rows lazily and grows content height.
+    shown.ui.set_secondary_disks_open(true);
+    view::show_secondary_disks(&shown.ui, &snap);
+    shown.paint();
+    assert_eq!(shown.ui.get_secondary_disks().row_count(), 2);
+    let expanded_h = shown.ui.get_compact_content_height();
+    assert!(
+        expanded_h > collapsed_h + 60.0,
+        "expanding OTHER DRIVES drawer should increase compact_content_height ({expanded_h} vs {collapsed_h})"
+    );
+    shown.save("compact-secondary-drives-expanded");
+
+    // Hiding Platform, Services and Top Processes shrinks content height markedly.
+    shown.ui.set_show_platform(false);
+    shown.ui.set_show_services(false);
+    shown.ui.set_show_processes(false);
+    shown.paint();
+    let trimmed_h = shown.ui.get_compact_content_height();
+    assert!(
+        trimmed_h < collapsed_h - 150.0,
+        "hiding Platform/Services/Processes should shrink content height ({trimmed_h} vs {collapsed_h})"
+    );
+    shown.save("compact-cards-customised");
+
+    // Hiding all cards renders the fallback empty state with clickable Show all cards.
+    shown.ui.set_show_cpu(false);
+    shown.ui.set_show_gpu(false);
+    shown.ui.set_show_memory(false);
+    shown.ui.set_show_disks(false);
+    shown.ui.set_show_network(false);
+    shown.ui.set_show_battery(false);
+    shown.paint();
+    let empty_h = shown.ui.get_compact_content_height();
+    assert!(
+        empty_h < 150.0,
+        "empty-state card height should be compact, got {empty_h}"
+    );
+    shown.save("compact-all-cards-hidden");
+
+    let restored = Rc::new(std::cell::Cell::new(false));
+    shown.ui.global::<Host>().on_show_all_cards({
+        let restored = restored.clone();
+        move || restored.set(true)
+    });
+    // Button sits centred horizontally in the empty-state card (~y = 95).
+    shown.click(210.0, 95.0);
+    assert!(
+        restored.get(),
+        "clicking Show all cards should fire Host.show-all-cards"
+    );
+}
+
+#[test]
+fn title_bar_theme_button_cycles_dark_light_auto_and_renders_distinct_icons() {
+    use crate::native::ui::ThemeMode;
+
+    let mut shown = Shown::new(420, 420, 1.0, true);
+    let requested = Rc::new(RefCell::new(Vec::<ThemeMode>::new()));
+    shown.ui.global::<Host>().on_set_theme_mode({
+        let requested = requested.clone();
+        move |mode| requested.borrow_mut().push(mode)
+    });
+
+    // TitleBar theme button sits at x = width - 139 = 281, y = 16.
+    let btn_x = 420.0 - 139.0;
+    let btn_y = 16.0;
+
+    // Starting in Dark -> click emits Light.
+    shown.ui.set_theme_mode(ThemeMode::Dark);
+    shown.ui.global::<Theme>().set_dark(true);
+    shown.paint();
+    let dark_bar = shown.frame.pixels[..32 * 420].to_vec();
+    shown.click(btn_x, btn_y);
+
+    // Switch to Light -> distinct sun glyph -> click emits Auto.
+    shown.ui.set_theme_mode(ThemeMode::Light);
+    shown.ui.global::<Theme>().set_dark(false);
+    shown.paint();
+    let light_bar = shown.frame.pixels[..32 * 420].to_vec();
+    assert_ne!(
+        dark_bar, light_bar,
+        "Light theme button icon should differ from Dark"
+    );
+    shown.save("compact-theme-light");
+    shown.click(btn_x, btn_y);
+
+    // Switch to Auto (Dark) -> violet circle-half-stroke pill -> click emits Dark.
+    shown.ui.set_theme_mode(ThemeMode::Auto);
+    shown.ui.global::<Theme>().set_dark(true);
+    shown.paint();
+    let auto_bar = shown.frame.pixels[..32 * 420].to_vec();
+    assert_ne!(
+        dark_bar, auto_bar,
+        "Auto theme button icon should differ from Dark"
+    );
+    assert_ne!(
+        light_bar, auto_bar,
+        "Auto theme button icon should differ from Light"
+    );
+    shown.save("compact-theme-auto-dark");
+    shown.click(btn_x, btn_y);
+
+    // Auto (Light) renders the light page beneath the violet Auto pill.
+    shown.ui.global::<Theme>().set_dark(false);
+    shown.paint();
+    shown.save("compact-theme-auto-light");
+
+    assert_eq!(
+        *requested.borrow(),
+        vec![ThemeMode::Light, ThemeMode::Auto, ThemeMode::Dark]
+    );
+}

@@ -2,7 +2,7 @@
 
 This document tracks prioritised features, compact desktop ergonomics, HUD strip
 upgrades, telemetry parity, and platform improvements for **Vigil** (current
-release: **v1.9.0**).
+release: **v1.10.0**).
 
 > **For contributors & AI coding agents:** Consult this roadmap before planning
 > or scoping new feature work, work through prioritised milestones in order
@@ -134,14 +134,14 @@ Vigil ships as one self-contained Rust binary organised across three surfaces:
 
 ---
 
-## 9. Personalisation, Tray Flyout & System Theme *(Next Up)*
+## 9. Personalisation, Tray Flyout & System Theme *(Shipped in v1.10.0)*
 
-- `[ ]` **Customisable Card Visibility & Auto-Fit Window Height**
+- `[x]` **Customisable Card Visibility & Auto-Fit Window Height** *(v1.10.0)*
   - **Target layers:** `collector-core`, `native-desktop`
-  - **Scope:** Let users show or hide individual compact cards in `window.json` (for example, hiding the static Platform card, collapsing secondary drives into a summary row, or hiding Services/Processes) and optionally auto-fit the compact window height whenever drawers expand or collapse.
-- `[ ]` **Single-Click Tray Toggle & Anchored Flyout Mode**
+  - **Scope:** Added per-card compact visibility toggles (`Platform`, `CPU`, `GPU`, `Memory`, `Disks`, `Network`, `Battery`, `Services`, `Processes`, persisted via `hide_*` in `window.json`), secondary-drive grouping into an expandable **OTHER DRIVES** summary card (`collapse_secondary_disks` / `secondary_disks_open`), dormant process-scan throttling when Top Processes is hidden, an all-cards-hidden recovery banner, and optional **Auto-fit window height** (`auto_fit_height`) wired through Settings and the compact `Cards ▸` context menu.
+- `[x]` **Single-Click Tray Toggle & Anchored Flyout Mode** *(v1.10.0)*
   - **Target layers:** `collector-core`, `native-desktop`
-  - **Scope:** Add an opt-in single-left-click tray toggle alongside double-click, plus an anchored tray-flyout mode that docks the compact window neatly above the Windows notification area and optionally dismisses on focus loss when unpinned.
-- `[ ]` **Follow Windows System Theme (Auto Light / Dark)**
+  - **Scope:** Added an opt-in single-left-click tray toggle (`tray_single_click` in `window.json`, handling `NIN_SELECT` / `NIN_KEYSELECT` with reopen-race suppression against blur-dismissed flyouts) alongside double-click, plus an **Anchored tray flyout** mode (`tray_flyout` and default-on **Dismiss on focus loss** stored as `flyout_keep_open`) that detects bottom/top/left/right/auto-hide taskbars and anchors the compact window neatly beside the notification area via `Shell_NotifyIconGetRect` (growing upward on bottom taskbars with `auto_fit_height`, preserving floating `place`, and staying open when pinned or hosting popup menus).
+- `[x]` **Follow Windows System Theme (Auto Light / Dark)** *(v1.10.0)*
   - **Target layers:** `collector-core`, `native-desktop`, `web-dashboard`
-  - **Scope:** Add an `Auto` theme mode alongside `Dark` and `Light` that reads `AppsUseLightTheme` and responds live to `WM_SETTINGCHANGE` (`ImmersiveColorSet`), keeping Compact, Settings, and the WebView2 dashboard synchronised with Windows theme schedules.
+  - **Scope:** Added `ThemeMode` (`Dark`, `Light`, `Auto`, persisted backwards-compatibly in `window.json` via `theme` alongside legacy `light`) that reads Windows' `AppsUseLightTheme` registry preference (`desktop::system_prefers_dark`) and listens live to `WM_SETTINGCHANGE` (`ImmersiveColorSet`) on `VigilCollectorTray`, keeping Compact (title-bar cycling button, `T` shortcut, and `Theme ▸` menu), Settings (3-way `Dark | Light | Auto` picker), WebView2 (`theme:dark` / `theme:light` / `theme:auto` IPC and `{ mode, active }` `vigil:theme` events), and standalone browser `matchMedia` Auto mode in lockstep.

@@ -781,14 +781,14 @@ What the page and the window say to each other:
 | `state` | answers with `vigil:window` |
 | `settings` | opens the Settings window (`tray::open_settings`) |
 | `updates` | opens the Settings window straight to the About / Updates panel (`tray::open_updates`) |
-| `theme:dark`, `theme:light` | `compact::theme_changed`: the compact window and Settings follow, and `window.json` keeps it |
+| `theme:dark`, `theme:light`, `theme:auto` | `compact::theme_changed`: the compact window and Settings follow, `window.json` keeps the mode, and `theme:auto` reconciles WebView2 with Windows' authoritative `AppsUseLightTheme` |
 
 | Window → page | When |
 |---|---|
 | `window.ipc` exists | always: it is how the page knows it is framed |
 | an initialisation script, `start_in_theme` | before the page's scripts, the first load of each window (sessionStorage `vigil:themed`): writes the compact window's theme into localStorage `theme` as `{theme, active}` |
 | `vigil:window` event, `{ maximized }` | on `state`, and on every `WM_SIZE` that is maximised or restored |
-| `vigil:theme` event, `'dark'` or `'light'` | when the compact window's theme is changed; the page applies it without posting back |
+| `vigil:theme` event, `{ mode, active }` | when the theme mode changes in Compact or Settings, or when Windows broadcasts a live `WM_SETTINGCHANGE` (`ImmersiveColorSet`) theme flip while in `Auto` mode; the page applies it without posting back |
 
 `start_in_theme` writes the theme store's saved entry directly, so it
 depends on that store's id being `theme`, on it being persisted to
@@ -967,6 +967,41 @@ renderer, with no WebView2, no GPU and no windowing library.
   `avg_await_ms`, `queue_depth`, and uppercase filesystem badge (populated only
   while expanded so collapsed 1 s ticks stay free). Rows are changed where they
   stand; only a different number of disks builds the cards again.
+  When **Collapse extra drives** (`collapse_secondary_disks` in `window.json`)
+  is enabled on a multi-drive host, only the primary disk renders as a full
+  card while secondary drives collapse into an expandable **OTHER DRIVES**
+  summary card (`+N drives`, combined used/total capacity, max utilisation %
+  and band, aggregate throughput, and lazy inline per-drive rows persisted via
+  `secondary_disks_open`).
+- **Customisable card visibility & auto-fit height.** Every compact card
+  (`Platform`, `CPU`, `GPU`, `Memory`, `Disks`, `Network`, `Battery`,
+  `Services`, and `Top Processes`) can be shown or hidden individually via
+  Settings → Connections → *Compact window* or the compact chrome context menu
+  (`Cards ▸`), persisted in `window.json` (`hide_*` flags omitted when shown).
+  `TrendBar` hides automatically when no sparkline-bearing card is visible,
+  hiding Top Processes drops `SamplerDemand::set_compact_processes(false)` for
+  30-tick dormant process scanning, and hiding every card displays a fallback
+  card with a one-click **Show all cards** action. Enabling **Auto-fit window
+  height** (`auto_fit_height`) resizes the compact window vertically via
+  `frame::resize_client_height` and `snap::fit_height_rect` whenever cards or
+  drawers expand or collapse (growing upward when docked near the bottom edge
+  of the work area or above a bottom taskbar in flyout mode, clamping to
+  monitor bounds, and preserving manual height edits between layout changes).
+- **Single-click tray toggle & anchored tray flyout.** In `tray.rs`,
+  `tray_single_click` switches the notification-area icon from double-click
+  open to single-left-click toggle (`NIN_SELECT` / `NIN_KEYSELECT`, ignoring
+  double-click bounce). Enabling **Anchored tray flyout** (`tray_flyout`)
+  queries Explorer's icon bounds via `Shell_NotifyIconGetRect`, infers the
+  host taskbar edge (bottom, top, left, right, or auto-hide, falling back to
+  the notification-area corner when in overflow) through `snap::flyout_rect`,
+  and docks the compact window at an 8 logical px gap without overwriting the
+  user's floating `WindowKind::Compact` placement. With **Dismiss on focus
+  loss** enabled (default on when flyout mode is active; stored as
+  `flyout_keep_open` when disabled), `WM_ACTIVATE(WA_INACTIVE)` posts a
+  deferred `WM_CLOSE` unless the window is pinned, in HUD mode, dragging, or
+  hosting a popup menu, while `tray.rs` suppresses the matching `NIN_SELECT`
+  so clicking the tray icon to dismiss an unpinned flyout never bounces it
+  back open.
 - **Top processes** are sorted by CPU, GPU or memory from the column
   headings, with the chosen order persisted in `window.json` (`process_sort`,
   omitted when `cpu`). The GPU column shows whenever a process in `processes`
@@ -1002,8 +1037,9 @@ renderer, with no WebView2, no GPU and no windowing library.
   work-area anchors in HUD mode), **Opacity ▸** (`100%`–`60%` plus *Brighten
   on hover* in HUD mode), **HUD segments ▸** (`Temperatures`, `GPU VRAM`,
   `Network`, `Disk I/O`, `Battery`), **Sparklines ▸** (`1 minute`, `5 minutes`,
-  `15 minutes`, and `Temperature curves` in compact card mode), Pause/Resume, Recheck services, Dark
-  theme, Copy diagnostics
+  `15 minutes`, and `Temperature curves` in compact card mode), **Theme ▸**
+  (`Dark`, `Light`, `Auto (Dark/Light)`), Pause/Resume, Recheck services,
+  Copy diagnostics
   (reusing `diagnostics::build_markdown`), Full dashboard, Open in browser
   (greyed when not serving), Settings, and Hide to tray. Both popup menus
   guard against re-entrancy (`menu_open`), release all `RefCell` borrows
@@ -1135,13 +1171,22 @@ renderer, with no WebView2, no GPU and no windowing library.
   Free 7.2.0 ([ui/icons.slint](../ui/icons.slint), CC BY 4.0), apart from
   the graphics card, which is Vigil's own (the same outline is in the web
   dashboard). The Windows mark and the Vigil logo are Vigil's own paths.
-- **Theme and live.** The moon in the bar switches the theme
-  (`Host.set-dark` → `Ask::Theme` → `apply_theme`), which updates the Slint
-  theme, saves `window.json`, refreshes DWM window chrome, and tells the
-  full dashboard's page (`window::set_theme`, a `vigil:theme` event) and
-  Settings (`settings::theme_changed`). When the
-  page's own switch is used, `compact::theme_changed` makes this window and
-  Settings follow, and saves it even while this window is closed. The
+- **Theme and live.** The theme button in the bar (or key `T`) cycles
+  **Dark → Light → Auto** (`Host.set-theme-mode` → `Ask::Theme` →
+  `apply_theme_mode`), while the chrome context menu's **Theme ▸** submenu
+  and Settings' **Theme** picker select `Dark`, `Light`, or `Auto` directly.
+  Changing theme mode resolves the active palette against Windows'
+  `AppsUseLightTheme` (in `Auto` mode), updates Slint `Theme.dark`, saves
+  `window.json`, refreshes DWM window chrome, and notifies both the full
+  dashboard's page (`window::set_theme`, a `vigil:theme` event with
+  `{ mode, active }`) and Settings (`settings::theme_changed`). When the
+  page's own 3-way selector or `T` shortcut is used, `compact::theme_changed`
+  keeps Compact and Settings in sync and persists `window.json` even while
+  Compact is closed. When Windows broadcasts `WM_SETTINGCHANGE`
+  (`ImmersiveColorSet`), `tray.rs` deduplicates repeated notifications and
+  notifies `compact::system_theme_changed`, `settings::system_theme_changed`,
+  and `window::system_theme_changed` so all open surfaces flip live while in
+  `Auto` mode. The
   compact title bar also exposes a clickable Live/Pause freeze toggle
   (`Host.set-live` → `Ask::Live`, also toggled with `Space` while in compact
   card mode): a green bolt icon when following readings live, switching to
@@ -1152,8 +1197,8 @@ renderer, with no WebView2, no GPU and no windowing library.
   window notifies Settings (`settings::live_changed`), and toggling **Live
   readings** on Settings' Connections tab updates the compact window
   (`compact::set_live`), keeping both surfaces in sync. Theme, live state,
-  always-on-top pin and HUD mode are kept in `window.json` (`light`,
-  `paused`, `always_on_top`, `hud_mode`).
+  always-on-top pin and HUD mode are kept in `window.json` (`theme`,
+  `light`, `paused`, `always_on_top`, `hud_mode`).
 - **Kept in step with the page.** `view.rs` words every figure as
   `web/src/components/compact/` does (units, uptime, the 800 ms "slow"
   threshold, the temperature colours), `spark.rs` draws `SparkLine.vue`'s
@@ -1215,11 +1260,14 @@ jobs; without one the tray opens the settings file instead.
   controls on the Connections tab (`Live readings`, HUD segment toggles,
   *Hide from taskbar & Alt+Tab*, *Click-through HUD*, the continuous
   `60%–100%` `OpacitySlider` with live preview and capture-loss commit, and
-  *Brighten on hover*) go straight to the compact window (`compact::set_live`,
-  `compact::set_hud_prefs`, `compact::preview_hud_opacity`, kept in
-  `window.json`), the Desktop & Tray controls on that tab update
-  Windows sign-in startup (`desktop::set_startup_enabled`, HKCU Run) and live
-  tray state (`tray::set_tray_meter`, `tray::set_hotkey`,
+  *Brighten on hover*, card visibility toggles, *Collapse extra drives*, and
+  *Auto-fit window height*) go straight to the compact window
+  (`compact::set_live`, `compact::set_hud_prefs`,
+  `compact::preview_hud_opacity`, `compact::set_card_prefs`, kept in
+  `window.json`), the Desktop & Tray controls on that tab update Windows
+  sign-in startup (`desktop::set_startup_enabled`, HKCU Run), anchored tray
+  flyout behaviour (`compact::set_flyout_prefs`), and live tray state
+  (`tray::set_tray_meter`, `tray::set_tray_single_click`, `tray::set_hotkey`,
   `tray::set_click_through_hotkey`, kept in `window.json`), and the About
   tab's links open in the browser only when they start with `https://`.
 - **The rules are the page's.** `form.rs` works out, for each form, what
@@ -1245,9 +1293,12 @@ jobs; without one the tray opens the settings file instead.
 - **Once a second** the window shows the supervisor's status and the new
   log lines. That is skipped while it is minimised and done at once when it
   is restored.
-- **Theme.** Settings has no theme control of its own. It opens in the
-  compact window's theme and follows changes from the compact window and
-  from the full dashboard (`settings::theme_changed`).
+- **Theme.** Settings offers a 3-way **Theme** picker (`Dark`, `Light`,
+  `Auto`) under Connections → *Compact window* (reporting the live resolved
+  Windows palette when `Auto` is active), opens in the resolved theme, and
+  follows changes from Compact, the full dashboard (`settings::theme_changed`),
+  and live Windows `WM_SETTINGCHANGE` theme flips
+  (`settings::system_theme_changed`).
 - **The log** is drawn a row at a time. `log.rs` folds the kept lines to
   the number of characters that fit (the font is fixed-width) and the
   layout asks only for the rows in view, so two thousand lines cost the
@@ -1282,7 +1333,7 @@ Windows; under systemd, the `HOME` of the unit's `User=`):
 | File | Holds |
 |---|---|
 | `~/.vigil/settings.json` | the settings below |
-| `~/.vigil/window.json` | Windows (and updater prefs on every platform): where the windows (including HUD strip) were, the private listener's port, the compact window's theme, live mode, always-on-top pin, HUD mode, overlay/opacity/taskbar/segment preferences and expanded panel states, tray meter and global show/hide & click-through hotkey preferences, and updater preferences (`no_update_check`, `skipped_update`) |
+| `~/.vigil/window.json` | Windows (and updater prefs on every platform): where the windows (including HUD strip) were, the private listener's port, the compact window's theme (`Dark`, `Light`, or `Auto`), live mode, always-on-top pin, HUD mode, overlay/opacity/taskbar/segment preferences, card visibility, secondary-drive grouping, auto-fit height, anchored tray-flyout and blur-dismiss preferences, expanded panel states, tray meter, single-click tray toggle, global show/hide & click-through hotkey preferences, and updater preferences (`no_update_check`, `skipped_update`) |
 | `~/.vigil/updates/` | Verified staged update downloads (`v<version>/vigil.exe`) and temporary `.part` staging files; pruned automatically on startup once superseded |
 | `~/.vigil-logs/app.log` | the log |
 | `%LOCALAPPDATA%\Vigil\WebView2` | Windows, builds with the full dashboard's window, once it has been opened: that window's WebView2 profile (its cache, and the page's `localStorage`, kept per origin: the theme and the live/static mode) |
@@ -1370,7 +1421,8 @@ can't read counts as empty.
 | `hud` | the horizontal HUD strip's place, kept independently of `place` |
 | `full` | the full dashboard's window's place |
 | `settings` | the Settings window's place |
-| `light` | `true` once the theme is light (written only while true) |
+| `light` | `true` once the theme is `Light` (written only while true; kept alongside `theme` for backwards compatibility with older versions and legacy migrations) |
+| `theme` | `"light"` or `"auto"` (`Auto` follows Windows' `AppsUseLightTheme` registry preference and live `WM_SETTINGCHANGE` broadcasts; omitted when `"dark"`) |
 | `paused` | `true` while the compact window is static (written only while true) |
 | `always_on_top` | `true` while the compact/HUD window is pinned above other windows (written only while true) |
 | `hud_mode` | `true` while the compact window is collapsed into the 36 px HUD strip (written only while true) |
@@ -1383,6 +1435,12 @@ can't read counts as empty.
 | `hud_hide_net` | `true` when network rates are hidden in the HUD strip (written only while true) |
 | `hud_show_disk` | `true` when the compact disk I/O pill is shown in the HUD strip (written only while true) |
 | `hud_show_battery` | `true` when the compact Battery % readout (with charging bolt) is shown in the HUD strip (written only while true) |
+| `hide_platform`, `hide_cpu`, `hide_gpu`, `hide_memory`, `hide_disks`, `hide_network`, `hide_battery`, `hide_services`, `hide_processes` | `true` when the corresponding compact card or panel is hidden (each written only while true) |
+| `collapse_secondary_disks` | `true` when secondary drives collapse into an expandable **OTHER DRIVES** summary card beneath the primary disk (written only while true) |
+| `secondary_disks_open` | `true` while the collapsed **OTHER DRIVES** summary drawer is expanded (written only while true) |
+| `auto_fit_height` | `true` when the compact window automatically fits its height to visible cards and expanded drawers (written only while true) |
+| `tray_flyout` | `true` when the compact window opens anchored above or beside the Windows notification area instead of at its floating `place` (written only while true) |
+| `flyout_keep_open` | `true` when an unpinned tray flyout stays open on focus loss instead of dismissing (written only while true; default dismisses on blur) |
 | `cpu_cores_open` | `true` while the compact window's CPU card per-core grid is expanded (written only while true) |
 | `gpu_adapters_open` | `true` while the compact window's multi-GPU adapter drawer is expanded (written only while true) |
 | `gpu_index` | selected GPU adapter index for the compact GPU card, sparkline and HUD strip (leniently deserialised; omitted when `0`) |
@@ -1394,6 +1452,7 @@ can't read counts as empty.
 | `spark_span` | `"5m"` or `"15m"` for compact sparkline time span (omitted when `"1m"`, unknown values fall back to `1m`) |
 | `spark_temps` | `true` when CPU and GPU compact sparklines display temperature curves instead of utilisation (written only while true) |
 | `tray_meter` | `true` when the opt-in 8-step CPU/RAM tray meter icon is enabled (written only while true) |
+| `tray_single_click` | `true` when a single left-click on the tray icon toggles Vigil instead of requiring a double-click (written only while true) |
 | `hotkey` | canonical global show/hide hotkey chord such as `"Ctrl+Shift+V"` (omitted when empty) |
 | `click_through_hotkey` | canonical global Click-through HUD hotkey chord such as `"Ctrl+Shift+X"` (omitted when empty) |
 | `no_update_check` | `true` when automatic startup GitHub Releases checks are turned off (written only while true) |

@@ -19,7 +19,7 @@ use crate::config::{SparkSpan as ConfigSparkSpan, UsageBand};
 use crate::history::{CAPACITY as HISTORY_CAPACITY, HistoryPoints};
 use crate::native::ui::{
     Charts, CompactWindow, CpuCoreRow, DiskRow, GpuAdapterRow, IncidentRow, NetInterfaceRow,
-    ProcessRow, ReadingBand, ServiceRow, SparkCursor, SparkSpan as UiSparkSpan,
+    ProcessRow, ReadingBand, SecondaryDiskRow, ServiceRow, SparkCursor, SparkSpan as UiSparkSpan,
 };
 use crate::server::probes::ProbeResult;
 use crate::snapshot::{DiskInfo, DiskIo, Gpu, Snapshot};
@@ -825,7 +825,7 @@ pub fn show_with_disks(ui: &CompactWindow, snapshot: &Snapshot, expanded_disks: 
         ui.set_cpu_temp_source(temp_source.into());
     }
     ui.set_cpu_has_cores(!snapshot.cpu.per_core.is_empty());
-    if ui.get_cpu_cores_open() {
+    if ui.get_show_cpu() && ui.get_cpu_cores_open() {
         show_cpu_cores(ui, snapshot);
     }
 
@@ -871,7 +871,7 @@ pub fn show_with_disks(ui: &CompactWindow, snapshot: &Snapshot, expanded_disks: 
         .saturating_add(snapshot.disk_io.write_bytes_per_sec);
     ui.set_hud_disk_io(short_rate(total_disk_io as f64).into());
     ui.set_network_interface_count(snapshot.network_interfaces.len() as i32);
-    if ui.get_net_interfaces_open() {
+    if ui.get_show_network() && ui.get_net_interfaces_open() {
         show_net_interfaces(ui, snapshot);
     }
 
@@ -890,32 +890,34 @@ pub fn show_with_disks(ui: &CompactWindow, snapshot: &Snapshot, expanded_disks: 
         ui.set_battery_charging(false);
     }
 
-    let had_gpu_column = ui.get_processes_gpu();
-    let had_gpu_list = ui.get_processes_by_gpu().row_count() > 0;
-    let has_gpu_column = snapshot.processes.iter().any(|p| p.gpu.is_some())
-        || snapshot.processes_by_cpu.iter().any(|p| p.gpu.is_some())
-        || snapshot.processes_by_gpu.iter().any(|p| p.gpu.is_some());
-    ui.set_processes_gpu(has_gpu_column);
-    let (by_cpu, by_gpu, by_memory) = process_rows(snapshot);
-    let has_gpu_list = !by_gpu.is_empty();
-    let cpu_rebuilt = show_rows(&ui.get_processes_by_cpu(), by_cpu, |rows| {
-        ui.set_processes_by_cpu(rows)
-    });
-    let gpu_rebuilt = show_rows(&ui.get_processes_by_gpu(), by_gpu, |rows| {
-        ui.set_processes_by_gpu(rows)
-    });
-    let mem_rebuilt = show_rows(&ui.get_processes_by_memory(), by_memory, |rows| {
-        ui.set_processes_by_memory(rows)
-    });
-    if had_gpu_column != has_gpu_column
-        || had_gpu_list != has_gpu_list
-        || cpu_rebuilt
-        || gpu_rebuilt
-        || mem_rebuilt
-    {
-        // Rebuilt rows or toggled GPU sort headings may have disappeared
-        // under the pointer without sending a hover exit.
-        ui.invoke_forget_pointer();
+    if ui.get_show_processes() {
+        let had_gpu_column = ui.get_processes_gpu();
+        let had_gpu_list = ui.get_processes_by_gpu().row_count() > 0;
+        let has_gpu_column = snapshot.processes.iter().any(|p| p.gpu.is_some())
+            || snapshot.processes_by_cpu.iter().any(|p| p.gpu.is_some())
+            || snapshot.processes_by_gpu.iter().any(|p| p.gpu.is_some());
+        ui.set_processes_gpu(has_gpu_column);
+        let (by_cpu, by_gpu, by_memory) = process_rows(snapshot);
+        let has_gpu_list = !by_gpu.is_empty();
+        let cpu_rebuilt = show_rows(&ui.get_processes_by_cpu(), by_cpu, |rows| {
+            ui.set_processes_by_cpu(rows)
+        });
+        let gpu_rebuilt = show_rows(&ui.get_processes_by_gpu(), by_gpu, |rows| {
+            ui.set_processes_by_gpu(rows)
+        });
+        let mem_rebuilt = show_rows(&ui.get_processes_by_memory(), by_memory, |rows| {
+            ui.set_processes_by_memory(rows)
+        });
+        if had_gpu_column != has_gpu_column
+            || had_gpu_list != has_gpu_list
+            || cpu_rebuilt
+            || gpu_rebuilt
+            || mem_rebuilt
+        {
+            // Rebuilt rows or toggled GPU sort headings may have disappeared
+            // under the pointer without sending a hover exit.
+            ui.invoke_forget_pointer();
+        }
     }
 }
 
@@ -977,7 +979,7 @@ pub fn show_gpu(ui: &CompactWindow, snapshot: &Snapshot) {
         ui.set_hud_gpu_vram_band(ReadingBand::Normal);
     }
 
-    if count > 1 && ui.get_gpu_adapters_open() {
+    if ui.get_show_gpu() && count > 1 && ui.get_gpu_adapters_open() {
         show_gpu_adapters(ui, snapshot);
     } else if ui.get_gpu_adapters().row_count() > 0 {
         ui.set_gpu_adapters(ModelRc::new(VecModel::default()));
@@ -1008,16 +1010,156 @@ pub fn show_gpu_adapters(ui: &CompactWindow, snapshot: &Snapshot) {
 }
 
 /// Shows the Disk cards, populating expanded I/O and filesystem details only
-/// for mountpoints in ``expanded_disks``.
+/// for mountpoints in ``expanded_disks``. When ``collapse_secondary_disks`` is
+/// active and multiple drives exist, shows only the primary drive card plus a
+/// summary card for the remaining drives (whose inline rows populate only when
+/// expanded).
 pub fn show_disks(ui: &CompactWindow, snapshot: &Snapshot, expanded_disks: &[String]) {
-    let rebuilt = show_rows(
-        &ui.get_disks(),
-        disk_rows(snapshot, expanded_disks),
-        |rows| ui.set_disks(rows),
-    );
+    if !ui.get_show_disks() {
+        return;
+    }
+    let collapse = ui.get_collapse_secondary_disks();
+    let all_rows = disk_rows(snapshot, expanded_disks);
+    let shown = shown_disks(snapshot);
+    let (primary_rows, secondary_slice): (Vec<DiskRow>, &[&DiskInfo]) =
+        if collapse && all_rows.len() > 1 && shown.len() > 1 {
+            (all_rows.into_iter().take(1).collect(), &shown[1..])
+        } else {
+            (all_rows, &[])
+        };
+
+    let rebuilt = show_rows(&ui.get_disks(), primary_rows, |rows| ui.set_disks(rows));
     if rebuilt {
         ui.invoke_forget_pointer();
     }
+
+    let sec_count = secondary_slice.len() as i32;
+    if ui.get_secondary_disks_count() != sec_count {
+        ui.set_secondary_disks_count(sec_count);
+    }
+    if secondary_slice.is_empty() {
+        if ui.get_secondary_disks().row_count() > 0 {
+            ui.set_secondary_disks(ModelRc::new(VecModel::default()));
+            ui.invoke_forget_pointer();
+        }
+        return;
+    }
+
+    let summary = secondary_disks_summary(secondary_slice, snapshot);
+    if ui.get_secondary_disks_value().as_str() != summary.value {
+        ui.set_secondary_disks_value(summary.value.into());
+    }
+    if (ui.get_secondary_disks_share() - summary.share).abs() > f32::EPSILON {
+        ui.set_secondary_disks_share(summary.share);
+    }
+    if ui.get_secondary_disks_band() != summary.band {
+        ui.set_secondary_disks_band(summary.band);
+    }
+    if ui.get_secondary_disks_detail().as_str() != summary.detail {
+        ui.set_secondary_disks_detail(summary.detail.into());
+    }
+
+    if ui.get_secondary_disks_open() {
+        show_secondary_disks(ui, snapshot);
+    } else if ui.get_secondary_disks().row_count() > 0 {
+        ui.set_secondary_disks(ModelRc::new(VecModel::default()));
+        ui.invoke_forget_pointer();
+    }
+}
+
+/// Populates the inline secondary-drives drawer when collapsed secondary drives
+/// are expanded. Called only while expanded so collapsed 1 s ticks stay free.
+pub fn show_secondary_disks(ui: &CompactWindow, snapshot: &Snapshot) {
+    let shown = shown_disks(snapshot);
+    if shown.len() <= 1 || !ui.get_collapse_secondary_disks() {
+        if ui.get_secondary_disks().row_count() > 0 {
+            ui.set_secondary_disks(ModelRc::new(VecModel::default()));
+            ui.invoke_forget_pointer();
+        }
+        return;
+    }
+    let rows = secondary_disk_rows(&shown[1..], snapshot);
+    let rebuilt = show_rows(&ui.get_secondary_disks(), rows, |rows| {
+        ui.set_secondary_disks(rows)
+    });
+    if rebuilt {
+        ui.invoke_forget_pointer();
+    }
+}
+
+struct SecondaryDisksSummary {
+    value: String,
+    share: f32,
+    band: ReadingBand,
+    detail: String,
+}
+
+fn secondary_disks_summary(drives: &[&DiskInfo], snapshot: &Snapshot) -> SecondaryDisksSummary {
+    let mut total_gib = 0.0_f64;
+    let mut used_gib = 0.0_f64;
+    let mut max_pct = 0.0_f64;
+    let mut total_io = 0_u64;
+    let mut any_io = false;
+    for disk in drives {
+        if disk.total.is_finite() && disk.total > 0.0 {
+            total_gib += disk.total;
+        }
+        if disk.used.is_finite() && disk.used >= 0.0 {
+            used_gib += disk.used;
+        }
+        if disk.percent.is_finite() {
+            max_pct = max_pct.max(disk.percent.clamp(0.0, 100.0));
+        }
+        if let Some(io) = &disk.io {
+            any_io = true;
+            total_io = total_io
+                .saturating_add(io.read_bytes_per_sec.saturating_add(io.write_bytes_per_sec));
+        }
+    }
+    let free_gib = (total_gib - used_gib).max(0.0);
+    let usage = Usage::of(used_gib, total_gib, free_gib);
+    let mut detail = format!("{} / {} {}", usage.used, usage.total, usage.unit);
+    if any_io {
+        detail.push_str(" · ");
+        detail.push_str(&rate(total_io as f64));
+    }
+    SecondaryDisksSummary {
+        value: percent(max_pct),
+        share: clamp_share(max_pct),
+        band: reading_band(snapshot.usage_thresholds.disk.band(max_pct)),
+        detail,
+    }
+}
+
+fn secondary_disk_rows(drives: &[&DiskInfo], snapshot: &Snapshot) -> Vec<SecondaryDiskRow> {
+    drives
+        .iter()
+        .map(|disk| {
+            let usage = Usage::of(disk.used, disk.total, disk.free);
+            let mut detail = format!("{} / {} {}", usage.used, usage.total, usage.unit);
+            if let Some(io) = &disk.io {
+                let io_rate = io.read_bytes_per_sec.saturating_add(io.write_bytes_per_sec) as f64;
+                detail.push_str(" · ");
+                detail.push_str(&rate(io_rate));
+            }
+            let (temp, temp_band) = match disk.temp.filter(|t| t.is_finite() && *t > 0.0) {
+                Some(c) => (
+                    format!("{c:.0} °C"),
+                    reading_band(snapshot.temp_thresholds.disk.band(c)),
+                ),
+                None => (String::new(), ReadingBand::Normal),
+            };
+            SecondaryDiskRow {
+                name: disk_name(disk).into(),
+                value: format!("{}%", percent(disk.percent)).into(),
+                share: clamp_share(disk.percent),
+                band: reading_band(snapshot.usage_thresholds.disk.band(disk.percent)),
+                detail: detail.into(),
+                temp: temp.into(),
+                temp_band,
+            }
+        })
+        .collect()
 }
 
 fn gpu_adapter_rows(gpus: &[&Gpu], selected: usize, snapshot: &Snapshot) -> Vec<GpuAdapterRow> {
@@ -3636,5 +3778,70 @@ mod tests {
             hud_alert_view(1, 1, long_summary, status::ONLINE, "ALL OPERATIONAL"),
             (1, long_summary.into())
         );
+    }
+
+    #[test]
+    fn secondary_disks_summary_and_rows_handle_edges() {
+        use super::{secondary_disk_rows, secondary_disks_summary};
+        use crate::native::ui::ReadingBand;
+        use crate::snapshot::{DiskInfo, DiskIo};
+
+        let snap = Snapshot::default();
+        let d_drive = DiskInfo {
+            device: "D:\\".into(),
+            mountpoint: "D:\\".into(),
+            label: "Games".into(),
+            fstype: "NTFS".into(),
+            total: 1000.0,
+            used: 850.0,
+            free: 150.0,
+            percent: 85.0,
+            io: Some(DiskIo {
+                read_bytes_per_sec: 1024 * 1024,
+                write_bytes_per_sec: 512 * 1024,
+                ..DiskIo::default()
+            }),
+            temp: Some(58.0),
+        };
+        let e_drive = DiskInfo {
+            device: "E:\\".into(),
+            mountpoint: "E:\\".into(),
+            label: String::new(),
+            fstype: "exFAT".into(),
+            total: 500.0,
+            used: 100.0,
+            free: 400.0,
+            percent: 20.0,
+            io: None,
+            temp: None,
+        };
+        let nan_drive = DiskInfo {
+            device: "F:\\".into(),
+            mountpoint: "F:\\".into(),
+            label: "Odd".into(),
+            fstype: String::new(),
+            total: f64::NAN,
+            used: f64::INFINITY,
+            free: f64::NAN,
+            percent: f64::NAN,
+            io: None,
+            temp: Some(f64::NAN),
+        };
+
+        let summary = secondary_disks_summary(&[&d_drive, &e_drive, &nan_drive], &snap);
+        assert_eq!(summary.value, "85.0");
+        assert_eq!(summary.share, 85.0);
+        assert_eq!(summary.band, ReadingBand::Warning);
+        assert!(summary.detail.contains("1.50 MB/s"), "{}", summary.detail);
+
+        let rows = secondary_disk_rows(&[&d_drive, &e_drive, &nan_drive], &snap);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].value.as_str(), "85.0%");
+        assert_eq!(rows[0].band, ReadingBand::Warning);
+        assert_eq!(rows[0].temp.as_str(), "58 °C");
+        assert_eq!(rows[0].temp_band, ReadingBand::Warning);
+        assert_eq!(rows[1].temp.as_str(), "");
+        assert_eq!(rows[2].share, 0.0);
+        assert_eq!(rows[2].temp.as_str(), "");
     }
 }

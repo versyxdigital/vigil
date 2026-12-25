@@ -36,10 +36,22 @@ watch(
   () => body.value?.scrollTo({ top: 0 }),
 );
 
-// The compact window's theme button was used: follow it.
+// The native host changed theme mode or Windows broadcast a live Auto theme
+// switch: follow it without posting back over IPC.
 function followTheme(event: Event) {
-  const name = (event as CustomEvent<unknown>).detail;
-  if (name === "dark" || name === "light") theme.set(name);
+  const detail = (event as CustomEvent<unknown>).detail;
+  if (detail === "dark" || detail === "light" || detail === "auto") {
+    theme.set(detail);
+    return;
+  }
+  if (detail && typeof detail === "object") {
+    const payload = detail as { mode?: unknown; active?: unknown };
+    if (payload.mode === "dark" || payload.mode === "light" || payload.mode === "auto") {
+      const active =
+        payload.active === "dark" || payload.active === "light" ? payload.active : undefined;
+      theme.set(payload.mode, active);
+    }
+  }
 }
 
 // A page that is left stops the live feed and any try at opening it

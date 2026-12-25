@@ -101,6 +101,11 @@ impl SamplerDemand {
             .store(visible, Ordering::Release);
     }
 
+    #[cfg(all(windows, test))]
+    pub fn compact_processes_visible(&self) -> bool {
+        self.compact_processes_visible.load(Ordering::Acquire)
+    }
+
     /// Records a recent HTTP API read (``/system``, ``/metrics``, etc.).
     pub fn note_http_read(&self) {
         self.last_http_mono_ms_plus_one

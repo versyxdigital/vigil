@@ -53,6 +53,7 @@ use crate::desktop::{
     DOT_CRIT_RGB, DOT_WARN_RGB, TrayMetrics, live_tooltip, meter_icon_pixels, overlay_badge,
     parse_hotkey,
 };
+use crate::native::snap;
 use crate::server::control::Panel;
 use crate::settings;
 use crate::supervisor::Command as Request;
@@ -60,7 +61,7 @@ use crate::updater::UpdatePhase;
 use crate::window;
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_HOTKEY_ALREADY_REGISTERED,
-    GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM,
+    GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
@@ -82,8 +83,9 @@ use windows_sys::Win32::UI::HiDpi::{
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey};
 use windows_sys::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_ERROR, NIIF_INFO, NIIF_WARNING,
-    NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NIN_BALLOONUSERCLICK, NOTIFYICON_VERSION_4,
-    NOTIFYICONDATAW, Shell_NotifyIconW, ShellExecuteW,
+    NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NIN_BALLOONUSERCLICK, NIN_SELECT,
+    NOTIFYICON_VERSION_4, NOTIFYICONDATAW, NOTIFYICONIDENTIFIER, Shell_NotifyIconGetRect,
+    Shell_NotifyIconW, ShellExecuteW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, ChangeWindowMessageFilterEx, CreateIconFromResourceEx, CreateIconIndirect,
@@ -95,8 +97,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SW_HIDE, SW_SHOWNORMAL,
     SetForegroundWindow, SetMenuDefaultItem, SetMenuItemInfoW, SetTimer, SetWindowTextW,
     ShowWindow, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND,
-    WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_NULL,
-    WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
+    WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW,
 };
 
 /// Set on the tray process so it knows it is the copy, not the launcher.
@@ -166,6 +168,12 @@ const ICON_RETRY_MS: u32 = 5_000;
 /// After about five seconds Windows offers to close programs that hold
 /// it up.
 const END_SESSION_WAIT: Duration = Duration::from_millis(4_500);
+/// Window during which a tray single-click following a blur-dismissed flyout
+/// is treated as the same click that dismissed it, preventing an open bounce.
+const FLYOUT_BLUR_GUARD: Duration = Duration::from_millis(300);
+/// Win32 ``shellapi.h`` keyboard activation notification for ``NOTIFYICON_VERSION_4``
+/// (``NIN_SELECT | NINF_KEY`` = ``WM_USER + 1``), omitted from ``windows-sys``.
+const NIN_KEYSELECT: u32 = NIN_SELECT | 0x1;
 
 /// ``DETACHED_PROCESS``: the copy gets no console at all, so nothing
 /// flashes on screen and closing the terminal doesn't stop it.
@@ -819,6 +827,11 @@ struct State {
     hicon_meter: HICON,
     meter_key: Option<(u8, u8, AlertLevel)>,
     tray_meter: bool,
+    tray_single_click: bool,
+    /// Set on ``WM_LBUTTONDOWN`` when clicking the tray icon while an unpinned
+    /// flyout is open (or just dismissed by focus loss) so the matching
+    /// ``NIN_SELECT`` does not immediately reopen the flyout.
+    suppress_next_select: bool,
     hotkey: String,
     hotkey_registered: bool,
     click_through_hotkey: String,
@@ -858,6 +871,9 @@ struct State {
     /// True when the most recent tray notification balloon announced an update
     /// so clicking the balloon opens Settings -> About instead of the compact window.
     last_balloon_is_update: bool,
+    /// Last observed Windows ``AppsUseLightTheme`` preference (``true`` = dark),
+    /// used to deduplicate repeated ``WM_SETTINGCHANGE`` theme broadcasts.
+    system_dark: bool,
 }
 
 thread_local! {
@@ -1073,6 +1089,7 @@ fn telemetry_changed() {
 /// chord casing.
 pub(crate) struct LiveDesktopState {
     pub tray_meter: bool,
+    pub tray_single_click: bool,
     pub hotkey: String,
     pub hotkey_registered: bool,
     pub click_through_hotkey: String,
@@ -1096,6 +1113,7 @@ fn fallback_desktop_state(prefs: &config::DesktopPrefs) -> LiveDesktopState {
     let ct_registered = !ct_canonical.is_empty() && ct_canonical != canonical;
     LiveDesktopState {
         tray_meter: prefs.tray_meter,
+        tray_single_click: prefs.tray_single_click,
         hotkey: canonical,
         hotkey_registered: registered,
         click_through_hotkey: ct_canonical,
@@ -1117,6 +1135,7 @@ pub(crate) fn live_desktop_state() -> LiveDesktopState {
         if let Some(s) = s.as_ref() {
             LiveDesktopState {
                 tray_meter: s.tray_meter,
+                tray_single_click: s.tray_single_click,
                 hotkey: s.hotkey.clone(),
                 hotkey_registered: s.hotkey_registered,
                 click_through_hotkey: s.click_through_hotkey.clone(),
@@ -1126,6 +1145,111 @@ pub(crate) fn live_desktop_state() -> LiveDesktopState {
             fallback_desktop_state(&config::desktop_prefs())
         }
     })
+}
+
+/// Current screen-space bounding box of Vigil's notification-area icon from
+/// Explorer, or ``None`` if unavailable (e.g. hidden inside Explorer's
+/// overflow chevron or outside tray mode).
+pub(crate) fn tray_icon_rect() -> Option<snap::Rect> {
+    let (hwnd, uid) = STATE.with_borrow(|s| s.as_ref().map(|s| (s.hwnd, s.icon.uID)))?;
+    if hwnd.is_null() {
+        return None;
+    }
+    let mut rect = RECT::default();
+    // SAFETY: ``ident`` is zero-initialised with its exact ``cbSize`` and
+    // references this thread's live tray window handle.
+    let hr = unsafe {
+        let ident = NOTIFYICONIDENTIFIER {
+            cbSize: size_of::<NOTIFYICONIDENTIFIER>() as u32,
+            hWnd: hwnd,
+            uID: uid,
+            guidItem: std::mem::zeroed(),
+        };
+        Shell_NotifyIconGetRect(&ident, &mut rect)
+    };
+    (hr >= 0 && rect.right > rect.left && rect.bottom > rect.top).then_some(snap::Rect::new(
+        rect.left,
+        rect.top,
+        rect.right,
+        rect.bottom,
+    ))
+}
+
+/// Enables or disables single-left-click tray toggling immediately on the tray
+/// thread and persists the choice in ``window.json``.
+pub(crate) fn set_tray_single_click(enabled: bool) {
+    STATE.with_borrow_mut(|state| {
+        if let Some(state) = state.as_mut()
+            && !state.ending
+        {
+            state.tray_single_click = enabled;
+            state.suppress_next_select = false;
+        }
+    });
+    let mut prefs = config::desktop_prefs();
+    prefs.tray_single_click = enabled;
+    config::remember_desktop_prefs(&prefs);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TrayClickAction {
+    None,
+    /// Suppresses an imminent reopen caused by clicking the tray icon to
+    /// dismiss a blur-dismissible flyout; clears the recent-dismiss stamp so
+    /// an intentional subsequent click reopens immediately.
+    ConsumedBlurDismiss,
+    Open,
+    Toggle,
+}
+
+/// Pure left-click and keyboard-activation state machine for ``WM_TRAY``
+/// under ``NOTIFYICON_VERSION_4``.
+fn resolve_tray_click(
+    event: u32,
+    tray_single_click: bool,
+    flyout_blur_dismissible: bool,
+    recently_dismissed_by_blur: bool,
+    suppress_next_select: &mut bool,
+) -> TrayClickAction {
+    match event {
+        WM_LBUTTONDOWN => {
+            *suppress_next_select =
+                tray_single_click && (flyout_blur_dismissible || recently_dismissed_by_blur);
+            TrayClickAction::None
+        }
+        NIN_SELECT => {
+            let suppressed = std::mem::replace(suppress_next_select, false);
+            if !tray_single_click {
+                return TrayClickAction::None;
+            }
+            if suppressed || recently_dismissed_by_blur {
+                TrayClickAction::ConsumedBlurDismiss
+            } else {
+                TrayClickAction::Toggle
+            }
+        }
+        NIN_KEYSELECT => {
+            *suppress_next_select = false;
+            if tray_single_click {
+                if recently_dismissed_by_blur {
+                    TrayClickAction::ConsumedBlurDismiss
+                } else {
+                    TrayClickAction::Toggle
+                }
+            } else {
+                TrayClickAction::Open
+            }
+        }
+        WM_LBUTTONDBLCLK => {
+            *suppress_next_select = false;
+            if tray_single_click {
+                TrayClickAction::None
+            } else {
+                TrayClickAction::Open
+            }
+        }
+        _ => TrayClickAction::None,
+    }
 }
 
 /// Active global click-through hotkey chord when successfully registered,
@@ -1546,6 +1670,8 @@ fn run(
             hicon_meter: std::ptr::null_mut(),
             meter_key: None,
             tray_meter: desktop_prefs.tray_meter,
+            tray_single_click: desktop_prefs.tray_single_click,
+            suppress_next_select: false,
             hotkey: canonical_hotkey,
             hotkey_registered,
             click_through_hotkey: canonical_ct_hotkey,
@@ -1570,6 +1696,7 @@ fn run(
             shut_down,
             ending: false,
             last_balloon_is_update: false,
+            system_dark: crate::desktop::system_prefers_dark(),
         }));
 
         show_icon(hwnd);
@@ -2189,7 +2316,7 @@ unsafe extern "system" fn window_proc(
             // asking for the window, an address update, the icon coming
             // back) is let go: nothing reopens while Vigil stops.
             WM_TRAY | WM_OPEN_DASHBOARD | WM_SERVER_CHANGED | WM_ALERT_NOTIFY | WM_ALERT_STATE
-            | WM_TRAY_TELEMETRY | WM_HOTKEY | WM_COMMAND | WM_TIMER
+            | WM_TRAY_TELEMETRY | WM_HOTKEY | WM_COMMAND | WM_TIMER | WM_SETTINGCHANGE
                 if ending =>
             {
                 0
@@ -2200,7 +2327,28 @@ unsafe extern "system" fn window_proc(
                 let event = (lparam as u32) & 0xFFFF;
                 match event {
                     WM_CONTEXTMENU | WM_RBUTTONUP => show_menu(hwnd),
-                    WM_LBUTTONDBLCLK => open_vigil(),
+                    WM_LBUTTONDOWN | NIN_SELECT | NIN_KEYSELECT | WM_LBUTTONDBLCLK => {
+                        let dismissible = compact::is_flyout_blur_dismissible();
+                        let recent_blur = compact::recently_dismissed_by_blur(FLYOUT_BLUR_GUARD);
+                        let action = STATE.with_borrow_mut(|s| {
+                            let s = s.as_mut()?;
+                            Some(resolve_tray_click(
+                                event,
+                                s.tray_single_click,
+                                dismissible,
+                                recent_blur,
+                                &mut s.suppress_next_select,
+                            ))
+                        });
+                        match action {
+                            Some(TrayClickAction::Open) => open_vigil(),
+                            Some(TrayClickAction::Toggle) => toggle_vigil(),
+                            Some(TrayClickAction::ConsumedBlurDismiss) => {
+                                compact::clear_recent_flyout_dismiss();
+                            }
+                            Some(TrayClickAction::None) | None => {}
+                        }
+                    }
                     NIN_BALLOONUSERCLICK => {
                         let is_update = STATE.with_borrow_mut(|s| {
                             s.as_mut().is_some_and(|s| {
@@ -2304,6 +2452,26 @@ unsafe extern "system" fn window_proc(
                     );
                 }
                 1
+            }
+            // Follow live Windows Dark / Light theme schedules when Auto theme
+            // is active, deduplicating repeated Explorer setting broadcasts.
+            WM_SETTINGCHANGE if !ending && crate::desktop::setting_change_is_theme(lparam) => {
+                let now_dark = crate::desktop::system_prefers_dark();
+                let changed = STATE.with(|state| {
+                    let mut guard = state.try_borrow_mut().ok()?;
+                    let s = guard.as_mut()?;
+                    if s.system_dark == now_dark {
+                        return None;
+                    }
+                    s.system_dark = now_dark;
+                    Some(now_dark)
+                });
+                if let Some(dark) = changed {
+                    compact::system_theme_changed(dark);
+                    settings::system_theme_changed(dark);
+                    window::system_theme_changed(dark);
+                }
+                0
             }
             // Signing out or shutting down: stop cleanly before answering.
             WM_ENDSESSION if wparam != 0 => {
@@ -2567,10 +2735,12 @@ mod tests {
         // Fallback desktop state canonicalises chords and marks colliding click-through unregistered.
         let distinct = fallback_desktop_state(&DesktopPrefs {
             tray_meter: true,
+            tray_single_click: true,
             hotkey: "ctrl+shift+v".into(),
             click_through_hotkey: "ctrl+shift+x".into(),
         });
         assert!(distinct.tray_meter);
+        assert!(distinct.tray_single_click);
         assert_eq!(distinct.hotkey, "Ctrl+Shift+V");
         assert!(distinct.hotkey_registered);
         assert_eq!(distinct.click_through_hotkey, "Ctrl+Shift+X");
@@ -2578,11 +2748,85 @@ mod tests {
 
         let colliding = fallback_desktop_state(&DesktopPrefs {
             tray_meter: false,
+            tray_single_click: false,
             hotkey: "Ctrl+Shift+V".into(),
             click_through_hotkey: "ctrl+shift+v".into(),
         });
         assert!(colliding.hotkey_registered);
         assert_eq!(colliding.click_through_hotkey, "Ctrl+Shift+V");
         assert!(!colliding.click_through_hotkey_registered);
+    }
+
+    #[test]
+    fn tray_click_state_machine_handles_single_click_and_flyout_blur_dismiss_race() {
+        use super::{
+            NIN_KEYSELECT, NIN_SELECT, TrayClickAction, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+            resolve_tray_click,
+        };
+
+        let mut suppress = false;
+
+        // Default double-click mode ignores NIN_SELECT and opens on double-click or keyboard.
+        assert_eq!(
+            resolve_tray_click(WM_LBUTTONDOWN, false, false, false, &mut suppress),
+            TrayClickAction::None
+        );
+        assert!(!suppress);
+        assert_eq!(
+            resolve_tray_click(NIN_SELECT, false, false, false, &mut suppress),
+            TrayClickAction::None
+        );
+        assert_eq!(
+            resolve_tray_click(WM_LBUTTONDBLCLK, false, false, false, &mut suppress),
+            TrayClickAction::Open
+        );
+        assert_eq!(
+            resolve_tray_click(NIN_KEYSELECT, false, false, false, &mut suppress),
+            TrayClickAction::Open
+        );
+
+        // Single-click mode toggles on NIN_SELECT and ignores double-click bounce.
+        assert_eq!(
+            resolve_tray_click(WM_LBUTTONDOWN, true, false, false, &mut suppress),
+            TrayClickAction::None
+        );
+        assert!(!suppress);
+        assert_eq!(
+            resolve_tray_click(NIN_SELECT, true, false, false, &mut suppress),
+            TrayClickAction::Toggle
+        );
+        assert_eq!(
+            resolve_tray_click(WM_LBUTTONDBLCLK, true, false, false, &mut suppress),
+            TrayClickAction::None
+        );
+
+        // Clicking tray icon while unpinned flyout is open (LBUTTONDOWN before WM_ACTIVATE):
+        // latches suppression so matching NIN_SELECT does not bounce the flyout back open.
+        assert_eq!(
+            resolve_tray_click(WM_LBUTTONDOWN, true, true, false, &mut suppress),
+            TrayClickAction::None
+        );
+        assert!(suppress);
+        assert_eq!(
+            resolve_tray_click(NIN_SELECT, true, false, true, &mut suppress),
+            TrayClickAction::ConsumedBlurDismiss
+        );
+        assert!(!suppress);
+
+        // Next intentional click (after blur stamp cleared) reopens cleanly.
+        assert_eq!(
+            resolve_tray_click(WM_LBUTTONDOWN, true, false, false, &mut suppress),
+            TrayClickAction::None
+        );
+        assert_eq!(
+            resolve_tray_click(NIN_SELECT, true, false, false, &mut suppress),
+            TrayClickAction::Toggle
+        );
+
+        // Touch / pen NIN_SELECT arriving without WM_LBUTTONDOWN still respects recent blur.
+        assert_eq!(
+            resolve_tray_click(NIN_SELECT, true, false, true, &mut suppress),
+            TrayClickAction::ConsumedBlurDismiss
+        );
     }
 }

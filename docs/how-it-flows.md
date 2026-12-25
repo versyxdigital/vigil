@@ -163,7 +163,9 @@ $ vigil --port 4500
     the address from it), lets Explorer's `TaskbarCreated` message and
     `WM_OPEN_DASHBOARD` through to it even when Vigil runs as administrator, adds the
     notification-area icon, reports ready and runs the Win32 message
-    loop. If the taskbar can't take the icon yet (Explorer still
+    loop (handling single-click or double-click tray activation, anchored
+    flyout geometry via `Shell_NotifyIconGetRect`, `WM_POWERBROADCAST` wake
+    grace, and live `WM_SETTINGCHANGE` `ImmersiveColorSet` theme broadcasts). If the taskbar can't take the icon yet (Explorer still
     starting just after sign-in, or too busy), the tray logs
     `The taskbar couldn't take the tray icon yet, so trying again until it can`
     and tries again at each `TaskbarCreated` and every 5 s, logging

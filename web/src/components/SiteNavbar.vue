@@ -238,7 +238,13 @@ const STATUS: Record<ConnectionStatus, { text: string; title: string }> = {
 function barPressed(event: MouseEvent) {
   if (!frame.framed.value || event.button !== 0) return;
   const target = event.target as Element | null;
-  if (target?.closest("a, button, input, label, .export-wrap, .window-buttons, .resize-edge")) return;
+  if (
+    target?.closest(
+      "a, button, input, label, .export-wrap, .theme-segmented, .window-buttons, .resize-edge",
+    )
+  ) {
+    return;
+  }
   frame.ask(event.detail === 2 ? "maximize" : "drag");
 }
 const node = computed(() => {
@@ -406,29 +412,49 @@ const node = computed(() => {
             />
           </RouterLink>
 
-          <!-- Theme toggle -->
-          <label
-            class="nav-toggle"
-            title="Toggle dark mode"
-            aria-label="Toggle dark mode"
-          >
-            <input
-              type="checkbox"
-              @change="theme.toggle"
-              :checked="theme.active === 'dark'"
-            />
-            <span class="nav-toggle-track">
-              <font-awesome-icon
-                icon="fa-solid fa-sun"
-                class="track-icon track-icon-left"
-              />
-              <font-awesome-icon
-                icon="fa-solid fa-moon"
-                class="track-icon track-icon-right"
-              />
-              <span class="nav-toggle-thumb"></span>
-            </span>
-          </label>
+          <!-- Theme mode selector: Dark / Light / Auto -->
+          <div class="theme-segmented" role="radiogroup" aria-label="Theme">
+            <button
+              type="button"
+              role="radio"
+              class="theme-segment"
+              :class="{ 'is-active': theme.theme === 'dark' }"
+              :aria-checked="theme.theme === 'dark'"
+              title="Dark theme (T)"
+              aria-label="Dark theme"
+              @click="theme.choose('dark')"
+            >
+              <font-awesome-icon icon="fa-solid fa-moon" />
+            </button>
+            <button
+              type="button"
+              role="radio"
+              class="theme-segment"
+              :class="{ 'is-active': theme.theme === 'light' }"
+              :aria-checked="theme.theme === 'light'"
+              title="Light theme (T)"
+              aria-label="Light theme"
+              @click="theme.choose('light')"
+            >
+              <font-awesome-icon icon="fa-solid fa-sun" />
+            </button>
+            <button
+              type="button"
+              role="radio"
+              class="theme-segment"
+              :class="{ 'is-active': theme.theme === 'auto' }"
+              :aria-checked="theme.theme === 'auto'"
+              :title="
+                theme.theme === 'auto'
+                  ? `Auto (${theme.active === 'dark' ? 'Dark' : 'Light'}) · Follow system theme (T)`
+                  : 'Follow system theme (T)'
+              "
+              aria-label="Follow system theme"
+              @click="theme.choose('auto')"
+            >
+              <font-awesome-icon icon="fa-solid fa-circle-half-stroke" />
+            </button>
+          </div>
 
           <!-- Connection mode toggle -->
           <label
@@ -864,7 +890,57 @@ button.nav-button {
 .is-compact .nav-toggle input:checked ~ .nav-toggle-track .nav-toggle-thumb {
   transform: translateX(20px);
 }
+.is-compact .theme-segmented {
+  height: 20px;
+  padding: 1px;
+  background: rgba(255, 255, 255, 0.035);
+  border-color: rgba(255, 255, 255, 0.06);
+}
+.is-compact .theme-segment {
+  width: 20px;
+  height: 16px;
+  font-size: 9px;
+}
 .is-compact .window-button { width: 40px; }
+
+/* ---------- Theme mode segmented control ---------- */
+.theme-segmented {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  height: 24px;
+  padding: 2px;
+  border-radius: 999px;
+  background: var(--chrome-control);
+  border: 1px solid var(--chrome-edge);
+}
+.theme-segment {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--chrome-muted);
+  font-size: var(--fs-micro);
+  cursor: pointer;
+  transition: background 0.16s ease, color 0.16s ease;
+}
+.theme-segment:hover {
+  color: var(--chrome-text);
+  background: rgba(255, 255, 255, 0.08);
+}
+.theme-segment.is-active {
+  background: var(--chrome-selection);
+  color: var(--chrome-accent);
+}
+.theme-segment:focus-visible {
+  outline: 2px solid var(--chrome-accent);
+  outline-offset: 1px;
+}
 /* ---------- Toggle switches ---------- */
 .nav-toggle {
   position: relative;

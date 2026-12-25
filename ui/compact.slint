@@ -8,7 +8,7 @@
 
 import { Glyph, Icons } from "icons.slint";
 import { Logo } from "logo.slint";
-import { Theme, Type, Icon, Meter, Tile, PanelTitle, WindowButton, BarBack } from "common.slint";
+import { Theme, ThemeMode, Type, Icon, Meter, Tile, PanelTitle, WindowButton, BarBack } from "common.slint";
 
 // ─── What the window asks of the program ──────────────────────────────
 
@@ -40,7 +40,7 @@ export global Host {
     // Invalidate the probe cache and run a fresh service-check sweep now.
     callback recheck-services();
     callback set-live(bool);
-    callback set-dark(bool);
+    callback set-theme-mode(ThemeMode);
     callback set-pinned(bool);
     callback set-hud(bool);
     // Exit HUD mode and jump straight to the active Alerts or Services panel.
@@ -52,10 +52,13 @@ export global Host {
     callback set-gpu-adapters-open(bool);
     callback select-gpu(int);
     callback toggle-disk-open(string);
+    callback set-secondary-disks-open(bool);
     callback set-net-interfaces-open(bool);
     callback set-services-open(bool);
     callback set-processes-all(bool);
     callback set-process-sort(ProcessSort);
+    callback set-selected-process(string);
+    callback show-all-cards();
     callback set-spark-span(SparkSpan);
     callback set-spark-temps(bool);
     // Open the native read-only process action menu for the right-clicked row.
@@ -74,6 +77,9 @@ export global Host {
 // which is what has them drawn again; `scale` is how many real pixels make
 // one of these.
 export global Charts {
+    // Whether compact card sparklines should rasterise (false while collapsed
+    // into the horizontal HUD strip so invisible cards never invoke Charts.render).
+    in-out property <bool> active: true;
     in property <int> revision;
     in property <float> scale: 1;
     pure callback render(
@@ -336,7 +342,7 @@ component Card inherits Rectangle {
                 }
             }
 
-            if root.has-spark: spark-box := Rectangle {
+            if root.has-spark && Charts.active: spark-box := Rectangle {
                 property <SparkCursor> cursor: spark-area.has-hover && SparkHover.active
                     ? Charts.cursor(
                         root.series,
@@ -720,6 +726,16 @@ export struct DiskRow {
     iops: string,
     await-ms: string,
     queue-depth: string,
+}
+
+export struct SecondaryDiskRow {
+    name: string,
+    value: string,
+    share: float,
+    band: ReadingBand,
+    detail: string,
+    temp: string,
+    temp-band: ReadingBand,
 }
 
 // ─── Active alerts & recent incidents ─────────────────────────────────
@@ -1534,6 +1550,7 @@ component Processes inherits Rectangle {
     in-out property <bool> show-all;
     callback toggled(bool);
     callback sort-changed(ProcessSort);
+    callback selected-changed(string);
     // How many lines to show until asked for them all.
     property <int> few: 5;
     property <[ProcessRow]> listed: self.sort == ProcessSort.gpu ? self.by-gpu : self.sort == ProcessSort.cpu && self.by-cpu.length > 0 ? self.by-cpu : self.by-memory;
@@ -1698,6 +1715,7 @@ component Processes inherits Rectangle {
                                 } else {
                                     root.selected-process = row.raw-name;
                                 }
+                                root.selected-changed(root.selected-process);
                             }
                         }
                         pointer-event(event) => {
@@ -1934,6 +1952,7 @@ component Processes inherits Rectangle {
 component TitleBar inherits BarBack {
     in property <bool> live: true;
     in property <bool> pinned;
+    in property <ThemeMode> theme-mode: ThemeMode.dark;
     // 0 stopped, 1 serving, 2 error.
     in property <int> server-state: 1;
     in property <string> server-tip;
@@ -1947,7 +1966,12 @@ component TitleBar inherits BarBack {
         : pin.has-hover ? (root.pinned ? "Unpin from top (P)" : "Pin always on top (P)")
         : hud-btn.has-hover ? "Switch to HUD strip (H)"
         : gear.has-hover ? "Settings (Ctrl+,)"
-        : moon.has-hover ? (Theme.dark ? "Switch to light theme (T)" : "Switch to dark theme (T)")
+        : moon.has-hover ? (
+            root.theme-mode == ThemeMode.dark ? "Theme: Dark · Click for Light (T)"
+            : root.theme-mode == ThemeMode.light ? "Theme: Light · Click for Auto (T)"
+            : Theme.dark ? "Theme: Auto (Dark) · Click for Dark (T)"
+            : "Theme: Auto (Light) · Click for Dark (T)"
+        )
         : minimise.hovered ? "Minimise"
         : full.hovered ? "Full dashboard (F)"
         : close.hovered ? "Hide to tray (Esc)"
@@ -2109,25 +2133,38 @@ component TitleBar inherits BarBack {
                 }
             }
         }
-        // Dark or light: a moon, lit while it is dark.
+        // Theme mode: cycles Dark -> Light -> Auto (moon / sun / half-circle).
         VerticalLayout {
             alignment: center;
             Rectangle {
                 width: 26px;
                 height: 20px;
                 border-radius: 10px;
-                background: moon.has-hover ? #ffffff14 : #ffffff07;
+                background: root.theme-mode == ThemeMode.auto ? #8b5cf624
+                    : moon.has-hover ? #ffffff14 : #ffffff07;
                 border-width: 1px;
-                border-color: moon.has-hover ? #ffffff1a : #ffffff08;
+                border-color: root.theme-mode == ThemeMode.auto ? #a78bfa48
+                    : moon.has-hover ? #ffffff1a : #ffffff08;
+                accessible-role: button;
+                accessible-label: root.theme-mode == ThemeMode.dark ? "Theme: Dark"
+                    : root.theme-mode == ThemeMode.light ? "Theme: Light"
+                    : Theme.dark ? "Theme: Auto (Dark)" : "Theme: Auto (Light)";
                 moon := TouchArea {
                     clicked => {
-                        Host.set-dark(!Theme.dark);
+                        Host.set-theme-mode(
+                            root.theme-mode == ThemeMode.dark ? ThemeMode.light
+                            : root.theme-mode == ThemeMode.light ? ThemeMode.auto
+                            : ThemeMode.dark
+                        );
                     }
                 }
                 Icon {
-                    glyph: Icons.moon;
+                    glyph: root.theme-mode == ThemeMode.auto ? Icons.circle-half-stroke
+                        : root.theme-mode == ThemeMode.light ? Icons.sun : Icons.moon;
                     size: 10px;
-                    fill: Theme.dark ? #a78bfa : moon.has-hover ? Theme.bar-text : Theme.bar-ink;
+                    fill: root.theme-mode == ThemeMode.light
+                        ? (moon.has-hover ? Theme.bar-text : Theme.bar-ink)
+                        : #a78bfa;
                 }
             }
         }
@@ -2693,6 +2730,7 @@ component HudBar inherits Rectangle {
 
 export component CompactWindow inherits Window {
     in property <bool> live: true;
+    in-out property <ThemeMode> theme-mode: ThemeMode.dark;
     // 0 stopped, 1 serving, 2 error.
     in property <int> server-state: 1;
     in property <string> server-tip;
@@ -2700,14 +2738,15 @@ export component CompactWindow inherits Window {
     in property <bool> toast-error;
     in-out property <bool> pinned;
     in-out property <bool> hud;
+    init => {
+        Charts.active = !root.hud;
+    }
     changed hud => {
         Pointer.over-link = 0;
         SparkHover.active = false;
         SparkHover.series = -1;
         SparkHover.series-2 = -1;
-        if root.hud {
-            root.scroll-max = 0px;
-        }
+        Charts.active = !root.hud;
     }
     in-out property <bool> hud-click-through;
     // Temporarily true while Ctrl+Shift momentarily lifts click-through on HUD.
@@ -2717,6 +2756,37 @@ export component CompactWindow inherits Window {
     in-out property <bool> hud-show-net: true;
     in-out property <bool> hud-show-disk;
     in-out property <bool> hud-show-battery;
+    // Per-card visibility & secondary-drive grouping (persisted in window.json).
+    in property <bool> show-platform: true;
+    in property <bool> show-cpu: true;
+    in property <bool> show-gpu: true;
+    in property <bool> show-memory: true;
+    in property <bool> show-disks: true;
+    in property <bool> collapse-secondary-disks: false;
+    in-out property <bool> secondary-disks-open: false;
+    changed secondary-disks-open => {
+        if !self.secondary-disks-open {
+            Pointer.over-link = 0;
+        }
+    }
+    in property <bool> show-network: true;
+    in property <bool> show-battery: true;
+    in property <bool> show-services: true;
+    in property <bool> show-processes: true;
+    property <bool> trend-bar-shown: root.show-cpu
+        || (root.show-gpu && root.gpu-shown)
+        || root.show-memory
+        || root.show-disks
+        || root.show-network;
+    property <bool> any-card-shown: root.show-platform
+        || root.show-cpu
+        || (root.show-gpu && root.gpu-shown)
+        || root.show-memory
+        || root.show-disks
+        || root.show-network
+        || (root.show-battery && root.battery-shown)
+        || (root.show-services && root.services.length > 0)
+        || root.show-processes;
     // 0 hidden, 1 warning amber, 2 critical red (active alert or degraded service).
     in property <int> hud-alert-level;
     in property <string> hud-alert-tip;
@@ -2741,6 +2811,8 @@ export component CompactWindow inherits Window {
     in property <bool> has-temp-history;
     in property <bool> cpu-has-temp-series;
     in property <bool> gpu-has-temp-series;
+    out property <bool> visible-temp-history: (root.show-cpu && root.cpu-has-temp-series)
+        || (root.show-gpu && root.gpu-shown && root.gpu-has-temp-series);
     in-out property <string> selected-process;
     changed selected-process => {
         Pointer.over-link = 0;
@@ -2752,7 +2824,11 @@ export component CompactWindow inherits Window {
     }
     // Maximum downward scroll distance kept in sync by the compact viewport so
     // keyboard navigation helpers clamp cleanly across layout and drawer changes.
-    out property <length> scroll-max: 0px;
+    out property <length> scroll-max: root.hud ? 0px : max(0px, scroller.content-height - scroller.height);
+    // Ideal client height (title bar + compact card stack) read by host.rs
+    // when auto-fit window height is enabled. Computed declaratively so reads
+    // evaluate current drawer/card repeaters synchronously before WM_PAINT.
+    out property <length> compact-content-height: 33px + column.preferred-height;
     property <length> scroll-viewport: max(0px, root.height - 33px);
 
     public function scroll-by(delta: length) {
@@ -2864,6 +2940,17 @@ export component CompactWindow inherits Window {
     in property <float> memory-share;
 
     in property <[DiskRow]> disks;
+    in property <int> secondary-disks-count;
+    in property <string> secondary-disks-value: "–";
+    in property <float> secondary-disks-share;
+    in property <ReadingBand> secondary-disks-band;
+    in property <string> secondary-disks-detail;
+    in property <[SecondaryDiskRow]> secondary-disks;
+    changed secondary-disks-count => {
+        if self.secondary-disks-count == 0 {
+            Pointer.over-link = 0;
+        }
+    }
 
     in property <string> network-down;
     in property <string> network-up;
@@ -2964,7 +3051,8 @@ export component CompactWindow inherits Window {
         toast-error: root.toast-error;
     }
 
-    if !root.hud: Rectangle {
+    compact-body := Rectangle {
+        visible: !root.hud;
         width: root.width;
         height: root.height;
 
@@ -2973,6 +3061,7 @@ export component CompactWindow inherits Window {
             width: parent.width;
             live: root.live;
             pinned: root.pinned;
+            theme-mode: root.theme-mode;
             server-state: root.server-state;
             server-tip: root.server-tip;
         }
@@ -2980,13 +3069,11 @@ export component CompactWindow inherits Window {
         viewport := Rectangle {
             property <length> max-scroll: max(0px, scroller.content-height - scroller.height);
             init => {
-                root.scroll-max = self.max-scroll;
                 if root.scroll-y < -self.max-scroll {
                     root.scroll-y = -self.max-scroll;
                 }
             }
             changed max-scroll => {
-                root.scroll-max = self.max-scroll;
                 if root.scroll-y < -self.max-scroll {
                     root.scroll-y = -self.max-scroll;
                 }
@@ -3080,7 +3167,7 @@ export component CompactWindow inherits Window {
                             Host.snooze-alerts(mins);
                         }
                     }
-                    Card {
+                    if root.show-platform: Card {
                         title: root.platform-name;
                         windows-mark: root.platform-is-windows;
                         glyph: Icons.server;
@@ -3090,10 +3177,10 @@ export component CompactWindow inherits Window {
                         aside-label: "UPTIME";
                         aside-value: root.uptime;
                     }
-                    TrendBar {
+                    if root.trend-bar-shown: TrendBar {
                         span <=> root.spark-span;
                         temps <=> root.spark-temps;
-                        has-temps: root.has-temp-history;
+                        has-temps: root.visible-temp-history;
                         span-changed(s) => {
                             Host.set-spark-span(s);
                         }
@@ -3101,7 +3188,7 @@ export component CompactWindow inherits Window {
                             Host.set-spark-temps(t);
                         }
                     }
-                    Card {
+                    if root.show-cpu: Card {
                         title: "CPU";
                         name: root.cpu-name;
                         glyph: Icons.microchip;
@@ -3205,7 +3292,7 @@ export component CompactWindow inherits Window {
                             }
                         }
                     }
-                    if root.gpu-shown: Card {
+                    if root.show-gpu && root.gpu-shown: Card {
                         title: "GPU";
                         name: root.gpu-name;
                         name-tag: root.gpu-count > 1 ? "#" + root.gpu-selected : "";
@@ -3345,7 +3432,7 @@ export component CompactWindow inherits Window {
                             }
                         }
                     }
-                    Card {
+                    if root.show-memory: Card {
                         title: "MEMORY";
                         name: root.memory-name;
                         name-tag: root.memory-slots;
@@ -3362,7 +3449,10 @@ export component CompactWindow inherits Window {
                         bar: root.memory-share;
                         series: 1;
                     }
-                    for disk in root.disks: Card {
+                    if root.show-disks && root.disks.length > 0: VerticalLayout {
+                        padding: 0px;
+                        spacing: 6px;
+                        for disk in root.disks: Card {
                         title: "DISK";
                         name: disk.name;
                         name-tag: disk.temp;
@@ -3555,8 +3645,87 @@ export component CompactWindow inherits Window {
                                 }
                             }
                         }
+                        }
                     }
-                    Card {
+                    if root.show-disks && root.collapse-secondary-disks && root.secondary-disks-count > 0: Card {
+                        title: "OTHER DRIVES";
+                        name: root.secondary-disks-count == 1 ? "+1 drive" : "+" + root.secondary-disks-count + " drives";
+                        glyph: Icons.hard-drive;
+                        band: root.secondary-disks-band;
+                        value: root.secondary-disks-value;
+                        unit: "%";
+                        sub: root.secondary-disks-detail;
+                        bar: root.secondary-disks-share;
+                        expandable: true;
+                        expanded: root.secondary-disks-open;
+                        toggled => {
+                            root.secondary-disks-open = !root.secondary-disks-open;
+                            Host.set-secondary-disks-open(root.secondary-disks-open);
+                        }
+                        if root.secondary-disks-open && root.secondary-disks.length > 0: VerticalLayout {
+                            padding-left: 1px;
+                            padding-right: 1px;
+                            padding-bottom: 2px;
+                            for drive in root.secondary-disks: Rectangle {
+                                property <color> row-tone: drive.band == ReadingBand.critical ? Theme.crit
+                                    : drive.band == ReadingBand.warning ? Theme.warn : Theme.accent;
+                                height: sec-drive-col.preferred-height;
+                                Rectangle {
+                                    y: 0;
+                                    height: 1px;
+                                    background: Theme.hair;
+                                }
+                                sec-drive-col := VerticalLayout {
+                                    padding-left: 10px;
+                                    padding-right: 10px;
+                                    padding-top: 5px;
+                                    padding-bottom: 6px;
+                                    spacing: 3px;
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        Text {
+                                            horizontal-stretch: 1;
+                                            min-width: 0;
+                                            text: drive.name;
+                                            font-size: 10.5px;
+                                            font-weight: 600;
+                                            color: Theme.text;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                        if drive.temp != "": Text {
+                                            text: drive.temp;
+                                            font-family: Type.mono;
+                                            font-size: 9.5px;
+                                            color: drive.temp-band == ReadingBand.critical ? Theme.crit
+                                                : drive.temp-band == ReadingBand.warning ? Theme.warn : Theme.ok;
+                                            vertical-alignment: center;
+                                        }
+                                        Text {
+                                            text: drive.value;
+                                            font-family: Type.mono-semibold;
+                                            font-size: 10.5px;
+                                            color: drive.band == ReadingBand.normal ? Theme.text : row-tone;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                    Text {
+                                        text: drive.detail;
+                                        font-family: Type.mono;
+                                        font-size: 9.5px;
+                                        color: Theme.muted;
+                                        overflow: elide;
+                                    }
+                                    Meter {
+                                        height: 2.5px;
+                                        share: max(2.0, drive.share);
+                                        tone: row-tone;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if root.show-network: Card {
                         title: "NETWORK";
                         name: root.network-interface-count == 1 ? "1 adapter"
                             : root.network-interface-count > 1 ? root.network-interface-count + " adapters" : "";
@@ -3660,7 +3829,7 @@ export component CompactWindow inherits Window {
                             }
                         }
                     }
-                    if root.battery-shown: Card {
+                    if root.show-battery && root.battery-shown: Card {
                         title: "BATTERY";
                         glyph: Icons.battery;
                         band: root.battery-band;
@@ -3669,7 +3838,7 @@ export component CompactWindow inherits Window {
                         sub: root.battery-detail;
                         bar: root.battery-share;
                     }
-                    if root.services.length > 0: Services {
+                    if root.show-services && root.services.length > 0: Services {
                         rows: root.services;
                         overall: root.services-overall;
                         overall-label: root.services-label;
@@ -3682,7 +3851,7 @@ export component CompactWindow inherits Window {
                             Host.recheck-services();
                         }
                     }
-                    Processes {
+                    if root.show-processes: Processes {
                         by-cpu: root.processes-by-cpu;
                         by-gpu: root.processes-by-gpu;
                         by-memory: root.processes-by-memory;
@@ -3695,6 +3864,57 @@ export component CompactWindow inherits Window {
                         }
                         sort-changed(s) => {
                             Host.set-process-sort(s);
+                        }
+                        selected-changed(name) => {
+                            Host.set-selected-process(name);
+                        }
+                    }
+                    if !root.any-card-shown: Rectangle {
+                        height: 84px;
+                        border-radius: 9px;
+                        background: Theme.surface;
+                        border-width: 1px;
+                        border-color: Theme.border;
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 8px;
+                            padding: 12px;
+                            Text {
+                                text: "All compact cards are hidden.";
+                                font-size: 11px;
+                                font-weight: 600;
+                                color: Theme.muted;
+                                horizontal-alignment: center;
+                            }
+                            HorizontalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    height: 22px;
+                                    width: show-all-label.preferred-width + 18px;
+                                    border-radius: 5px;
+                                    background: Theme.accent.with-alpha(show-all-area.has-hover ? 0.24 : 0.14);
+                                    border-width: 1px;
+                                    border-color: Theme.accent.with-alpha(0.42);
+                                    accessible-role: button;
+                                    accessible-label: "Show all compact cards";
+                                    show-all-area := TouchArea {
+                                        changed has-hover => {
+                                            Pointer.over-link = max(0, Pointer.over-link + (self.has-hover ? 1 : -1));
+                                        }
+                                        clicked => {
+                                            Host.show-all-cards();
+                                        }
+                                    }
+                                    show-all-label := Text {
+                                        text: "Show all cards";
+                                        font-size: 10px;
+                                        font-weight: 600;
+                                        color: Theme.accent;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
                         }
                     }
                 }

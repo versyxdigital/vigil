@@ -16,8 +16,8 @@ use windows_sys::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
-    MonitorFromRect, MonitorFromWindow, PtInRect,
+    GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
+    MONITORINFO, MonitorFromPoint, MonitorFromRect, MonitorFromWindow, PtInRect,
 };
 use windows_sys::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_SHIFT};
@@ -418,6 +418,266 @@ pub unsafe fn snap_to_anchor(hwnd: HWND, anchor: snap::SnapAnchor) {
             target.height(),
             flags,
         );
+    }
+}
+
+/// Returns ``true`` when a live, visible window's visible bottom edge sits
+/// near the bottom of its monitor's work area (within 24 logical px), so
+/// auto-fitting height grows upward instead of pushing behind the taskbar.
+///
+/// # Safety
+/// ``hwnd`` must be a live window of this thread.
+pub unsafe fn is_near_bottom_edge(hwnd: HWND) -> bool {
+    // SAFETY (caller): ``hwnd`` is live on this thread.
+    unsafe {
+        if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+            return false;
+        }
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect) == 0 {
+            return false;
+        }
+        let Some(work) = monitor_work_area(hwnd) else {
+            return false;
+        };
+        let insets = visible_insets(hwnd);
+        let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+        let margin = (24 * dpi + 48) / 96;
+        let vis_bottom = rect.bottom.saturating_sub(insets.bottom);
+        work.bottom.saturating_sub(vis_bottom).abs() <= margin
+    }
+}
+
+/// Estimated DWM invisible resize-frame insets for a hidden frameless window
+/// before ``DWMWA_EXTENDED_FRAME_BOUNDS`` becomes available after ``ShowWindow``.
+unsafe fn flyout_insets(hwnd: HWND) -> snap::Insets {
+    // SAFETY (caller): ``hwnd`` is live on this thread.
+    unsafe {
+        let actual = visible_insets(hwnd);
+        if actual != snap::Insets::ZERO || IsWindowVisible(hwnd) != 0 {
+            return actual;
+        }
+        let dpi = GetDpiForWindow(hwnd).max(96);
+        let padded = GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+        let side = (GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) + padded - 1).max(0);
+        let bottom = (GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) + padded - 1).max(0);
+        snap::Insets {
+            left: side,
+            top: 0,
+            right: side,
+            bottom,
+        }
+    }
+}
+
+/// Full monitor and work-area rectangles for positioning an anchored tray
+/// flyout: follows ``icon``'s monitor when Explorer reports a valid rect,
+/// otherwise uses the primary display (or ``hwnd``'s monitor).
+unsafe fn monitor_rects_for_flyout(
+    hwnd: HWND,
+    icon: Option<snap::Rect>,
+) -> Option<(snap::Rect, snap::Rect)> {
+    // SAFETY (caller): ``hwnd`` is live; ``info`` is correctly sized.
+    unsafe {
+        let monitor = match icon.filter(|ic| ic.width() > 0 && ic.height() > 0) {
+            Some(ic) => MonitorFromPoint(
+                POINT {
+                    x: ic.left.saturating_add(ic.width() / 2),
+                    y: ic.top.saturating_add(ic.height() / 2),
+                },
+                MONITOR_DEFAULTTONEAREST,
+            ),
+            None => MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY),
+        };
+        let monitor = if monitor.is_null() {
+            MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+        } else {
+            monitor
+        };
+        if !monitor.is_null() {
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(monitor, &mut info) != 0 {
+                return Some((to_snap_rect(info.rcMonitor), to_snap_rect(info.rcWork)));
+            }
+        }
+        monitor_work_area(hwnd).map(|w| {
+            let r = to_snap_rect(w);
+            (r, r)
+        })
+    }
+}
+
+/// Returns ``true`` when an anchored tray flyout should keep its bottom edge
+/// pinned while auto-fitting height: always on a bottom taskbar, never on a
+/// top taskbar, and when docked near the bottom edge on a left/right taskbar.
+///
+/// # Safety
+/// ``hwnd`` must be a live window of this thread.
+pub unsafe fn is_bottom_taskbar_docked(hwnd: HWND, icon: Option<snap::Rect>) -> bool {
+    // SAFETY (caller): ``hwnd`` is live on this thread.
+    unsafe {
+        let Some((monitor, work)) = monitor_rects_for_flyout(hwnd, icon) else {
+            return true;
+        };
+        match snap::detect_taskbar_edge(monitor, work, icon) {
+            snap::TaskbarEdge::Bottom => true,
+            snap::TaskbarEdge::Top => false,
+            snap::TaskbarEdge::Left | snap::TaskbarEdge::Right => is_near_bottom_edge(hwnd),
+        }
+    }
+}
+
+/// Sizes a frameless compact window to ``default_client`` (logical pixels at
+/// 100% DPI) and places it anchored beside the Windows notification area.
+/// Call while hidden (during creation or a HUD -> Compact transition), then
+/// call ``anchor_flyout`` once visible so exact DWM insets are applied.
+///
+/// # Safety
+/// ``hwnd`` must be a live window of this thread.
+pub unsafe fn place_flyout(hwnd: HWND, icon: Option<snap::Rect>, default_client: (i32, i32)) {
+    // SAFETY (caller): ``hwnd`` is live on this thread.
+    unsafe {
+        let Some((monitor, work)) = monitor_rects_for_flyout(hwnd, icon) else {
+            return;
+        };
+        // First move into the target monitor if needed so ``GetDpiForWindow``
+        // reflects the notification-area monitor's DPI before sizing.
+        let mut outer = client_to_outer(hwnd, default_client);
+        let mut insets = flyout_insets(hwnd);
+        let mut gap = snap::scaled_flyout_gap(GetDpiForWindow(hwnd));
+        let mut target = snap::flyout_rect(outer, monitor, work, icon, insets, gap);
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            target.left,
+            target.top,
+            target.width(),
+            target.height(),
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+        // Re-evaluate once after moving onto the target monitor in case its
+        // DPI differs from the initial creation monitor.
+        let next_outer = client_to_outer(hwnd, default_client);
+        let next_insets = flyout_insets(hwnd);
+        let next_gap = snap::scaled_flyout_gap(GetDpiForWindow(hwnd));
+        if next_outer != outer || next_insets != insets || next_gap != gap {
+            outer = next_outer;
+            insets = next_insets;
+            gap = next_gap;
+            target = snap::flyout_rect(outer, monitor, work, icon, insets, gap);
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                target.left,
+                target.top,
+                target.width(),
+                target.height(),
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+    }
+}
+
+/// Anchors a live, non-minimised compact window beside the Windows notification
+/// area while preserving its current outer dimensions (clamped to the target
+/// monitor's work area), skipping ``SetWindowPos`` when already in place.
+///
+/// # Safety
+/// ``hwnd`` must be a live window of this thread.
+pub unsafe fn anchor_flyout(hwnd: HWND, icon: Option<snap::Rect>) {
+    // SAFETY (caller): ``hwnd`` is live on this thread.
+    unsafe {
+        if IsIconic(hwnd) != 0 {
+            return;
+        }
+        let mut current = RECT::default();
+        if GetWindowRect(hwnd, &mut current) == 0 {
+            return;
+        }
+        let Some((monitor, work)) = monitor_rects_for_flyout(hwnd, icon) else {
+            return;
+        };
+        let outer = (
+            (current.right - current.left).max(0),
+            (current.bottom - current.top).max(0),
+        );
+        let insets = flyout_insets(hwnd);
+        let gap = snap::scaled_flyout_gap(GetDpiForWindow(hwnd));
+        let current_snap = to_snap_rect(current);
+        let target = snap::flyout_rect(outer, monitor, work, icon, insets, gap);
+        if target == current_snap {
+            return;
+        }
+        let mut flags = SWP_NOZORDER | SWP_NOACTIVATE;
+        if target.width() == outer.0 && target.height() == outer.1 {
+            flags |= SWP_NOSIZE;
+        }
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            target.left,
+            target.top,
+            target.width(),
+            target.height(),
+            flags,
+        );
+    }
+}
+
+/// Auto-fits a live, non-minimised frameless window's client height to
+/// ``desired_logical_h`` (clamped to ``min_logical_h`` and its monitor's work
+/// area), returning ``true`` when the window rectangle actually changed.
+///
+/// # Safety
+/// ``hwnd`` must be a live window of this thread.
+pub unsafe fn resize_client_height(
+    hwnd: HWND,
+    desired_logical_h: i32,
+    min_logical_h: i32,
+    anchor_bottom: bool,
+) -> bool {
+    // SAFETY (caller): ``hwnd`` is live on this thread.
+    unsafe {
+        if IsIconic(hwnd) != 0 {
+            return false;
+        }
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect) == 0 {
+            return false;
+        }
+        let Some(work) = monitor_work_area(hwnd) else {
+            return false;
+        };
+        let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+        let desired_phys_h = (desired_logical_h.max(0) * dpi + 48) / 96;
+        let min_phys_h = (min_logical_h.max(0) * dpi + 48) / 96;
+        let border_v = client_to_outer(hwnd, (0, 0)).1;
+        let insets = visible_insets(hwnd);
+        let current = to_snap_rect(rect);
+        let target = snap::fit_height_rect(
+            current,
+            desired_phys_h,
+            min_phys_h,
+            border_v,
+            to_snap_rect(work),
+            insets,
+            anchor_bottom,
+        );
+        if target == current {
+            return false;
+        }
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            target.left,
+            target.top,
+            target.width(),
+            target.height(),
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        ) != 0
     }
 }
 

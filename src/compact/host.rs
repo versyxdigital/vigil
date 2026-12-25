@@ -17,7 +17,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc as std_mpsc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use slint::ComponentHandle;
 use slint::platform::WindowEvent;
@@ -45,25 +45,29 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     IsWindowVisible, KillTimer, LoadCursorW, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR,
     MF_STRING, PostMessageW, SW_HIDE, SW_MINIMIZE, SW_SHOW, SW_SHOWNOACTIVATE, SW_SHOWNORMAL,
     SetCursor, SetForegroundWindow, SetTimer, ShowWindow, TPM_NONOTIFY, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DPICHANGED,
-    WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_MOUSEMOVE, WM_MOVING, WM_NCMOUSELEAVE,
-    WM_NCMOUSEMOVE, WM_NCRBUTTONUP, WM_NULL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE,
-    WM_TIMER, WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW, WindowFromPoint,
+    TPM_RIGHTBUTTON, TrackPopupMenu, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_CONTEXTMENU,
+    WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_MOUSEMOVE, WM_MOVING,
+    WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_NCRBUTTONUP, WM_NULL, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_SIZE, WM_TIMER, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW,
+    WindowFromPoint,
 };
 
 use super::shortcuts::{self, Modifiers, Shortcut};
 use super::view::{self, History};
 use crate::alerts::AlertEngine;
 use crate::config::{
-    self, HudPrefs, ProcessSort as ConfigProcessSort, SparkSpan as ConfigSparkSpan, WindowKind,
-    WindowLook, WindowPlace, is_web_address,
+    self, CompactCardPrefs, FlyoutPrefs, HudPrefs, ProcessSort as ConfigProcessSort,
+    SparkSpan as ConfigSparkSpan, ThemeMode as ConfigThemeMode, WindowKind, WindowLook,
+    WindowPlace, is_web_address,
 };
 use crate::frame;
 use crate::history::{CAPACITY as HISTORY_CAPACITY, HistoryStore};
 use crate::native::shell::{self, BarHit, FIRST_OWN_TIMER, Make, Shell, WM_MOUSELEAVE};
 use crate::native::snap::{self, SnapAnchor};
 use crate::native::surface;
-use crate::native::ui::{Charts, CompactWindow, Host, ProcessSort as UiProcessSort, Theme};
+use crate::native::ui::{
+    Charts, CompactWindow, Host, ProcessSort as UiProcessSort, Theme, ThemeMode as UiThemeMode,
+};
 use crate::sampler::{SamplerDemand, SamplerStats};
 use crate::server::probes::{ProbeResult, ProbeRunner};
 use crate::snapshot::Snapshot;
@@ -209,6 +213,10 @@ enum Ask {
     SparkTemps,
     /// Toggle sparkline temperature curves from keyboard shortcut or menu.
     ToggleSparkTemps,
+    /// Re-run auto-fit window height after an inline drawer changed height.
+    AutoFit,
+    /// Re-enable every compact card from the empty-state banner button.
+    ShowAllCards,
 }
 
 impl Ask {
@@ -243,6 +251,8 @@ impl Ask {
             Ask::SparkSpan,
             Ask::SparkTemps,
             Ask::ToggleSparkTemps,
+            Ask::AutoFit,
+            Ask::ShowAllCards,
         ]
         .into_iter()
         .find(|ask| *ask as usize == wparam)
@@ -297,7 +307,7 @@ enum ChromeMenuCmd {
     ToggleHudDisk = 6,
     ToggleLive = 7,
     RecheckServices = 8,
-    ToggleTheme = 9,
+    ThemeDark = 9,
     CopyDiagnostics = 10,
     OpenFull = 11,
     OpenBrowser = 12,
@@ -322,6 +332,22 @@ enum ChromeMenuCmd {
     SparkSpan5m = 31,
     SparkSpan15m = 32,
     ToggleSparkTemps = 33,
+    ToggleCardPlatform = 34,
+    ToggleCardCpu = 35,
+    ToggleCardGpu = 36,
+    ToggleCardMemory = 37,
+    ToggleCardDisks = 38,
+    ToggleCollapseSecondaryDisks = 39,
+    ToggleCardNetwork = 40,
+    ToggleCardBattery = 41,
+    ToggleCardServices = 42,
+    ToggleCardProcesses = 43,
+    ShowAllCards = 44,
+    ToggleAutoFitHeight = 45,
+    ToggleTrayFlyout = 46,
+    ToggleFlyoutDismissOnBlur = 47,
+    ThemeLight = 48,
+    ThemeAuto = 49,
 }
 
 impl ChromeMenuCmd {
@@ -335,7 +361,7 @@ impl ChromeMenuCmd {
             ChromeMenuCmd::ToggleHudDisk,
             ChromeMenuCmd::ToggleLive,
             ChromeMenuCmd::RecheckServices,
-            ChromeMenuCmd::ToggleTheme,
+            ChromeMenuCmd::ThemeDark,
             ChromeMenuCmd::CopyDiagnostics,
             ChromeMenuCmd::OpenFull,
             ChromeMenuCmd::OpenBrowser,
@@ -360,6 +386,22 @@ impl ChromeMenuCmd {
             ChromeMenuCmd::SparkSpan5m,
             ChromeMenuCmd::SparkSpan15m,
             ChromeMenuCmd::ToggleSparkTemps,
+            ChromeMenuCmd::ToggleCardPlatform,
+            ChromeMenuCmd::ToggleCardCpu,
+            ChromeMenuCmd::ToggleCardGpu,
+            ChromeMenuCmd::ToggleCardMemory,
+            ChromeMenuCmd::ToggleCardDisks,
+            ChromeMenuCmd::ToggleCollapseSecondaryDisks,
+            ChromeMenuCmd::ToggleCardNetwork,
+            ChromeMenuCmd::ToggleCardBattery,
+            ChromeMenuCmd::ToggleCardServices,
+            ChromeMenuCmd::ToggleCardProcesses,
+            ChromeMenuCmd::ShowAllCards,
+            ChromeMenuCmd::ToggleAutoFitHeight,
+            ChromeMenuCmd::ToggleTrayFlyout,
+            ChromeMenuCmd::ToggleFlyoutDismissOnBlur,
+            ChromeMenuCmd::ThemeLight,
+            ChromeMenuCmd::ThemeAuto,
         ]
         .into_iter()
         .find(|cmd| *cmd as u32 == id)
@@ -504,6 +546,26 @@ struct Open {
     /// Last committed sparkline temperature-curve preference (avoids redundant
     /// repaints or ``window.json`` writes when unchanged).
     spark_temps: Cell<bool>,
+    /// Whether the compact window automatically fits its height to expanded
+    /// cards and drawers.
+    auto_fit_height: Cell<bool>,
+    /// Last logical client height applied by auto-fit, avoiding redundant
+    /// Win32 resizes and preserving manual vertical sizing between height shifts.
+    last_auto_fit_h: Cell<Option<i32>>,
+    /// Whether the compact window opens anchored beside the notification area.
+    tray_flyout: Cell<bool>,
+    /// Whether an unpinned tray flyout dismisses itself on focus loss.
+    flyout_dismiss_on_blur: Cell<bool>,
+    /// Temporarily suppresses ``WM_ACTIVATE(WA_INACTIVE)`` dismissal during
+    /// window startup and internal HUD/flyout transitions.
+    suppress_blur_dismiss: Cell<bool>,
+    /// Active theme mode (``Dark``, ``Light``, or ``Auto``).
+    theme_mode: Cell<ConfigThemeMode>,
+    /// Last observed Windows ``AppsUseLightTheme`` preference (``true`` = dark).
+    system_dark: Cell<bool>,
+    /// Queued explicit theme mode from ``Host.set-theme-mode`` (``None`` when
+    /// triggered by the ``T`` shortcut, which cycles ``Dark -> Light -> Auto``).
+    pending_theme: Rc<Cell<Option<ConfigThemeMode>>>,
 }
 
 fn now_unix_ms() -> u64 {
@@ -519,6 +581,60 @@ thread_local! {
     /// the synchronous ``WM_GETMINMAXINFO`` during ``CreateWindowExW`` uses
     /// HUD track bounds before ``OPEN`` is populated.
     static CREATING_HUD: Cell<bool> = const { Cell::new(false) };
+    /// Timestamp of the last blur-triggered tray-flyout dismissal, used by
+    /// ``tray.rs`` to suppress an immediate reopen bounce on single-click.
+    static LAST_FLYOUT_DISMISS: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// Pure gating predicate for dismissing an unpinned compact tray flyout on
+/// ``WM_ACTIVATE(WA_INACTIVE)``. Never dismisses pinned windows, HUD strips,
+/// active drags/resizes, or windows hosting a native popup menu.
+fn should_dismiss_on_blur(
+    tray_flyout: bool,
+    dismiss_on_blur: bool,
+    hud: bool,
+    pinned: bool,
+    menu_open: bool,
+    in_size_move: bool,
+    suppressed: bool,
+) -> bool {
+    tray_flyout && dismiss_on_blur && !hud && !pinned && !menu_open && !in_size_move && !suppressed
+}
+
+/// Returns ``true`` when a visible compact tray flyout is currently eligible
+/// to dismiss on focus loss (used by ``tray.rs`` on ``WM_LBUTTONDOWN``).
+pub fn is_flyout_blur_dismissible() -> bool {
+    let Some(open) = open() else {
+        return false;
+    };
+    let hwnd = open.shell.hwnd;
+    // SAFETY: plain queries on this thread's own live window.
+    let visible =
+        !open.shell.minimized() && unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 };
+    visible
+        && should_dismiss_on_blur(
+            open.tray_flyout.get(),
+            open.flyout_dismiss_on_blur.get(),
+            open.ui.get_hud(),
+            open.ui.get_pinned(),
+            open.menu_open.get(),
+            open.in_size_move.get(),
+            open.suppress_blur_dismiss.get(),
+        )
+}
+
+/// Returns ``true`` when an unpinned tray flyout dismissed itself on focus
+/// loss within ``within``.
+pub fn recently_dismissed_by_blur(within: Duration) -> bool {
+    LAST_FLYOUT_DISMISS
+        .get()
+        .is_some_and(|at| at.elapsed() <= within)
+}
+
+/// Clears the recent blur-dismiss stamp once ``tray.rs`` has suppressed the
+/// matching ``NIN_SELECT`` so an intentional subsequent click reopens at once.
+pub fn clear_recent_flyout_dismiss() {
+    LAST_FLYOUT_DISMISS.set(None);
 }
 
 /// The open window, if there is one. A clone, so nothing stays borrowed
@@ -533,15 +649,22 @@ fn open() -> Option<Rc<Open>> {
 pub fn show(feed: &Feed) -> Result<(), String> {
     if let Some(open) = open() {
         frame::bring_forward(open.shell.hwnd);
+        if open.tray_flyout.get() && !open.ui.get_hud() {
+            // SAFETY: ``open.shell.hwnd`` is this thread's live window.
+            unsafe { frame::anchor_flyout(open.shell.hwnd, crate::tray::tray_icon_rect()) };
+            open.maybe_auto_fit(false);
+        }
         return Ok(());
     }
     let look = config::window_look();
-    let kind = if look.hud {
-        WindowKind::Hud
+    let place = if look.hud {
+        config::window_place(WindowKind::Hud)
+    } else if look.tray_flyout {
+        None
     } else {
-        WindowKind::Compact
+        config::window_place(WindowKind::Compact)
     };
-    let open = raise(feed, look, config::window_place(kind))?;
+    let open = raise(feed, look, place)?;
     open.check_services();
     // SAFETY: a plain call on this thread's own window.
     unsafe { SetTimer(open.shell.hwnd, SERVICES_TIMER, SERVICES_EVERY_MS, None) };
@@ -560,25 +683,32 @@ pub fn show_alerts(feed: &Feed) -> Result<(), String> {
         open.ui.set_alerts_open(true);
         open.ui.set_scroll_y(0.0);
         open.show_alerts();
+        open.maybe_auto_fit(false);
         frame::bring_forward(open.shell.hwnd);
     }
     Ok(())
 }
 
-/// Toggles the compact/HUD window for the global shortcut: hides (closes) it
-/// if it is currently visible and not minimised, otherwise opens or restores
-/// and brings it forward.
+/// Toggles the compact/HUD window for the global shortcut or single-click tray
+/// icon: hides (closes) it if it is currently visible and not minimised,
+/// otherwise opens or restores and brings it forward.
 pub fn toggle(feed: &Feed) -> Result<(), String> {
     if let Some(open) = open() {
         let hwnd = open.shell.hwnd;
+        let flyout = open.tray_flyout.get() && !open.ui.get_hud();
         // SAFETY: plain queries on this thread's own live window.
         let visible = unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 };
-        drop(open);
         if visible {
+            drop(open);
             close();
             return Ok(());
         }
         frame::bring_forward(hwnd);
+        if flyout {
+            // SAFETY: ``hwnd`` is this thread's live window.
+            unsafe { frame::anchor_flyout(hwnd, crate::tray::tray_icon_rect()) };
+            open.maybe_auto_fit(false);
+        }
         return Ok(());
     }
     show(feed)
@@ -612,6 +742,26 @@ impl Drop for MenuOpenGuard<'_> {
     }
 }
 
+/// Nesting-safe guard suppressing ``WM_ACTIVATE(WA_INACTIVE)`` flyout
+/// dismissal across startup, anchoring, and HUD mode transitions.
+struct SuppressBlurGuard<'a> {
+    flag: &'a Cell<bool>,
+    prev: bool,
+}
+
+impl<'a> SuppressBlurGuard<'a> {
+    fn enter(flag: &'a Cell<bool>) -> Self {
+        let prev = flag.replace(true);
+        Self { flag, prev }
+    }
+}
+
+impl Drop for SuppressBlurGuard<'_> {
+    fn drop(&mut self) {
+        self.flag.set(self.prev);
+    }
+}
+
 fn config_to_ui_sort(sort: ConfigProcessSort) -> UiProcessSort {
     match sort {
         ConfigProcessSort::Cpu => UiProcessSort::Cpu,
@@ -628,21 +778,52 @@ fn ui_to_config_sort(sort: UiProcessSort) -> ConfigProcessSort {
     }
 }
 
+fn config_to_ui_theme_mode(mode: ConfigThemeMode) -> UiThemeMode {
+    match mode {
+        ConfigThemeMode::Dark => UiThemeMode::Dark,
+        ConfigThemeMode::Light => UiThemeMode::Light,
+        ConfigThemeMode::Auto => UiThemeMode::Auto,
+    }
+}
+
+fn ui_to_config_theme_mode(mode: UiThemeMode) -> ConfigThemeMode {
+    match mode {
+        UiThemeMode::Dark => ConfigThemeMode::Dark,
+        UiThemeMode::Light => ConfigThemeMode::Light,
+        UiThemeMode::Auto => ConfigThemeMode::Auto,
+    }
+}
+
 /// Makes the window and puts it on the screen, showing the newest
 /// readings: at ``place`` if it has been open before, looking as it was
 /// left.
 fn raise(feed: &Feed, look: WindowLook, place: Option<WindowPlace>) -> Result<Rc<Open>, String> {
     let (ui, surface) = surface::open(CompactWindow::new)?;
-    ui.global::<Theme>().set_dark(look.dark);
+    let system_dark = crate::desktop::system_prefers_dark();
+    let dark = look.resolved_dark(system_dark);
+    ui.set_theme_mode(config_to_ui_theme_mode(look.theme));
+    ui.global::<Theme>().set_dark(dark);
     ui.set_live(look.live);
     ui.set_pinned(look.always_on_top);
     ui.set_hud(look.hud);
+    ui.global::<Charts>().set_active(!look.hud);
     ui.set_hud_click_through(look.hud_click_through);
     ui.set_hud_show_temps(look.hud_show_temps);
     ui.set_hud_show_vram(look.hud_show_vram);
     ui.set_hud_show_net(look.hud_show_net);
     ui.set_hud_show_disk(look.hud_show_disk);
     ui.set_hud_show_battery(look.hud_show_battery);
+    ui.set_show_platform(look.show_platform);
+    ui.set_show_cpu(look.show_cpu);
+    ui.set_show_gpu(look.show_gpu);
+    ui.set_show_memory(look.show_memory);
+    ui.set_show_disks(look.show_disks);
+    ui.set_collapse_secondary_disks(look.collapse_secondary_disks);
+    ui.set_secondary_disks_open(look.secondary_disks_open);
+    ui.set_show_network(look.show_network);
+    ui.set_show_battery(look.show_battery);
+    ui.set_show_services(look.show_services);
+    ui.set_show_processes(look.show_processes);
     ui.set_cpu_cores_open(look.cpu_cores_open);
     ui.set_gpu_adapters_open(look.gpu_adapters_open);
     ui.set_gpu_selected(i32::from(look.gpu_index));
@@ -666,11 +847,16 @@ fn raise(feed: &Feed, look: WindowLook, place: Option<WindowPlace>) -> Result<Rc
                 Some(hud_strip_bounds(&readings, look)),
             )
         } else {
-            (first_size(&readings), None)
+            (first_size(&readings, look), None)
         }
     };
 
     let _creating_hud = CreatingHudGuard::enter(look.hud);
+    let place_for_create = if !look.hud && look.tray_flyout {
+        None
+    } else {
+        place
+    };
     // SAFETY: plain Win32 calls on this thread.
     let hwnd = unsafe {
         Shell::create_with_mode(
@@ -680,14 +866,21 @@ fn raise(feed: &Feed, look: WindowLook, place: Option<WindowPlace>) -> Result<Rc
                 // It has no use for being maximised: the full dashboard is
                 // what a big window is for, and the bar has a button for it.
                 style: WS_OVERLAPPEDWINDOW & !WS_MAXIMIZEBOX,
+                ex_style: if look.always_on_top { WS_EX_TOPMOST } else { 0 },
                 procedure: Some(window_proc),
-                place,
+                place: place_for_create,
                 size: default_size,
             },
             strip,
         )?
     };
-    frame::apply_chrome(hwnd, look.dark);
+    if !look.hud && look.tray_flyout {
+        // SAFETY: ``hwnd`` is this thread's live hidden window.
+        unsafe {
+            frame::place_flyout(hwnd, crate::tray::tray_icon_rect(), default_size);
+        }
+    }
+    frame::apply_chrome(hwnd, dark);
     if look.hud && look.hud_hide_taskbar {
         frame::set_tool_window_hidden(hwnd, true);
     }
@@ -699,6 +892,7 @@ fn raise(feed: &Feed, look: WindowLook, place: Option<WindowPlace>) -> Result<Rc
     let pending_gpu = Rc::new(Cell::new(None));
     let pending_disk_toggles = Rc::new(RefCell::new(Vec::new()));
     let pending_spark_span = Rc::new(Cell::new(None));
+    let pending_theme = Rc::new(Cell::new(None));
     listen(
         &ui,
         hwnd,
@@ -707,6 +901,7 @@ fn raise(feed: &Feed, look: WindowLook, place: Option<WindowPlace>) -> Result<Rc
         &pending_gpu,
         &pending_disk_toggles,
         &pending_spark_span,
+        &pending_theme,
     );
 
     let forward = feed.runtime.spawn({
@@ -820,10 +1015,20 @@ fn raise(feed: &Feed, look: WindowLook, place: Option<WindowPlace>) -> Result<Rc
         pending_disk_toggles,
         pending_spark_span,
         spark_temps: Cell::new(look.spark_temps),
+        auto_fit_height: Cell::new(look.auto_fit_height),
+        last_auto_fit_h: Cell::new(None),
+        tray_flyout: Cell::new(look.tray_flyout),
+        flyout_dismiss_on_blur: Cell::new(look.flyout_dismiss_on_blur),
+        suppress_blur_dismiss: Cell::new(false),
+        theme_mode: Cell::new(look.theme),
+        system_dark: Cell::new(system_dark),
+        pending_theme,
     });
     OPEN.set(Some(open.clone()));
     drop(_creating_hud);
-    open.feed.demand.set_compact_processes(!look.hud);
+    open.feed
+        .demand
+        .set_compact_processes(!look.hud && look.show_processes);
 
     open.fit();
     open.sync_hud_overlay();
@@ -846,28 +1051,64 @@ fn raise(feed: &Feed, look: WindowLook, place: Option<WindowPlace>) -> Result<Rc
     }
     // SAFETY: a plain call on this thread's own window.
     unsafe { SetTimer(hwnd, PAUSED_TIMER, PAUSED_EVERY_MS, None) };
-    frame::bring_forward(hwnd);
+    {
+        let _suppress = SuppressBlurGuard::enter(&open.suppress_blur_dismiss);
+        frame::bring_forward(hwnd);
+        if look.always_on_top {
+            // Re-assert topmost after showing the window so Windows never
+            // drops ``WS_EX_TOPMOST`` during initial activation.
+            frame::set_topmost(hwnd, true);
+        }
+        if !look.hud && look.tray_flyout {
+            // Re-anchor once visible so exact DWM visible-frame insets apply.
+            // SAFETY: ``hwnd`` is this thread's live window.
+            unsafe { frame::anchor_flyout(hwnd, crate::tray::tray_icon_rect()) };
+        }
+        // Run initial auto-fit after showing and anchoring so DWM visible
+        // insets and taskbar-edge proximity reflect the live visible frame.
+        open.maybe_auto_fit(true);
+    }
     Ok(open)
 }
 
 /// The size the window opens at the first time: tall enough for every
-/// card this machine has.
-fn first_size(readings: &Snapshot) -> (i32, i32) {
-    let gpu = if !view::readable_gpus(readings).is_empty() {
+/// visible card this machine has.
+fn first_size(readings: &Snapshot, look: WindowLook) -> (i32, i32) {
+    let gpu = if look.show_gpu && !view::readable_gpus(readings).is_empty() {
         GPU_CARD_HEIGHT
     } else {
         0
     };
-    let battery = if readings.battery.is_some() {
+    let battery = if look.show_battery && readings.battery.is_some() {
         BATTERY_CARD_HEIGHT
     } else {
         0
     };
-    let more_disks = view::disk_cards(readings).min(DISK_CARDS_FITTED) as i32 - 1;
-    (
-        DEFAULT_SIZE.0,
-        DEFAULT_SIZE.1 + gpu + battery + more_disks * DISK_CARD_HEIGHT,
-    )
+    let disk_count = if !look.show_disks {
+        0
+    } else if look.collapse_secondary_disks {
+        view::disk_cards(readings).min(2) as i32
+    } else {
+        view::disk_cards(readings).min(DISK_CARDS_FITTED) as i32
+    };
+    let disk_delta = (disk_count - 1) * DISK_CARD_HEIGHT;
+    let mut height = DEFAULT_SIZE.1 + gpu + battery + disk_delta;
+    if !look.show_platform {
+        height -= 46 + 6;
+    }
+    if !look.show_cpu {
+        height -= 46 + 6;
+    }
+    if !look.show_memory {
+        height -= 55 + 6;
+    }
+    if !look.show_network {
+        height -= 46 + 6;
+    }
+    if !look.show_processes {
+        height -= 170;
+    }
+    (DEFAULT_SIZE.0, height.max(MIN_SIZE.1))
 }
 
 fn gpu_has_vram(readings: &Snapshot, selected: usize) -> bool {
@@ -949,6 +1190,7 @@ fn hud_resized_width(current_w: i32, old_default: i32, new_default: i32) -> Opti
 }
 
 /// Connects the layout's buttons to the window.
+#[allow(clippy::too_many_arguments)]
 fn listen(
     ui: &CompactWindow,
     hwnd: HWND,
@@ -957,6 +1199,7 @@ fn listen(
     pending_gpu: &Rc<Cell<Option<u8>>>,
     pending_disk_toggles: &Rc<RefCell<Vec<String>>>,
     pending_spark_span: &Rc<Cell<Option<ConfigSparkSpan>>>,
+    pending_theme: &Rc<Cell<Option<ConfigThemeMode>>>,
 ) {
     let ask = move |ask: Ask| {
         // SAFETY: posting to this thread's own window; one that has gone
@@ -983,7 +1226,13 @@ fn listen(
     });
     host.on_recheck_services(move || ask(Ask::RecheckServices));
     host.on_set_live(move |_| ask(Ask::Live));
-    host.on_set_dark(move |_| ask(Ask::Theme));
+    host.on_set_theme_mode({
+        let pending_theme = pending_theme.clone();
+        move |mode| {
+            pending_theme.set(Some(ui_to_config_theme_mode(mode)));
+            ask(Ask::Theme);
+        }
+    });
     host.on_set_pinned(move |_| ask(Ask::Pin));
     host.on_set_hud(move |hud| {
         ask(if hud { Ask::EnterHud } else { Ask::LeaveHud });
@@ -1015,10 +1264,13 @@ fn listen(
             ask(Ask::ToggleDisk);
         }
     });
+    host.on_set_secondary_disks_open(move |_| ask(Ask::SaveLook));
     host.on_set_net_interfaces_open(move |_| ask(Ask::SaveLook));
     host.on_set_services_open(move |_| ask(Ask::SaveLook));
     host.on_set_processes_all(move |_| ask(Ask::SaveLook));
     host.on_set_process_sort(move |_| ask(Ask::SaveLook));
+    host.on_set_selected_process(move |_| ask(Ask::AutoFit));
+    host.on_show_all_cards(move || ask(Ask::ShowAllCards));
     host.on_set_spark_span({
         let pending = pending_spark_span.clone();
         move |span| {
@@ -1134,6 +1386,44 @@ pub fn set_hud_prefs(mut prefs: HudPrefs) {
     crate::settings::hud_prefs_changed(effective);
 }
 
+/// Applies updated compact card visibility and auto-fit height preferences to
+/// an open compact window (persisting to ``window.json``) or directly to
+/// ``window.json`` when closed, mirroring the values back to Settings.
+pub fn set_card_prefs(prefs: CompactCardPrefs) {
+    let effective = match open() {
+        Some(open) => {
+            open.apply_card_prefs_live(prefs);
+            open.remember_look();
+            open.current_look().card_prefs()
+        }
+        None => {
+            let look = config::window_look().with_card_prefs(prefs);
+            config::remember_window_look(look);
+            look.card_prefs()
+        }
+    };
+    crate::settings::card_prefs_changed(effective);
+}
+
+/// Applies updated anchored tray-flyout preferences to an open compact window
+/// (persisting to ``window.json``) or directly to ``window.json`` when closed,
+/// mirroring the values back to Settings.
+pub fn set_flyout_prefs(prefs: FlyoutPrefs) {
+    let effective = match open() {
+        Some(open) => {
+            open.apply_flyout_prefs_live(prefs);
+            open.remember_look();
+            open.current_look().flyout_prefs()
+        }
+        None => {
+            let look = config::window_look().with_flyout_prefs(prefs);
+            config::remember_window_look(look);
+            look.flyout_prefs()
+        }
+    };
+    crate::settings::flyout_prefs_changed(effective);
+}
+
 /// Live-previews a new HUD opacity while Settings' opacity slider is dragged
 /// without writing ``window.json`` on every pointer move.
 pub fn preview_hud_opacity(opacity: u8) {
@@ -1175,21 +1465,57 @@ pub fn toggle_hud_click_through(with_toast: bool) {
     }
 }
 
-/// The full dashboard changed the theme: follow it, here and next time.
+/// The full dashboard changed the theme mode: follow it across Compact,
+/// Settings, and ``window.json`` without echoing back to WebView2.
 // A MinGW build may have no full dashboard to say so (see window_none.rs).
 #[allow(dead_code)]
-pub fn theme_changed(dark: bool) {
-    crate::settings::theme_changed(dark);
+pub fn theme_changed(mode: ConfigThemeMode) {
+    let sys_dark = crate::desktop::system_prefers_dark();
+    let dark = mode.resolve(sys_dark);
+    crate::settings::theme_changed(mode, dark);
     match open() {
         Some(open) => {
+            open.system_dark.set(sys_dark);
+            open.theme_mode.set(mode);
+            open.ui.set_theme_mode(config_to_ui_theme_mode(mode));
             open.ui.global::<Theme>().set_dark(dark);
             frame::apply_chrome(open.shell.hwnd, dark);
             open.remember_look();
         }
         None => config::remember_window_look(WindowLook {
-            dark,
+            theme: mode,
             ..config::window_look()
         }),
+    }
+}
+
+/// Settings changed the theme mode: apply across Compact, Settings, WebView2,
+/// and ``window.json``.
+pub fn set_theme_mode(mode: ConfigThemeMode) {
+    let sys_dark = crate::desktop::system_prefers_dark();
+    let dark = mode.resolve(sys_dark);
+    match open() {
+        Some(open) => open.apply_theme_mode(mode, true),
+        None => {
+            config::remember_window_look(WindowLook {
+                theme: mode,
+                ..config::window_look()
+            });
+            crate::window::set_theme(mode, dark);
+            crate::settings::theme_changed(mode, dark);
+        }
+    }
+}
+
+/// Windows broadcast a live ``WM_SETTINGCHANGE`` theme flip: update cached OS
+/// theme state and repaint the compact window immediately when in ``Auto`` mode.
+pub fn system_theme_changed(system_dark: bool) {
+    if let Some(open) = open() {
+        open.system_dark.set(system_dark);
+        if open.theme_mode.get() == ConfigThemeMode::Auto {
+            open.ui.global::<Theme>().set_dark(system_dark);
+            frame::apply_chrome(open.shell.hwnd, system_dark);
+        }
     }
 }
 
@@ -1206,18 +1532,23 @@ pub fn set_live(live: bool) {
     }
 }
 
-/// Closes the window, if it is open, and remembers where it was. With it
-/// closed already this does nothing, so it is safe to call again: the
-/// tray closes it as the session ends and once more on the way out.
+/// Closes the window, if it is open, and remembers where it was (preserving
+/// the user's floating ``WindowKind::Compact`` placement while anchored tray
+/// flyout mode is active). With it closed already this does nothing, so it is
+/// safe to call again: the tray closes it as the session ends and once more on
+/// the way out.
 pub fn close() {
-    let kind = open().map(|open| {
+    let kind = open().and_then(|open| {
         if open.ui.get_hud() {
-            WindowKind::Hud
+            Some(WindowKind::Hud)
+        } else if !open.tray_flyout.get() {
+            Some(WindowKind::Compact)
         } else {
-            WindowKind::Compact
+            None
         }
     });
-    if let (Some(kind), Some(place)) = (kind, shut()) {
+    let place = shut();
+    if let (Some(kind), Some(place)) = (kind, place) {
         config::remember_window_place(kind, place);
     }
 }
@@ -1245,7 +1576,7 @@ pub fn services_changed() {
 impl Open {
     fn current_look(&self) -> WindowLook {
         WindowLook {
-            dark: self.ui.global::<Theme>().get_dark(),
+            theme: self.theme_mode.get(),
             live: self.ui.get_live(),
             always_on_top: self.ui.get_pinned(),
             hud: self.ui.get_hud(),
@@ -1258,6 +1589,20 @@ impl Open {
             hud_show_net: self.ui.get_hud_show_net(),
             hud_show_disk: self.ui.get_hud_show_disk(),
             hud_show_battery: self.ui.get_hud_show_battery(),
+            show_platform: self.ui.get_show_platform(),
+            show_cpu: self.ui.get_show_cpu(),
+            show_gpu: self.ui.get_show_gpu(),
+            show_memory: self.ui.get_show_memory(),
+            show_disks: self.ui.get_show_disks(),
+            collapse_secondary_disks: self.ui.get_collapse_secondary_disks(),
+            secondary_disks_open: self.ui.get_secondary_disks_open(),
+            show_network: self.ui.get_show_network(),
+            show_battery: self.ui.get_show_battery(),
+            show_services: self.ui.get_show_services(),
+            show_processes: self.ui.get_show_processes(),
+            auto_fit_height: self.auto_fit_height.get(),
+            tray_flyout: self.tray_flyout.get(),
+            flyout_dismiss_on_blur: self.flyout_dismiss_on_blur.get(),
             cpu_cores_open: self.ui.get_cpu_cores_open(),
             gpu_adapters_open: self.ui.get_gpu_adapters_open(),
             gpu_index: self.gpu_index.get(),
@@ -1379,6 +1724,122 @@ impl Open {
                 }
                 self.fit();
             }
+        }
+    }
+
+    /// Updates compact card visibility, secondary-drive grouping, and auto-fit
+    /// height on this live window without writing ``window.json``.
+    fn apply_card_prefs_live(&self, prefs: CompactCardPrefs) {
+        let was_auto_fit = self.auto_fit_height.replace(prefs.auto_fit_height);
+        self.ui.set_show_platform(prefs.show_platform);
+        self.ui.set_show_cpu(prefs.show_cpu);
+        self.ui.set_show_gpu(prefs.show_gpu);
+        self.ui.set_show_memory(prefs.show_memory);
+        self.ui.set_show_disks(prefs.show_disks);
+        self.ui
+            .set_collapse_secondary_disks(prefs.collapse_secondary_disks);
+        self.ui.set_show_network(prefs.show_network);
+        self.ui.set_show_battery(prefs.show_battery);
+        self.ui.set_show_services(prefs.show_services);
+        self.ui.set_show_processes(prefs.show_processes);
+        self.ui.invoke_forget_pointer();
+
+        self.feed.demand.set_compact_processes(
+            !self.shell.minimized() && !self.ui.get_hud() && prefs.show_processes,
+        );
+
+        let readings = self.feed.readings.borrow().clone();
+        self.show_readings(&readings);
+        if prefs.show_services
+            && !self.ui.get_hud()
+            && let Some(cached) = self.feed.probes.cached_if_present()
+        {
+            view::show_services(&self.ui, &cached);
+        }
+        if prefs.auto_fit_height {
+            self.maybe_auto_fit(!was_auto_fit);
+        } else {
+            self.last_auto_fit_h.set(None);
+        }
+    }
+
+    /// Updates anchored tray-flyout preferences on this live window without
+    /// writing ``window.json``. Turning flyout mode on saves the current
+    /// floating placement first and anchors beside the notification area;
+    /// turning it off restores the remembered floating placement when present.
+    fn apply_flyout_prefs_live(&self, prefs: FlyoutPrefs) {
+        let was_flyout = self.tray_flyout.replace(prefs.tray_flyout);
+        self.flyout_dismiss_on_blur.set(prefs.dismiss_on_blur);
+        if was_flyout == prefs.tray_flyout || self.ui.get_hud() {
+            return;
+        }
+        let _suppress = SuppressBlurGuard::enter(&self.suppress_blur_dismiss);
+        if prefs.tray_flyout {
+            #[cfg(not(test))]
+            if let Some(place) = frame::placement(self.shell.hwnd) {
+                config::remember_window_place(
+                    WindowKind::Compact,
+                    WindowPlace {
+                        maximized: false,
+                        ..place
+                    },
+                );
+            }
+            // SAFETY: ``self.shell.hwnd`` is this thread's live window.
+            unsafe { frame::anchor_flyout(self.shell.hwnd, crate::tray::tray_icon_rect()) };
+            self.fit();
+            self.maybe_auto_fit(false);
+        } else {
+            #[cfg(not(test))]
+            if let Some(saved) = config::window_place(WindowKind::Compact) {
+                let readings = self.feed.readings.borrow().clone();
+                let default_size = first_size(&readings, self.current_look());
+                // SAFETY: ``self.shell.hwnd`` is this thread's live window.
+                unsafe {
+                    frame::resize_for_mode(self.shell.hwnd, Some(saved), default_size, None);
+                }
+                self.fit();
+                self.maybe_auto_fit(true);
+            }
+        }
+    }
+
+    /// Resizes the compact window vertically to match its laid-out card stack
+    /// when ``auto_fit_height`` is enabled, keeping the bottom edge pinned
+    /// when docked near the bottom of the monitor work area or above a bottom
+    /// taskbar in tray-flyout mode.
+    fn maybe_auto_fit(&self, force: bool) {
+        if !self.auto_fit_height.get()
+            || self.ui.get_hud()
+            || self.shell.minimized()
+            || self.in_size_move.get()
+        {
+            return;
+        }
+        // SAFETY: plain query on this thread's own live window.
+        if unsafe { IsIconic(self.shell.hwnd) != 0 || IsWindowVisible(self.shell.hwnd) == 0 } {
+            return;
+        }
+        self.shell.sync_layout();
+        let desired = self.ui.get_compact_content_height().ceil() as i32;
+        if desired <= 0 {
+            return;
+        }
+        if !force && self.last_auto_fit_h.get() == Some(desired) {
+            return;
+        }
+        self.last_auto_fit_h.set(Some(desired));
+        // SAFETY: ``self.shell.hwnd`` is this thread's live window.
+        let resized = unsafe {
+            let anchor_bottom = if self.tray_flyout.get() {
+                frame::is_bottom_taskbar_docked(self.shell.hwnd, crate::tray::tray_icon_rect())
+            } else {
+                frame::is_near_bottom_edge(self.shell.hwnd)
+            };
+            frame::resize_client_height(self.shell.hwnd, desired, MIN_SIZE.1, anchor_bottom)
+        };
+        if resized {
+            self.fit();
         }
     }
 
@@ -1561,12 +2022,17 @@ impl Open {
     }
 
     fn apply_spark_temps(&self, temps: bool, notify_missing: bool) {
-        if temps && !self.ui.get_has_temp_history() {
+        if temps && !self.ui.get_visible_temp_history() {
             if self.ui.get_spark_temps() {
                 self.ui.set_spark_temps(false);
             }
             if notify_missing {
-                self.show_toast("No temperature sensors available", false);
+                let message = if self.ui.get_has_temp_history() {
+                    "CPU and GPU cards are hidden"
+                } else {
+                    "No temperature sensors available"
+                };
+                self.show_toast(message, false);
             }
             return;
         }
@@ -1653,6 +2119,7 @@ impl Open {
         {
             self.show_alerts();
         }
+        self.maybe_auto_fit(false);
     }
 
     /// Has the services checked on the collector's thread. The answer
@@ -1691,18 +2158,24 @@ impl Open {
             Ask::Settings => crate::tray::open_settings(),
             Ask::Updates => crate::tray::open_updates(false),
             Ask::Live => self.apply_live(!self.ui.get_live(), true),
-            Ask::AlertsOpen => self.show_alerts(),
+            Ask::AlertsOpen => {
+                self.show_alerts();
+                self.maybe_auto_fit(false);
+            }
             Ask::Snooze30m => {
                 self.feed.alerts.snooze(Duration::from_secs(30 * 60));
                 self.show_alerts();
+                self.maybe_auto_fit(false);
             }
             Ask::Snooze2h => {
                 self.feed.alerts.snooze(Duration::from_secs(120 * 60));
                 self.show_alerts();
+                self.maybe_auto_fit(false);
             }
             Ask::SnoozeResume => {
                 self.feed.alerts.snooze(Duration::ZERO);
                 self.show_alerts();
+                self.maybe_auto_fit(false);
             }
             Ask::ServerStatus => {
                 let url = {
@@ -1773,27 +2246,50 @@ impl Open {
                     open_external(&link);
                 }
             }
-            Ask::Theme => self.apply_theme(!self.ui.global::<Theme>().get_dark(), true),
+            Ask::Theme => {
+                let next = self
+                    .pending_theme
+                    .take()
+                    .unwrap_or_else(|| self.theme_mode.get().next());
+                self.apply_theme_mode(next, true);
+            }
             Ask::Pin => self.apply_pin(!self.ui.get_pinned(), true),
             Ask::SaveLook => {
                 // Populate expandable drawers immediately on click even when
                 // readings are paused (static) or between 1 s ticks.
                 if self.ui.get_cpu_cores_open()
                     || self.ui.get_gpu_adapters_open()
+                    || self.ui.get_secondary_disks_open()
                     || self.ui.get_net_interfaces_open()
                 {
                     let readings = self.feed.readings.borrow();
-                    if self.ui.get_cpu_cores_open() {
+                    if self.ui.get_show_cpu() && self.ui.get_cpu_cores_open() {
                         view::show_cpu_cores(&self.ui, &readings);
                     }
-                    if self.ui.get_gpu_adapters_open() {
+                    if self.ui.get_show_gpu() && self.ui.get_gpu_adapters_open() {
                         view::show_gpu_adapters(&self.ui, &readings);
                     }
-                    if self.ui.get_net_interfaces_open() {
+                    if self.ui.get_show_disks() && self.ui.get_secondary_disks_open() {
+                        view::show_secondary_disks(&self.ui, &readings);
+                    }
+                    if self.ui.get_show_network() && self.ui.get_net_interfaces_open() {
                         view::show_net_interfaces(&self.ui, &readings);
                     }
                 }
                 self.remember_look();
+                self.maybe_auto_fit(false);
+            }
+            Ask::AutoFit => {
+                self.maybe_auto_fit(false);
+            }
+            Ask::ShowAllCards => {
+                let current = self.current_look().card_prefs();
+                let restored = CompactCardPrefs {
+                    collapse_secondary_disks: current.collapse_secondary_disks,
+                    auto_fit_height: current.auto_fit_height,
+                    ..CompactCardPrefs::default()
+                };
+                set_card_prefs(restored);
             }
             Ask::SelectGpu => {
                 if let Some(idx) = self.pending_gpu.take() {
@@ -1851,6 +2347,7 @@ impl Open {
                     view::show_disks(&self.ui, &readings, &expanded);
                     drop(expanded);
                     self.remember_expanded_disks();
+                    self.maybe_auto_fit(false);
                 }
             }
             Ask::EnterHud | Ask::LeaveHud => {
@@ -1864,9 +2361,16 @@ impl Open {
                     self.ui.set_alerts_open(true);
                     self.ui.set_scroll_y(0.0);
                     self.show_alerts();
+                    self.maybe_auto_fit(false);
                 } else {
+                    if !self.ui.get_show_services() {
+                        let mut prefs = self.current_look().card_prefs();
+                        prefs.show_services = true;
+                        set_card_prefs(prefs);
+                    }
                     self.ui.set_services_open(true);
                     self.remember_look();
+                    self.maybe_auto_fit(false);
                     surface::tick();
                     self.ui.invoke_scroll_to_edge(true);
                 }
@@ -1879,13 +2383,16 @@ impl Open {
         if self.ui.get_hud() == now_hud {
             return;
         }
+        let _suppress = SuppressBlurGuard::enter(&self.suppress_blur_dismiss);
         let hwnd = self.shell.hwnd;
         let previous_kind = if now_hud {
-            WindowKind::Compact
+            (!self.tray_flyout.get()).then_some(WindowKind::Compact)
         } else {
-            WindowKind::Hud
+            Some(WindowKind::Hud)
         };
-        if let Some(place) = frame::placement(hwnd) {
+        if let Some(previous_kind) = previous_kind
+            && let Some(place) = frame::placement(hwnd)
+        {
             config::remember_window_place(
                 previous_kind,
                 WindowPlace {
@@ -1895,10 +2402,13 @@ impl Open {
             );
         }
         self.ui.set_hud(now_hud);
+        self.ui.global::<Charts>().set_active(!now_hud);
         self.hud_hovered.set(false);
         self.watching_nc_leave.set(false);
         self.click_through_bypass.set(false);
-        self.feed.demand.set_compact_processes(!now_hud);
+        self.feed
+            .demand
+            .set_compact_processes(!now_hud && self.ui.get_show_processes());
         self.remember_look();
         let target_kind = if now_hud {
             WindowKind::Hud
@@ -1913,7 +2423,7 @@ impl Open {
                 Some(hud_strip_bounds(&readings, look)),
             )
         } else {
-            (first_size(&readings), None)
+            (first_size(&readings, look), None)
         };
         let want_tool = now_hud && self.hud_hide_taskbar.get();
         let need_tool_swap = frame::tool_window_differs(hwnd, want_tool);
@@ -1933,7 +2443,16 @@ impl Open {
         }
         // SAFETY: ``hwnd`` is this thread's live window.
         unsafe {
-            frame::resize_for_mode(hwnd, config::window_place(target_kind), default_size, strip);
+            if !now_hud && self.tray_flyout.get() {
+                frame::place_flyout(hwnd, crate::tray::tray_icon_rect(), default_size);
+            } else {
+                frame::resize_for_mode(
+                    hwnd,
+                    config::window_place(target_kind),
+                    default_size,
+                    strip,
+                );
+            }
         }
         self.sync_bypass_timer();
         self.sync_hud_overlay();
@@ -1946,6 +2465,11 @@ impl Open {
                     SetForegroundWindow(hwnd);
                 }
             }
+        }
+        if !now_hud && self.tray_flyout.get() {
+            // Re-anchor once visible so exact DWM insets apply.
+            // SAFETY: ``hwnd`` is this thread's live window.
+            unsafe { frame::anchor_flyout(hwnd, crate::tray::tray_icon_rect()) };
         }
         if self.ui.get_pinned() {
             frame::set_topmost(hwnd, true);
@@ -1960,6 +2484,7 @@ impl Open {
                 view::show_services(&self.ui, &cached);
             }
             self.check_services();
+            self.maybe_auto_fit(true);
             // Flush Slint change trackers immediately so ``scroll-max`` and
             // clamped ``scroll-y`` reflect the restored compact size before
             // any queued ``WM_KEYDOWN`` arrives ahead of ``WM_PAINT``.
@@ -1967,14 +2492,19 @@ impl Open {
         }
     }
 
-    fn apply_theme(&self, dark: bool, persist: bool) {
+    fn apply_theme_mode(&self, mode: ConfigThemeMode, persist: bool) {
+        let sys_dark = crate::desktop::system_prefers_dark();
+        let dark = mode.resolve(sys_dark);
+        self.system_dark.set(sys_dark);
+        self.theme_mode.set(mode);
+        self.ui.set_theme_mode(config_to_ui_theme_mode(mode));
         self.ui.global::<Theme>().set_dark(dark);
         if persist {
             self.remember_look();
         }
         frame::apply_chrome(self.shell.hwnd, dark);
-        crate::window::set_theme(dark);
-        crate::settings::theme_changed(dark);
+        crate::window::set_theme(mode, dark);
+        crate::settings::theme_changed(mode, dark);
     }
 
     fn apply_pin(&self, pinned: bool, persist: bool) {
@@ -1993,7 +2523,7 @@ impl Open {
             return;
         }
         // SAFETY: plain query on this thread's own live window.
-        if unsafe { IsIconic(self.shell.hwnd) != 0 } {
+        if unsafe { IsIconic(self.shell.hwnd) != 0 || IsWindowVisible(self.shell.hwnd) == 0 } {
             return;
         }
         let first = self.menu_at.replace(Some(pt)).is_none();
@@ -2017,7 +2547,9 @@ impl Open {
         let _guard = MenuOpenGuard(&self.menu_open);
 
         let look = self.current_look();
-        let has_temp_history = self.ui.get_has_temp_history();
+        let system_dark = crate::desktop::system_prefers_dark();
+        self.system_dark.set(system_dark);
+        let has_temp_history = self.ui.get_visible_temp_history();
         let browser_ready = can_open_browser(&self.feed.status.borrow());
         let ct_hotkey = crate::tray::active_click_through_hotkey();
         let pt = self.menu_at.take().unwrap_or_else(|| {
@@ -2036,6 +2568,7 @@ impl Open {
                 hwnd,
                 pt,
                 look,
+                system_dark,
                 has_temp_history,
                 browser_ready,
                 ct_hotkey.as_deref(),
@@ -2085,6 +2618,11 @@ impl Open {
             mutate(&mut prefs);
             set_hud_prefs(prefs);
         };
+        let update_card_prefs = |mutate: fn(&mut CompactCardPrefs)| {
+            let mut prefs = self.current_look().card_prefs();
+            mutate(&mut prefs);
+            set_card_prefs(prefs);
+        };
         match cmd {
             ChromeMenuCmd::TogglePin => self.asked(Ask::Pin),
             ChromeMenuCmd::ToggleHud => self.set_hud_mode(!self.ui.get_hud()),
@@ -2127,6 +2665,50 @@ impl Open {
             ChromeMenuCmd::ToggleSparkTemps => {
                 self.apply_spark_temps(!self.ui.get_spark_temps(), true);
             }
+            ChromeMenuCmd::ToggleCardPlatform => {
+                update_card_prefs(|p| p.show_platform = !p.show_platform);
+            }
+            ChromeMenuCmd::ToggleCardCpu => {
+                update_card_prefs(|p| p.show_cpu = !p.show_cpu);
+            }
+            ChromeMenuCmd::ToggleCardGpu => {
+                update_card_prefs(|p| p.show_gpu = !p.show_gpu);
+            }
+            ChromeMenuCmd::ToggleCardMemory => {
+                update_card_prefs(|p| p.show_memory = !p.show_memory);
+            }
+            ChromeMenuCmd::ToggleCardDisks => {
+                update_card_prefs(|p| p.show_disks = !p.show_disks);
+            }
+            ChromeMenuCmd::ToggleCollapseSecondaryDisks => {
+                update_card_prefs(|p| p.collapse_secondary_disks = !p.collapse_secondary_disks);
+            }
+            ChromeMenuCmd::ToggleCardNetwork => {
+                update_card_prefs(|p| p.show_network = !p.show_network);
+            }
+            ChromeMenuCmd::ToggleCardBattery => {
+                update_card_prefs(|p| p.show_battery = !p.show_battery);
+            }
+            ChromeMenuCmd::ToggleCardServices => {
+                update_card_prefs(|p| p.show_services = !p.show_services);
+            }
+            ChromeMenuCmd::ToggleCardProcesses => {
+                update_card_prefs(|p| p.show_processes = !p.show_processes);
+            }
+            ChromeMenuCmd::ShowAllCards => self.asked(Ask::ShowAllCards),
+            ChromeMenuCmd::ToggleAutoFitHeight => {
+                update_card_prefs(|p| p.auto_fit_height = !p.auto_fit_height);
+            }
+            ChromeMenuCmd::ToggleTrayFlyout => {
+                let mut prefs = self.current_look().flyout_prefs();
+                prefs.tray_flyout = !prefs.tray_flyout;
+                set_flyout_prefs(prefs);
+            }
+            ChromeMenuCmd::ToggleFlyoutDismissOnBlur => {
+                let mut prefs = self.current_look().flyout_prefs();
+                prefs.dismiss_on_blur = !prefs.dismiss_on_blur;
+                set_flyout_prefs(prefs);
+            }
             ChromeMenuCmd::ToggleLive => {
                 let next = !self.ui.get_live();
                 self.apply_live(next, true);
@@ -2142,7 +2724,9 @@ impl Open {
                 }
             }
             ChromeMenuCmd::RecheckServices => self.asked(Ask::RecheckServices),
-            ChromeMenuCmd::ToggleTheme => self.asked(Ask::Theme),
+            ChromeMenuCmd::ThemeDark => self.apply_theme_mode(ConfigThemeMode::Dark, true),
+            ChromeMenuCmd::ThemeLight => self.apply_theme_mode(ConfigThemeMode::Light, true),
+            ChromeMenuCmd::ThemeAuto => self.apply_theme_mode(ConfigThemeMode::Auto, true),
             ChromeMenuCmd::CopyDiagnostics => self.asked(Ask::CopyDiagnostics),
             ChromeMenuCmd::OpenFull => crate::tray::open_full(),
             ChromeMenuCmd::OpenBrowser => {
@@ -2591,6 +3175,7 @@ unsafe fn popup_chrome_menu(
     hwnd: HWND,
     pt: POINT,
     look: WindowLook,
+    system_dark: bool,
     has_temp_history: bool,
     browser_ready: bool,
     ct_hotkey: Option<&str>,
@@ -2720,6 +3305,96 @@ unsafe fn popup_chrome_menu(
             );
         });
         if !look.hud {
+            add_submenu(menu, "Cards", &|sub| {
+                add(
+                    sub,
+                    check(look.show_platform),
+                    ChromeMenuCmd::ToggleCardPlatform,
+                    "Platform",
+                );
+                add(
+                    sub,
+                    check(look.show_cpu),
+                    ChromeMenuCmd::ToggleCardCpu,
+                    "CPU",
+                );
+                add(
+                    sub,
+                    check(look.show_gpu),
+                    ChromeMenuCmd::ToggleCardGpu,
+                    "GPU",
+                );
+                add(
+                    sub,
+                    check(look.show_memory),
+                    ChromeMenuCmd::ToggleCardMemory,
+                    "Memory",
+                );
+                add(
+                    sub,
+                    check(look.show_disks),
+                    ChromeMenuCmd::ToggleCardDisks,
+                    "Disks",
+                );
+                add(
+                    sub,
+                    if look.show_disks {
+                        check(look.collapse_secondary_disks)
+                    } else {
+                        MF_GRAYED
+                    },
+                    ChromeMenuCmd::ToggleCollapseSecondaryDisks,
+                    "Collapse extra drives",
+                );
+                add(
+                    sub,
+                    check(look.show_network),
+                    ChromeMenuCmd::ToggleCardNetwork,
+                    "Network",
+                );
+                add(
+                    sub,
+                    check(look.show_battery),
+                    ChromeMenuCmd::ToggleCardBattery,
+                    "Battery",
+                );
+                add(
+                    sub,
+                    check(look.show_services),
+                    ChromeMenuCmd::ToggleCardServices,
+                    "Services",
+                );
+                add(
+                    sub,
+                    check(look.show_processes),
+                    ChromeMenuCmd::ToggleCardProcesses,
+                    "Top processes",
+                );
+                sep(sub);
+                add(sub, 0, ChromeMenuCmd::ShowAllCards, "Show all cards");
+            });
+            add(
+                menu,
+                check(look.auto_fit_height),
+                ChromeMenuCmd::ToggleAutoFitHeight,
+                "Auto-fit window height",
+            );
+            add(
+                menu,
+                check(look.tray_flyout),
+                ChromeMenuCmd::ToggleTrayFlyout,
+                "Anchored tray flyout",
+            );
+            add(
+                menu,
+                if look.tray_flyout {
+                    check(look.flyout_dismiss_on_blur)
+                } else {
+                    MF_GRAYED
+                },
+                ChromeMenuCmd::ToggleFlyoutDismissOnBlur,
+                "Dismiss on focus loss",
+            );
             add_submenu(menu, "Sparklines", &|sub| {
                 add(
                     sub,
@@ -2773,12 +3448,31 @@ unsafe fn popup_chrome_menu(
                 "Recheck services\tR"
             },
         );
-        add(
-            menu,
-            check(look.dark),
-            ChromeMenuCmd::ToggleTheme,
-            "Dark theme\tT",
-        );
+        let auto_theme_label = if system_dark {
+            "Auto (Dark)"
+        } else {
+            "Auto (Light)"
+        };
+        add_submenu(menu, "Theme", &|sub| {
+            add(
+                sub,
+                check(look.theme == ConfigThemeMode::Dark),
+                ChromeMenuCmd::ThemeDark,
+                "Dark",
+            );
+            add(
+                sub,
+                check(look.theme == ConfigThemeMode::Light),
+                ChromeMenuCmd::ThemeLight,
+                "Light",
+            );
+            add(
+                sub,
+                check(look.theme == ConfigThemeMode::Auto),
+                ChromeMenuCmd::ThemeAuto,
+                auto_theme_label,
+            );
+        });
 
         sep(menu);
         add(
@@ -3003,6 +3697,13 @@ unsafe extern "system" fn window_proc(
         }
         if msg == WM_EXITSIZEMOVE {
             open.in_size_move.set(false);
+            if open.auto_fit_height.get() && !open.ui.get_hud() {
+                open.shell.sync_layout();
+                let current_h = open.ui.get_compact_content_height().ceil() as i32;
+                if current_h > 0 {
+                    open.last_auto_fit_h.set(Some(current_h));
+                }
+            }
             open.refresh_hud_hover();
             if open.hud_hovered.get() {
                 open.arm_hud_hover_leave();
@@ -3038,12 +3739,33 @@ unsafe extern "system" fn window_proc(
             return answer;
         }
         match msg {
+            WM_ACTIVATE => {
+                if (wparam & 0xFFFF) as u32 == WA_INACTIVE
+                    && should_dismiss_on_blur(
+                        open.tray_flyout.get(),
+                        open.flyout_dismiss_on_blur.get(),
+                        open.ui.get_hud(),
+                        open.ui.get_pinned(),
+                        open.menu_open.get(),
+                        open.in_size_move.get(),
+                        open.suppress_blur_dismiss.get(),
+                    )
+                    && !open.shell.minimized()
+                    && IsWindowVisible(hwnd) != 0
+                {
+                    LAST_FLYOUT_DISMISS.set(Some(Instant::now()));
+                    PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                }
+                0
+            }
             WM_SIZE => {
                 let was = open.shell.minimized();
                 if open.shell.sized(wparam) {
-                    open.feed
-                        .demand
-                        .set_compact_processes(!open.shell.minimized() && !open.ui.get_hud());
+                    open.feed.demand.set_compact_processes(
+                        !open.shell.minimized()
+                            && !open.ui.get_hud()
+                            && open.ui.get_show_processes(),
+                    );
                     open.fit();
                     if was {
                         if open.ui.get_live() || open.stale.get() {
@@ -3058,6 +3780,7 @@ unsafe extern "system" fn window_proc(
                             view::show_services(&open.ui, &cached);
                         }
                         open.check_services();
+                        open.maybe_auto_fit(false);
                     }
                 } else if open.shell.minimized() {
                     open.feed.demand.set_compact_processes(false);
@@ -3115,6 +3838,7 @@ unsafe extern "system" fn window_proc(
                 while let Ok(found) = open.checked.try_recv() {
                     view::show_services(&open.ui, &found);
                 }
+                open.maybe_auto_fit(false);
                 if open.manual_recheck.replace(false) {
                     open.show_toast("Services updated", false);
                 }
@@ -3128,10 +3852,12 @@ unsafe extern "system" fn window_proc(
             }
             WM_UPDATE => {
                 view::show_update(&open.ui, &open.feed.updater.snapshot());
+                open.maybe_auto_fit(false);
                 0
             }
             WM_ALERTS => {
                 open.show_alerts();
+                open.maybe_auto_fit(false);
                 0
             }
             WM_SERVER_STATUS => {
@@ -3315,6 +4041,8 @@ mod tests {
             Ask::SparkSpan,
             Ask::SparkTemps,
             Ask::ToggleSparkTemps,
+            Ask::AutoFit,
+            Ask::ShowAllCards,
         ] {
             assert_eq!(
                 Ask::from_wparam(ask as usize).map(|a| a as usize),
@@ -3437,7 +4165,7 @@ mod tests {
             ChromeMenuCmd::ToggleHudDisk,
             ChromeMenuCmd::ToggleLive,
             ChromeMenuCmd::RecheckServices,
-            ChromeMenuCmd::ToggleTheme,
+            ChromeMenuCmd::ThemeDark,
             ChromeMenuCmd::CopyDiagnostics,
             ChromeMenuCmd::OpenFull,
             ChromeMenuCmd::OpenBrowser,
@@ -3462,6 +4190,22 @@ mod tests {
             ChromeMenuCmd::SparkSpan5m,
             ChromeMenuCmd::SparkSpan15m,
             ChromeMenuCmd::ToggleSparkTemps,
+            ChromeMenuCmd::ToggleCardPlatform,
+            ChromeMenuCmd::ToggleCardCpu,
+            ChromeMenuCmd::ToggleCardGpu,
+            ChromeMenuCmd::ToggleCardMemory,
+            ChromeMenuCmd::ToggleCardDisks,
+            ChromeMenuCmd::ToggleCollapseSecondaryDisks,
+            ChromeMenuCmd::ToggleCardNetwork,
+            ChromeMenuCmd::ToggleCardBattery,
+            ChromeMenuCmd::ToggleCardServices,
+            ChromeMenuCmd::ToggleCardProcesses,
+            ChromeMenuCmd::ShowAllCards,
+            ChromeMenuCmd::ToggleAutoFitHeight,
+            ChromeMenuCmd::ToggleTrayFlyout,
+            ChromeMenuCmd::ToggleFlyoutDismissOnBlur,
+            ChromeMenuCmd::ThemeLight,
+            ChromeMenuCmd::ThemeAuto,
         ] {
             assert_eq!(ChromeMenuCmd::from_id(cmd as u32), Some(cmd));
         }
@@ -3945,17 +4689,30 @@ mod tests {
             current.apply_pin(false, false);
             assert!(!current.ui.get_pinned());
 
-            let dark_before = current.ui.global::<crate::native::ui::Theme>().get_dark();
-            current.apply_theme(!dark_before, false);
-            assert_ne!(
-                current.ui.global::<crate::native::ui::Theme>().get_dark(),
-                dark_before
-            );
-            current.apply_theme(dark_before, false);
+            let mode_before = current.theme_mode.get();
+            current.apply_theme_mode(crate::config::ThemeMode::Light, false);
+            assert!(!current.ui.global::<crate::native::ui::Theme>().get_dark());
             assert_eq!(
-                current.ui.global::<crate::native::ui::Theme>().get_dark(),
-                dark_before
+                current.ui.get_theme_mode(),
+                crate::native::ui::ThemeMode::Light
             );
+            // System broadcasts do not flip an explicit Light preference.
+            super::system_theme_changed(true);
+            assert!(!current.ui.global::<crate::native::ui::Theme>().get_dark());
+
+            // Auto follows system theme broadcasts live in both directions.
+            current.apply_theme_mode(crate::config::ThemeMode::Auto, false);
+            assert_eq!(
+                current.ui.get_theme_mode(),
+                crate::native::ui::ThemeMode::Auto
+            );
+            super::system_theme_changed(false);
+            assert!(!current.ui.global::<crate::native::ui::Theme>().get_dark());
+            super::system_theme_changed(true);
+            assert!(current.ui.global::<crate::native::ui::Theme>().get_dark());
+
+            current.apply_theme_mode(mode_before, false);
+            assert_eq!(current.theme_mode.get(), mode_before);
 
             // Re-entrancy guard ignores queued or direct ``show_chrome_menu``
             // and ``show_process_menu`` while a menu loop is already active.
@@ -4365,6 +5122,217 @@ mod tests {
 
         drop(live);
         assert!(shut().is_some());
+        let _ = stop.send(());
+        collector.join().expect("the runtime's thread ends");
+    }
+
+    #[test]
+    fn card_visibility_updates_demand_and_auto_fit_resizes_window_height() {
+        use super::CompactCardPrefs;
+
+        let (handle_tx, handle_rx) = std_mpsc::channel();
+        let (stop, stopped) = oneshot::channel::<()>();
+        let collector = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .expect("a runtime");
+            handle_tx
+                .send(runtime.handle().clone())
+                .expect("a listener");
+            runtime.block_on(async {
+                let _ = stopped.await;
+            });
+        });
+        let runtime = handle_rx.recv().expect("the runtime's handle");
+        let mut snap = snapshot(0);
+        snap.cpu.per_core = vec![12.0; 16];
+        let (_readings_tx, readings) = watch::channel(Arc::new(snap));
+        let (_status_tx, status) = watch::channel(crate::supervisor::Status::default());
+        let demand = Arc::new(crate::sampler::SamplerDemand::default());
+        let feed = Feed {
+            readings,
+            history: Arc::new(crate::history::HistoryStore::default()),
+            alerts: Arc::new(crate::alerts::AlertEngine::new(
+                Default::default(),
+                Default::default(),
+                Default::default(),
+            )),
+            probes: Arc::new(ProbeRunner::new(
+                crate::server::probes_client().expect("probes client"),
+            )),
+            updater: crate::updater::UpdateManager::for_tests(),
+            demand: demand.clone(),
+            status,
+            active_ws: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            stats: Arc::new(crate::sampler::SamplerStats::default()),
+            runtime,
+        };
+
+        let look = WindowLook {
+            auto_fit_height: true,
+            ..WindowLook::default()
+        };
+        let live = raise(&feed, look, None).expect("compact window opens");
+        let hwnd = live.shell.hwnd;
+        assert!(demand.compact_processes_visible());
+        let initial_h = frame::client_logical_size(hwnd).expect("client size").1;
+
+        // Expanding the 16-core CPU drawer grows the window vertically via auto-fit.
+        live.ui.set_cpu_cores_open(true);
+        live.asked(Ask::SaveLook);
+        let expanded_h = frame::client_logical_size(hwnd).expect("client size").1;
+        assert!(
+            expanded_h > initial_h + 40,
+            "auto-fit should grow compact window when CPU cores expand ({expanded_h} vs {initial_h})"
+        );
+
+        // Hiding Platform + Processes drops process-scan demand and shrinks the window.
+        live.apply_card_prefs_live(CompactCardPrefs {
+            show_platform: false,
+            show_processes: false,
+            auto_fit_height: true,
+            ..CompactCardPrefs::default()
+        });
+        assert!(!demand.compact_processes_visible());
+        let trimmed_h = frame::client_logical_size(hwnd).expect("client size").1;
+        assert!(
+            trimmed_h < expanded_h - 100,
+            "auto-fit should shrink compact window when Platform/Processes hide ({trimmed_h} vs {expanded_h})"
+        );
+
+        // Re-enabling Top Processes restores process-scan demand.
+        live.apply_card_prefs_live(CompactCardPrefs {
+            auto_fit_height: true,
+            ..CompactCardPrefs::default()
+        });
+        assert!(demand.compact_processes_visible());
+
+        drop(live);
+        assert!(shut().is_some());
+        let _ = stop.send(());
+        collector.join().expect("the runtime's thread ends");
+    }
+
+    #[test]
+    fn flyout_blur_dismiss_respects_pin_menu_hud_and_dismisses_unpinned_window() {
+        use super::{
+            LAST_FLYOUT_DISMISS, WA_INACTIVE, WM_ACTIVATE, clear_recent_flyout_dismiss,
+            is_flyout_blur_dismissible, recently_dismissed_by_blur, should_dismiss_on_blur,
+        };
+        use std::time::Duration;
+
+        // Pure gating matrix: only active unpinned compact flyout with dismiss_on_blur dismisses.
+        assert!(should_dismiss_on_blur(
+            true, true, false, false, false, false, false
+        ));
+        assert!(!should_dismiss_on_blur(
+            false, true, false, false, false, false, false
+        ));
+        assert!(!should_dismiss_on_blur(
+            true, false, false, false, false, false, false
+        ));
+        assert!(!should_dismiss_on_blur(
+            true, true, true, false, false, false, false
+        ));
+        assert!(!should_dismiss_on_blur(
+            true, true, false, true, false, false, false
+        ));
+        assert!(!should_dismiss_on_blur(
+            true, true, false, false, true, false, false
+        ));
+        assert!(!should_dismiss_on_blur(
+            true, true, false, false, false, true, false
+        ));
+        assert!(!should_dismiss_on_blur(
+            true, true, false, false, false, false, true
+        ));
+
+        let (handle_tx, handle_rx) = std_mpsc::channel();
+        let (stop, stopped) = oneshot::channel::<()>();
+        let collector = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .expect("a runtime");
+            handle_tx
+                .send(runtime.handle().clone())
+                .expect("a listener");
+            runtime.block_on(async {
+                let _ = stopped.await;
+            });
+        });
+        let runtime = handle_rx.recv().expect("the runtime's handle");
+        let (_readings_tx, readings) = watch::channel(Arc::new(snapshot(0)));
+        let (_status_tx, status) = watch::channel(crate::supervisor::Status::default());
+        let feed = Feed {
+            readings,
+            history: Arc::new(crate::history::HistoryStore::default()),
+            alerts: Arc::new(crate::alerts::AlertEngine::new(
+                Default::default(),
+                Default::default(),
+                Default::default(),
+            )),
+            probes: Arc::new(ProbeRunner::new(
+                crate::server::probes_client().expect("probes client"),
+            )),
+            updater: crate::updater::UpdateManager::for_tests(),
+            demand: Arc::new(crate::sampler::SamplerDemand::default()),
+            status,
+            active_ws: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            stats: Arc::new(crate::sampler::SamplerStats::default()),
+            runtime,
+        };
+
+        LAST_FLYOUT_DISMISS.set(None);
+        let look = WindowLook {
+            tray_flyout: true,
+            flyout_dismiss_on_blur: true,
+            always_on_top: true,
+            ..WindowLook::default()
+        };
+        let live = raise(&feed, look, None).expect("flyout opens");
+        let hwnd = live.shell.hwnd;
+
+        // Drain any synchronously queued Win32 messages on this thread.
+        let drain = || {
+            let mut msg = MSG::default();
+            // SAFETY: draining this thread's own message queue.
+            unsafe {
+                while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    windows_sys::Win32::UI::WindowsAndMessaging::DispatchMessageW(&msg);
+                }
+            }
+        };
+
+        // Pinned flyout ignores WA_INACTIVE.
+        assert!(!is_flyout_blur_dismissible());
+        // SAFETY: synthetic WA_INACTIVE on this thread's live window.
+        unsafe { SendMessageW(hwnd, WM_ACTIVATE, WA_INACTIVE as WPARAM, 0) };
+        drain();
+        assert!(open().is_some());
+        assert!(!recently_dismissed_by_blur(Duration::from_secs(5)));
+
+        // Unpinning while a popup menu is open also stays alive on WA_INACTIVE.
+        live.ui.set_pinned(false);
+        live.menu_open.set(true);
+        assert!(!is_flyout_blur_dismissible());
+        // SAFETY: synthetic WA_INACTIVE on this thread's live window.
+        unsafe { SendMessageW(hwnd, WM_ACTIVATE, WA_INACTIVE as WPARAM, 0) };
+        drain();
+        assert!(open().is_some());
+
+        // Closing the menu makes the unpinned flyout dismiss cleanly on WA_INACTIVE.
+        live.menu_open.set(false);
+        assert!(is_flyout_blur_dismissible());
+        drop(live);
+        // SAFETY: synthetic WA_INACTIVE posts deferred WM_CLOSE on this thread's live window.
+        unsafe { SendMessageW(hwnd, WM_ACTIVATE, WA_INACTIVE as WPARAM, 0) };
+        assert!(pump(|| open().is_none()));
+        assert!(recently_dismissed_by_blur(Duration::from_secs(5)));
+        clear_recent_flyout_dismiss();
+        assert!(!recently_dismissed_by_blur(Duration::from_secs(5)));
+
         let _ = stop.send(());
         collector.join().expect("the runtime's thread ends");
     }

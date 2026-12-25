@@ -1082,17 +1082,130 @@ impl Default for HudPrefs {
     }
 }
 
-/// How the compact window was left: its theme, whether it was following the
-/// readings live, whether it stays above other windows, whether it is
+/// Card visibility and auto-fit height preferences for the compact window,
+/// exchanged as a single unit between the compact window and Settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub struct CompactCardPrefs {
+    pub show_platform: bool,
+    pub show_cpu: bool,
+    pub show_gpu: bool,
+    pub show_memory: bool,
+    pub show_disks: bool,
+    pub collapse_secondary_disks: bool,
+    pub show_network: bool,
+    pub show_battery: bool,
+    pub show_services: bool,
+    pub show_processes: bool,
+    pub auto_fit_height: bool,
+}
+
+impl Default for CompactCardPrefs {
+    fn default() -> Self {
+        Self {
+            show_platform: true,
+            show_cpu: true,
+            show_gpu: true,
+            show_memory: true,
+            show_disks: true,
+            collapse_secondary_disks: false,
+            show_network: true,
+            show_battery: true,
+            show_services: true,
+            show_processes: true,
+            auto_fit_height: false,
+        }
+    }
+}
+
+#[allow(dead_code)]
+impl CompactCardPrefs {
+    /// Whether at least one compact card or panel is enabled for display.
+    pub const fn has_any_visible_card(self) -> bool {
+        self.show_platform
+            || self.show_cpu
+            || self.show_gpu
+            || self.show_memory
+            || self.show_disks
+            || self.show_network
+            || self.show_battery
+            || self.show_services
+            || self.show_processes
+    }
+}
+
+/// User theme preference persisted in ``window.json``.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum ThemeMode {
+    #[default]
+    Dark,
+    Light,
+    Auto,
+}
+
+#[allow(dead_code)]
+impl ThemeMode {
+    /// Persisted token for ``window.json`` (omitted as ``""`` when ``Dark``).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ThemeMode::Dark => "",
+            ThemeMode::Light => "light",
+            ThemeMode::Auto => "auto",
+        }
+    }
+
+    /// Explicit wire token for WebView2 IPC and tooltips.
+    pub fn wire_name(self) -> &'static str {
+        match self {
+            ThemeMode::Dark => "dark",
+            ThemeMode::Light => "light",
+            ThemeMode::Auto => "auto",
+        }
+    }
+
+    /// Parses a persisted or IPC theme name, falling back to ``Dark`` on
+    /// unknown values.
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "light" => ThemeMode::Light,
+            "auto" | "system" => ThemeMode::Auto,
+            _ => ThemeMode::Dark,
+        }
+    }
+
+    /// Cycles ``Dark -> Light -> Auto -> Dark`` for single-button / ``T`` controls.
+    pub fn next(self) -> Self {
+        match self {
+            ThemeMode::Dark => ThemeMode::Light,
+            ThemeMode::Light => ThemeMode::Auto,
+            ThemeMode::Auto => ThemeMode::Dark,
+        }
+    }
+
+    /// Resolves whether Vigil should render its dark palette given the OS
+    /// preference ``system_dark``.
+    pub fn resolve(self, system_dark: bool) -> bool {
+        match self {
+            ThemeMode::Dark => true,
+            ThemeMode::Light => false,
+            ThemeMode::Auto => system_dark,
+        }
+    }
+}
+
+/// How the compact window was left: its theme mode, whether it was following
+/// the readings live, whether it stays above other windows, whether it is
 /// collapsed to the horizontal HUD strip, its HUD overlay and segment options,
-/// whether its expandable panels (CPU cores, GPU adapters, network interfaces,
-/// Services, and Top Processes) were open, which GPU adapter is selected, its
-/// sparkline span and temperature mode, and which column Top Processes is
-/// sorted by.
+/// its card visibility and auto-fit height preferences, its tray-flyout
+/// behaviour, whether its expandable panels (CPU cores, GPU adapters,
+/// secondary drives, network interfaces, Services, and Top Processes) were
+/// open, which GPU adapter is selected, its sparkline span and temperature
+/// mode, and which column Top Processes is sorted by.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(dead_code)]
 pub struct WindowLook {
-    pub dark: bool,
+    pub theme: ThemeMode,
     pub live: bool,
     pub always_on_top: bool,
     pub hud: bool,
@@ -1105,6 +1218,20 @@ pub struct WindowLook {
     pub hud_show_net: bool,
     pub hud_show_disk: bool,
     pub hud_show_battery: bool,
+    pub show_platform: bool,
+    pub show_cpu: bool,
+    pub show_gpu: bool,
+    pub show_memory: bool,
+    pub show_disks: bool,
+    pub collapse_secondary_disks: bool,
+    pub secondary_disks_open: bool,
+    pub show_network: bool,
+    pub show_battery: bool,
+    pub show_services: bool,
+    pub show_processes: bool,
+    pub auto_fit_height: bool,
+    pub tray_flyout: bool,
+    pub flyout_dismiss_on_blur: bool,
     pub cpu_cores_open: bool,
     pub gpu_adapters_open: bool,
     pub gpu_index: u8,
@@ -1119,8 +1246,10 @@ pub struct WindowLook {
 impl Default for WindowLook {
     fn default() -> Self {
         let hud = HudPrefs::default();
+        let cards = CompactCardPrefs::default();
+        let flyout = FlyoutPrefs::default();
         Self {
-            dark: true,
+            theme: ThemeMode::Dark,
             live: true,
             always_on_top: false,
             hud: false,
@@ -1133,6 +1262,20 @@ impl Default for WindowLook {
             hud_show_net: hud.show_net,
             hud_show_disk: hud.show_disk,
             hud_show_battery: hud.show_battery,
+            show_platform: cards.show_platform,
+            show_cpu: cards.show_cpu,
+            show_gpu: cards.show_gpu,
+            show_memory: cards.show_memory,
+            show_disks: cards.show_disks,
+            collapse_secondary_disks: cards.collapse_secondary_disks,
+            secondary_disks_open: false,
+            show_network: cards.show_network,
+            show_battery: cards.show_battery,
+            show_services: cards.show_services,
+            show_processes: cards.show_processes,
+            auto_fit_height: cards.auto_fit_height,
+            tray_flyout: flyout.tray_flyout,
+            flyout_dismiss_on_blur: flyout.dismiss_on_blur,
             cpu_cores_open: false,
             gpu_adapters_open: false,
             gpu_index: 0,
@@ -1148,6 +1291,11 @@ impl Default for WindowLook {
 
 #[allow(dead_code)]
 impl WindowLook {
+    /// Resolves whether the dark palette is active given the OS preference.
+    pub fn resolved_dark(&self, system_dark: bool) -> bool {
+        self.theme.resolve(system_dark)
+    }
+
     pub fn hud_prefs(&self) -> HudPrefs {
         HudPrefs {
             click_through: self.hud_click_through,
@@ -1176,6 +1324,72 @@ impl WindowLook {
             ..self
         }
     }
+
+    pub fn card_prefs(&self) -> CompactCardPrefs {
+        CompactCardPrefs {
+            show_platform: self.show_platform,
+            show_cpu: self.show_cpu,
+            show_gpu: self.show_gpu,
+            show_memory: self.show_memory,
+            show_disks: self.show_disks,
+            collapse_secondary_disks: self.collapse_secondary_disks,
+            show_network: self.show_network,
+            show_battery: self.show_battery,
+            show_services: self.show_services,
+            show_processes: self.show_processes,
+            auto_fit_height: self.auto_fit_height,
+        }
+    }
+
+    pub fn with_card_prefs(self, prefs: CompactCardPrefs) -> Self {
+        Self {
+            show_platform: prefs.show_platform,
+            show_cpu: prefs.show_cpu,
+            show_gpu: prefs.show_gpu,
+            show_memory: prefs.show_memory,
+            show_disks: prefs.show_disks,
+            collapse_secondary_disks: prefs.collapse_secondary_disks,
+            show_network: prefs.show_network,
+            show_battery: prefs.show_battery,
+            show_services: prefs.show_services,
+            show_processes: prefs.show_processes,
+            auto_fit_height: prefs.auto_fit_height,
+            ..self
+        }
+    }
+
+    pub fn flyout_prefs(&self) -> FlyoutPrefs {
+        FlyoutPrefs {
+            tray_flyout: self.tray_flyout,
+            dismiss_on_blur: self.flyout_dismiss_on_blur,
+        }
+    }
+
+    pub fn with_flyout_prefs(self, prefs: FlyoutPrefs) -> Self {
+        Self {
+            tray_flyout: prefs.tray_flyout,
+            flyout_dismiss_on_blur: prefs.dismiss_on_blur,
+            ..self
+        }
+    }
+}
+
+/// Anchored tray-flyout behaviour for the compact window, persisted in
+/// ``window.json``.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub struct FlyoutPrefs {
+    pub tray_flyout: bool,
+    pub dismiss_on_blur: bool,
+}
+
+impl Default for FlyoutPrefs {
+    fn default() -> Self {
+        Self {
+            tray_flyout: false,
+            dismiss_on_blur: true,
+        }
+    }
 }
 
 /// Windows tray and global shortcut preferences persisted in ``window.json``.
@@ -1183,6 +1397,7 @@ impl WindowLook {
 #[allow(dead_code)]
 pub struct DesktopPrefs {
     pub tray_meter: bool,
+    pub tray_single_click: bool,
     pub hotkey: String,
     pub click_through_hotkey: String,
 }
@@ -1242,9 +1457,14 @@ struct WindowState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     settings: Option<WindowPlace>,
     /// Vigil is dark unless told otherwise, and live unless paused, so
-    /// each is written only once it has been changed.
+    /// each is written only once it has been changed. ``theme`` carries
+    /// ``"light"`` or ``"auto"`` (omitted for ``"dark"``); ``light`` is kept
+    /// alongside it so older versions reading ``window.json`` still see light
+    /// mode and legacy ``light: true`` files migrate cleanly.
     #[serde(default, skip_serializing_if = "is_false")]
     light: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    theme: String,
     #[serde(default, skip_serializing_if = "is_false")]
     paused: bool,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -1276,6 +1496,34 @@ struct WindowState {
     #[serde(default, skip_serializing_if = "is_false")]
     hud_show_battery: bool,
     #[serde(default, skip_serializing_if = "is_false")]
+    hide_platform: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    hide_cpu: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    hide_gpu: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    hide_memory: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    hide_disks: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    collapse_secondary_disks: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    secondary_disks_open: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    hide_network: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    hide_battery: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    hide_services: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    hide_processes: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    auto_fit_height: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    tray_flyout: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    flyout_keep_open: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
     cpu_cores_open: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     gpu_adapters_open: bool,
@@ -1302,6 +1550,8 @@ struct WindowState {
     spark_temps: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     tray_meter: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    tray_single_click: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     hotkey: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -1415,8 +1665,15 @@ pub fn window_look() -> WindowLook {
 
 #[allow(dead_code)]
 fn window_look_from(state: &WindowState) -> WindowLook {
+    let theme = if !state.theme.trim().is_empty() {
+        ThemeMode::from_str_lossy(&state.theme)
+    } else if state.light {
+        ThemeMode::Light
+    } else {
+        ThemeMode::Dark
+    };
     WindowLook {
-        dark: !state.light,
+        theme,
         live: !state.paused,
         always_on_top: state.always_on_top,
         hud: state.hud_mode,
@@ -1432,6 +1689,20 @@ fn window_look_from(state: &WindowState) -> WindowLook {
         hud_show_net: !state.hud_hide_net,
         hud_show_disk: state.hud_show_disk,
         hud_show_battery: state.hud_show_battery,
+        show_platform: !state.hide_platform,
+        show_cpu: !state.hide_cpu,
+        show_gpu: !state.hide_gpu,
+        show_memory: !state.hide_memory,
+        show_disks: !state.hide_disks,
+        collapse_secondary_disks: state.collapse_secondary_disks,
+        secondary_disks_open: state.secondary_disks_open,
+        show_network: !state.hide_network,
+        show_battery: !state.hide_battery,
+        show_services: !state.hide_services,
+        show_processes: !state.hide_processes,
+        auto_fit_height: state.auto_fit_height,
+        tray_flyout: state.tray_flyout,
+        flyout_dismiss_on_blur: !state.flyout_keep_open,
         cpu_cores_open: state.cpu_cores_open,
         gpu_adapters_open: state.gpu_adapters_open,
         gpu_index: state.gpu_index.unwrap_or(0),
@@ -1448,12 +1719,15 @@ fn window_look_from(state: &WindowState) -> WindowLook {
 /// changed.
 #[allow(dead_code)]
 fn apply_window_look(state: &mut WindowState, look: WindowLook) -> bool {
+    let theme_token = look.theme.as_str();
+    let stored_light = look.theme == ThemeMode::Light;
     let sort_token = look.process_sort.as_str();
     let span_token = look.spark_span.as_str();
     let opacity = clamp_hud_opacity(look.hud_opacity);
     let stored_opacity = (opacity != DEFAULT_HUD_OPACITY).then_some(opacity);
     let stored_gpu_index = (look.gpu_index > 0).then_some(look.gpu_index);
-    if state.light == look.dark
+    if state.light != stored_light
+        || state.theme != theme_token
         || state.paused == look.live
         || state.always_on_top != look.always_on_top
         || state.hud_mode != look.hud
@@ -1466,6 +1740,20 @@ fn apply_window_look(state: &mut WindowState, look: WindowLook) -> bool {
         || state.hud_hide_net == look.hud_show_net
         || state.hud_show_disk != look.hud_show_disk
         || state.hud_show_battery != look.hud_show_battery
+        || state.hide_platform == look.show_platform
+        || state.hide_cpu == look.show_cpu
+        || state.hide_gpu == look.show_gpu
+        || state.hide_memory == look.show_memory
+        || state.hide_disks == look.show_disks
+        || state.collapse_secondary_disks != look.collapse_secondary_disks
+        || state.secondary_disks_open != look.secondary_disks_open
+        || state.hide_network == look.show_network
+        || state.hide_battery == look.show_battery
+        || state.hide_services == look.show_services
+        || state.hide_processes == look.show_processes
+        || state.auto_fit_height != look.auto_fit_height
+        || state.tray_flyout != look.tray_flyout
+        || state.flyout_keep_open == look.flyout_dismiss_on_blur
         || state.cpu_cores_open != look.cpu_cores_open
         || state.gpu_adapters_open != look.gpu_adapters_open
         || state.gpu_index != stored_gpu_index
@@ -1476,7 +1764,8 @@ fn apply_window_look(state: &mut WindowState, look: WindowLook) -> bool {
         || state.spark_span != span_token
         || state.spark_temps != look.spark_temps
     {
-        state.light = !look.dark;
+        state.light = stored_light;
+        state.theme = theme_token.to_string();
         state.paused = !look.live;
         state.always_on_top = look.always_on_top;
         state.hud_mode = look.hud;
@@ -1489,6 +1778,20 @@ fn apply_window_look(state: &mut WindowState, look: WindowLook) -> bool {
         state.hud_hide_net = !look.hud_show_net;
         state.hud_show_disk = look.hud_show_disk;
         state.hud_show_battery = look.hud_show_battery;
+        state.hide_platform = !look.show_platform;
+        state.hide_cpu = !look.show_cpu;
+        state.hide_gpu = !look.show_gpu;
+        state.hide_memory = !look.show_memory;
+        state.hide_disks = !look.show_disks;
+        state.collapse_secondary_disks = look.collapse_secondary_disks;
+        state.secondary_disks_open = look.secondary_disks_open;
+        state.hide_network = !look.show_network;
+        state.hide_battery = !look.show_battery;
+        state.hide_services = !look.show_services;
+        state.hide_processes = !look.show_processes;
+        state.auto_fit_height = look.auto_fit_height;
+        state.tray_flyout = look.tray_flyout;
+        state.flyout_keep_open = !look.flyout_dismiss_on_blur;
         state.cpu_cores_open = look.cpu_cores_open;
         state.gpu_adapters_open = look.gpu_adapters_open;
         state.gpu_index = stored_gpu_index;
@@ -1547,20 +1850,24 @@ pub fn desktop_prefs() -> DesktopPrefs {
     let state = window_state();
     DesktopPrefs {
         tray_meter: state.tray_meter,
+        tray_single_click: state.tray_single_click,
         hotkey: state.hotkey,
         click_through_hotkey: state.click_through_hotkey,
     }
 }
 
-/// Persists the tray meter and global shortcut preferences in ``window.json``.
+/// Persists the tray meter, single-click toggle, and global shortcut
+/// preferences in ``window.json``.
 #[allow(dead_code)]
 pub fn remember_desktop_prefs(prefs: &DesktopPrefs) {
     let mut state = window_state();
     if state.tray_meter != prefs.tray_meter
+        || state.tray_single_click != prefs.tray_single_click
         || state.hotkey != prefs.hotkey
         || state.click_through_hotkey != prefs.click_through_hotkey
     {
         state.tray_meter = prefs.tray_meter;
+        state.tray_single_click = prefs.tray_single_click;
         state.hotkey = prefs.hotkey.clone();
         state.click_through_hotkey = prefs.click_through_hotkey.clone();
         remember_window_state(&state);
@@ -2391,5 +2698,203 @@ mod tests {
         assert_eq!(capped.len(), MAX_EXPANDED_DISKS);
         assert_eq!(capped[0], "/mnt/d0");
         assert_eq!(capped[MAX_EXPANDED_DISKS - 1], "/mnt/d31");
+    }
+
+    #[test]
+    fn compact_card_prefs_omit_defaults_and_round_trip() {
+        use super::{
+            CompactCardPrefs, WindowLook, apply_window_look, parse_window_state, window_look_from,
+        };
+
+        // Default WindowState emits none of the card-visibility / auto-fit keys.
+        let mut state = WindowState::default();
+        assert!(!apply_window_look(&mut state, WindowLook::default()));
+        let default_json = serde_json::to_string(&state).unwrap();
+        for omitted in [
+            "hide_platform",
+            "hide_cpu",
+            "hide_gpu",
+            "hide_memory",
+            "hide_disks",
+            "collapse_secondary_disks",
+            "secondary_disks_open",
+            "hide_network",
+            "hide_battery",
+            "hide_services",
+            "hide_processes",
+            "auto_fit_height",
+        ] {
+            assert!(
+                !default_json.contains(omitted),
+                "default JSON unexpectedly contained {omitted}: {default_json}"
+            );
+        }
+
+        // Legacy window.json without card visibility keys defaults to all shown.
+        let legacy = parse_window_state(r#"{"port":4712}"#).unwrap();
+        assert_eq!(
+            window_look_from(&legacy).card_prefs(),
+            CompactCardPrefs::default()
+        );
+        assert!(CompactCardPrefs::default().has_any_visible_card());
+
+        // Custom card visibility + auto-fit round-trips cleanly.
+        let custom = CompactCardPrefs {
+            show_platform: false,
+            show_cpu: true,
+            show_gpu: false,
+            show_memory: true,
+            show_disks: true,
+            collapse_secondary_disks: true,
+            show_network: false,
+            show_battery: false,
+            show_services: false,
+            show_processes: false,
+            auto_fit_height: true,
+        };
+        assert!(custom.has_any_visible_card());
+        let custom_look = WindowLook {
+            secondary_disks_open: true,
+            ..WindowLook::default().with_card_prefs(custom)
+        };
+        assert!(apply_window_look(&mut state, custom_look));
+        assert!(!apply_window_look(&mut state, custom_look));
+
+        let encoded = serde_json::to_string(&state).unwrap();
+        let decoded = parse_window_state(&encoded).unwrap();
+        let look = window_look_from(&decoded);
+        assert_eq!(look.card_prefs(), custom);
+        assert!(look.secondary_disks_open);
+
+        // Hiding every card is detectable cleanly.
+        let all_hidden = CompactCardPrefs {
+            show_platform: false,
+            show_cpu: false,
+            show_gpu: false,
+            show_memory: false,
+            show_disks: false,
+            collapse_secondary_disks: false,
+            show_network: false,
+            show_battery: false,
+            show_services: false,
+            show_processes: false,
+            auto_fit_height: false,
+        };
+        assert!(!all_hidden.has_any_visible_card());
+    }
+
+    #[test]
+    fn tray_single_click_and_flyout_prefs_omit_defaults_and_round_trip() {
+        use super::{
+            FlyoutPrefs, WindowLook, apply_window_look, parse_window_state, window_look_from,
+        };
+
+        let mut state = WindowState::default();
+        assert!(!apply_window_look(&mut state, WindowLook::default()));
+        let default_json = serde_json::to_string(&state).unwrap();
+        for omitted in ["tray_single_click", "tray_flyout", "flyout_keep_open"] {
+            assert!(
+                !default_json.contains(omitted),
+                "default JSON unexpectedly contained {omitted}: {default_json}"
+            );
+        }
+
+        // Legacy window.json defaults to flyout off and dismiss-on-blur on.
+        let legacy = parse_window_state(r#"{"port":4712}"#).unwrap();
+        assert!(!legacy.tray_single_click);
+        assert_eq!(
+            window_look_from(&legacy).flyout_prefs(),
+            FlyoutPrefs::default()
+        );
+        assert!(!FlyoutPrefs::default().tray_flyout);
+        assert!(FlyoutPrefs::default().dismiss_on_blur);
+
+        // Enabling flyout with dismiss-on-blur on writes tray_flyout only.
+        let flyout_default = FlyoutPrefs {
+            tray_flyout: true,
+            dismiss_on_blur: true,
+        };
+        let look = WindowLook::default().with_flyout_prefs(flyout_default);
+        assert!(apply_window_look(&mut state, look));
+        assert!(!apply_window_look(&mut state, look));
+        let encoded_default_blur = serde_json::to_string(&state).unwrap();
+        assert!(encoded_default_blur.contains("tray_flyout"));
+        assert!(!encoded_default_blur.contains("flyout_keep_open"));
+
+        // Turning dismiss-on-blur off and enabling single-click tray toggle round-trips.
+        let keep_open = FlyoutPrefs {
+            tray_flyout: true,
+            dismiss_on_blur: false,
+        };
+        assert!(apply_window_look(
+            &mut state,
+            look.with_flyout_prefs(keep_open)
+        ));
+        state.tray_single_click = true;
+        let encoded = serde_json::to_string(&state).unwrap();
+        assert!(encoded.contains("flyout_keep_open"));
+        assert!(encoded.contains("tray_single_click"));
+        let decoded = parse_window_state(&encoded).unwrap();
+        assert!(decoded.tray_single_click);
+        assert_eq!(window_look_from(&decoded).flyout_prefs(), keep_open);
+    }
+
+    #[test]
+    fn theme_mode_migrates_legacy_light_omits_dark_and_round_trips_auto() {
+        use super::{
+            ThemeMode, WindowLook, apply_window_look, parse_window_state, window_look_from,
+        };
+
+        assert_eq!(ThemeMode::Dark.next(), ThemeMode::Light);
+        assert_eq!(ThemeMode::Light.next(), ThemeMode::Auto);
+        assert_eq!(ThemeMode::Auto.next(), ThemeMode::Dark);
+        assert!(ThemeMode::Dark.resolve(false));
+        assert!(!ThemeMode::Light.resolve(true));
+        assert!(ThemeMode::Auto.resolve(true));
+        assert!(!ThemeMode::Auto.resolve(false));
+        assert_eq!(ThemeMode::from_str_lossy("auto"), ThemeMode::Auto);
+        assert_eq!(ThemeMode::from_str_lossy("SYSTEM"), ThemeMode::Auto);
+        assert_eq!(ThemeMode::from_str_lossy("Light"), ThemeMode::Light);
+        assert_eq!(ThemeMode::from_str_lossy("unknown"), ThemeMode::Dark);
+
+        // Default Dark omits both `light` and `theme`.
+        let mut state = WindowState::default();
+        assert!(!apply_window_look(&mut state, WindowLook::default()));
+        let default_json = serde_json::to_string(&state).unwrap();
+        assert!(!default_json.contains("light"));
+        assert!(!default_json.contains("theme"));
+
+        // Legacy v1.9.0 window.json with only `light: true` migrates to Light.
+        let legacy_light = parse_window_state(r#"{"port":4712,"light":true}"#).unwrap();
+        assert_eq!(window_look_from(&legacy_light).theme, ThemeMode::Light);
+
+        // Saving Auto writes `"theme":"auto"` and omits `light`.
+        let auto_look = WindowLook {
+            theme: ThemeMode::Auto,
+            ..WindowLook::default()
+        };
+        assert!(apply_window_look(&mut state, auto_look));
+        assert!(!apply_window_look(&mut state, auto_look));
+        let encoded_auto = serde_json::to_string(&state).unwrap();
+        assert!(encoded_auto.contains(r#""theme":"auto""#));
+        assert!(!encoded_auto.contains("light"));
+        assert_eq!(
+            window_look_from(&parse_window_state(&encoded_auto).unwrap()).theme,
+            ThemeMode::Auto
+        );
+
+        // Saving Light writes both `light: true` and `"theme":"light"`.
+        let light_look = WindowLook {
+            theme: ThemeMode::Light,
+            ..WindowLook::default()
+        };
+        assert!(apply_window_look(&mut state, light_look));
+        let encoded_light = serde_json::to_string(&state).unwrap();
+        assert!(encoded_light.contains(r#""light":true"#));
+        assert!(encoded_light.contains(r#""theme":"light""#));
+        assert_eq!(
+            window_look_from(&parse_window_state(&encoded_light).unwrap()).theme,
+            ThemeMode::Light
+        );
     }
 }

@@ -25,6 +25,9 @@ Versyx Digital product direction and can be reused across product surfaces.
 | Information | `#60A5FA` | Informational feedback |
 
 The light theme uses a `#F2F2F4` canvas, pale surfaces and darker ink.
+**Auto** mode resolves dynamically to Dark or Light from Windows'
+`AppsUseLightTheme` (and `prefers-color-scheme` in standalone browsers), using
+the `circle-half-stroke` icon with violet selection emphasis.
 Windows’ caption bars share the dark graphite surface in both themes.
 Use flat surfaces and fine dividers. Reserve the violet selection fill
 for selected controls and keep labels legible over interactive states.
