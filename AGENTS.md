@@ -110,6 +110,10 @@ Things worth knowing:
 - Draft release notes, version checklists, and `ROADMAP.md` release updates
   with `/prepare-release` (paired with Vigil's automated release pipeline in
   [vigil-release-workflow](.agents/skills/vigil-release-workflow/SKILL.md)).
+- Project-specific `project-skills` overlays live under
+  `.agents/project-skills/` (`config.md`, `plan.md`, `review.md`, `release.md`)
+  and wire Vigil's layer invariants, verification checks, and companion skills
+  into those workflows (audit or update with `/configure-project-skills`).
 - Consult Vigil's layer and workflow skills under `.agents/skills/` when
   planning, reviewing, verifying or releasing:
   - `collector-core`: [vigil-collector-core](.agents/skills/vigil-collector-core/SKILL.md)
