@@ -201,8 +201,9 @@ $ vigil --port 4500
     alert count), and one forwards throttled CPU/RAM/GPU summaries from
     `supervisor.readings()` for the live hover tooltip and opt-in meter icon.
     On every platform, `main` also spawns a 30 s background probe-alert monitor
-    that checks configured probes only when alerts are on and no viewer has
-    polled `/probes` recently, a one-shot background startup cleanup for stale
+    that checks configured probes only when at least one probe is configured,
+    alerts and at least one probe alert rule are on, and no viewer has polled
+    `/probes` recently, a one-shot background startup cleanup for stale
     `.old` backups and superseded `~/.vigil/updates/` folders, and (when
     `check_on_launch` is enabled and `VIGIL_DISABLE_STARTUP_UPDATE_CHECK` is
     unset) a one-shot GitHub Releases update check 5 seconds after launch.
@@ -359,24 +360,33 @@ Requests share one [`ProbeRunner`](../src/server/probes.rs) across the public
 server, private listener, Windows compact window and 30 s background alert
 monitor:
 
-1. `ProbeRunner::run` calls `config::peek_settings_off_thread()`, reading the
-   settings file on the blocking pool so the runtime thread never waits on
-   disk. The read never writes: a missing or malformed file falls back to
-   defaults and logs each problem once.
-2. If a cached sweep with the same `(probes, timeout)` finished within the
-   last 15 seconds, `ProbeRunner::run_targets` returns it immediately; if
-   another sweep is already in flight, concurrent callers await its `Notify`
-   and share the single sweep (an RAII `InFlightGuard` guarantees waiters
-   always wake even if a leader request is cancelled). Saving changed probes
-   or timeouts in Settings calls `ProbeRunner::invalidate()` so the next
-   request probes immediately.
+1. `ProbeRunner::run` captures the runner's `generation` epoch before calling
+   `config::peek_settings_off_thread()`, reading the settings file on the
+   blocking pool so the runtime thread never waits on disk. The read never
+   writes: a missing or malformed file falls back to defaults and logs each
+   problem once.
+2. `ProbeRunner::run_targets_checked` discards the stale read and retries if a
+   save advanced `generation` while the read was in flight, keeping
+   `configured` in sync with `settings.json`. If a cached sweep with the same
+   `(probes, expected_status, timeout)` finished within the last 15 seconds, it
+   returns it immediately; if another sweep is already in flight, concurrent
+   callers await its `Notify` and share the single sweep (an RAII
+   `InFlightGuard` guarantees waiters always wake even if a leader request is
+   cancelled). After saving settings on disk, `Panel::change` reconciles
+   probes via `ProbeRunner::clear_empty()` (clearing cached results and waking
+   waiters when empty) or `ProbeRunner::reload_configured()` (invalidating the
+   cache and bumping `generation` so the next request probes immediately).
 3. Otherwise the leader runs [`probe_one`](../src/server/probes.rs) for every
    target concurrently via `futures_util::future::join_all`:
    - `tcp://host:port` (or `tcp://[ipv6]:port`): measures `TcpStream::connect`
      within `timeout` (`status_code: null`).
-   - `http://` / `https://`: sends `HEAD` (retrying with `GET` on `405`) via
-     the shared `reqwest::Client` (up to 10 redirects, body unread). For
-     reachable `https://` targets whose leaf certificate hasn't been checked
+   - `http://` / `https://`: sends `HEAD` (retrying with `GET` on `405` unless
+     `405` matches a configured `expected_status`) via
+     the shared `reqwest::Client` (up to 10 redirects, body unread). Evaluates
+     `ok` via `config::matches_expected_status` (`200..=399` by default, or the
+     configured exact codes, inclusive ranges or `1xx`–`5xx` classes), setting
+     `expected_status` and `error: Some("expected …")` on custom mismatches.
+     For reachable `https://` targets whose leaf certificate hasn't been checked
      in the last hour, performs one lightweight `rustls` handshake to parse
      `Validity.notAfter` from the leaf X.509 DER certificate and caches it per
      `(host, port)` for 1 hour (bounded to 128 entries).
@@ -390,10 +400,11 @@ lock so the Windows compact/HUD window (`WM_PROBES_REV`) updates its
 auto-hiding Degraded Service indicator dot live without extra polling. Before
 returning, `http::probes`
 passes the results to `AlertEngine::evaluate_probes_and_dispatch` so probe
-outages, recoveries and HTTPS TLS expiry breaches (`<= 14 d` Warning, `<= 3 d`
-Critical) enter `/events` and fire notifications (the compact window and the
-30 s background probe monitor do the same). `ok` means the final HTTP status
-is in `200..400` or the TCP dial succeeded.
+outages (including expected-status mismatches), recoveries and HTTPS TLS expiry
+breaches (`<= 14 d` Warning, `<= 3 d` Critical) enter `/events` and fire
+notifications (the compact window and the 30 s background probe monitor do the
+same). `ok` means the final HTTP status satisfied `expected_status` (or
+`200..=399` by default) or the TCP dial succeeded.
 
 ## A WebSocket session
 
@@ -579,9 +590,12 @@ whose dev server sends the token as a Bearer header.
      characters, no spaces, `"`, `,`, `;` or `\`), at most 10000 connections,
      an interval of 0.1–3600 s, a check timeout of 0.1–120 s, a known log
      level, valid utilisation and temperature threshold pairs, alert sustain/
-     cooldown/webhook rules, and at most 50 checks, each named and passing
+     cooldown/webhook/authorisation-header/per-rule settings, and at most 50
+     checks, each named and passing
      `config::is_probe_address` (`http://`, `https://` or `tcp://host:port`
-     in any letter case). A failure is a 400.
+     in any letter case), and any non-empty `expected_status` must be on an
+     HTTP/HTTPS probe and pass `config::parse_expected_status`. A failure is a
+     400.
    - It sends `Command::Apply { settings, address_set, port_set, reply }`
      over the command channel and awaits the `oneshot` reply.
      `address_set` and `port_set` are true when the change names
@@ -637,9 +651,14 @@ whose dev server sends the token as a Bearer header.
 4. **Save.** With the reply `Ok`, `config::save_settings` writes
    `settings.json.tmp` and renames it over `settings.json`, so a crash
    can't leave a half-written file. If that fails, the change is in use
-   but won't last past the next start, and a 500 says so. Otherwise it
-   logs `Settings saved` and returns the new settings and status (to the
-   web page as `200 {settings, status}`).
+   but won't last past the next start, and a 500 says so. Once the file is
+   atomically on disk, `Panel::change` reconciles `ProbeRunner` when
+   `probes` or `probe_timeout` changed — calling `clear_empty()` and
+   resolving active probe alerts when empty, or `reload_configured()` to
+   advance `generation`, clear the cache, and bump `revision_tx`
+   (`WM_PROBES_REV`) once non-empty checks are persisted — then logs
+   `Settings saved` and returns the new settings and status (to the web
+   page as `200 {settings, status}`).
 5. **The answer.** In the native window, the spawned task sends the
    result over a std channel and posts `WM_FINISHED`. The window clears
    the section's busy flag and shows the saved values and a note beside
@@ -649,14 +668,19 @@ whose dev server sends the token as a Bearer header.
 
 A move stops the old listener with the same `stop()` that shutdown
 uses, so open dashboards get Close 1001. When `probes` or `probe_timeout`
-changes, `adopt` invalidates `ProbeRunner`'s cache so the next `/probes`
-request probes immediately; when `api_token` changes to a new non-empty
-value, `adopt` swaps `PublicAuth` and bumps `auth_epoch` so already-open
-public WebSockets close with `1008`.
+changes, `adopt` clears `ProbeRunner` and resolves active probe incidents
+immediately if `probes` becomes empty, or invalidates the cache without
+firing `revision_tx` yet during `Apply`; after `save_settings` succeeds,
+`Panel::change` reconciles `ProbeRunner` (`clear_empty()` or
+`reload_configured()`) so concurrent `/probes` peeks and `WM_PROBES_REV`
+always observe the persisted file. On `Restart` (`adopt` after re-reading
+disk), `reload_configured()` fires right away. When `api_token` changes to
+a new non-empty value, `adopt` swaps `PublicAuth` and bumps `auth_epoch` so
+already-open public WebSockets close with `1008`.
 
 Start, Stop and Restart, from the tray menu or Settings
 (`Panel::server`), are `Command`s on the same channel. Restart is
-`stop`, then `adopt(config::read_settings())`, then `start`, so it also
+`stop`, then `adopt(config::read_settings(), true)`, then `start`, so it also
 picks up a hand edit of settings.json.
 
 ## Checking for and installing an update

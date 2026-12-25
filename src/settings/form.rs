@@ -8,9 +8,11 @@
 use serde_json::{Map, Value, json};
 
 use crate::config::{
-    MAX_ALERT_COOLDOWN_SECS, MAX_ALERT_SUSTAIN_SECS, MAX_API_TOKEN_LEN, MIN_ALERT_SUSTAIN_SECS,
-    Probe, Settings, TempThreshold, TempThresholds, UsageThreshold, UsageThresholds,
-    WEBHOOK_FORMATS, is_api_token_chars_valid, is_probe_address, is_web_address,
+    AlertRules, MAX_ALERT_COOLDOWN_SECS, MAX_ALERT_SUSTAIN_SECS, MAX_API_TOKEN_LEN,
+    MAX_WEBHOOK_AUTH_LEN, MIN_ALERT_SUSTAIN_SECS, Probe, Settings, TempThreshold, TempThresholds,
+    UsageThreshold, UsageThresholds, WEBHOOK_FORMATS, is_api_token_chars_valid, is_probe_address,
+    is_web_address, is_webhook_auth_valid, normalise_expected_status, parse_expected_status,
+    parse_tcp_target,
 };
 use crate::supervisor::Status;
 
@@ -121,7 +123,7 @@ pub struct Form {
     pub changes: Map<String, Value>,
     pub dirty: bool,
     /// What is wrong with it, or nothing.
-    pub problem: &'static str,
+    pub problem: String,
 }
 
 /// Optional public API token validation, matching ``Settings::validate``.
@@ -141,7 +143,7 @@ pub fn auth(token_text: &str, saved: &Settings) -> Form {
     Form {
         dirty: !changes.is_empty(),
         changes,
-        problem,
+        problem: problem.into(),
     }
 }
 
@@ -165,20 +167,30 @@ pub fn connections(limit_text: &str, interval_text: &str, saved: &Settings) -> F
         dirty: !changes.is_empty() || limit.is_none() || interval.is_none(),
         changes,
         problem: if valid {
-            ""
+            String::new()
         } else {
-            "The limit is 0 to 10000 and the interval 0.1 to 3600 seconds."
+            "The limit is 0 to 10000 and the interval 0.1 to 3600 seconds.".into()
         },
     }
 }
 
-/// ``rows`` are the checks as typed: a name and an address each.
-pub fn checks(rows: &[(String, String)], timeout_text: &str, saved: &Settings) -> Form {
+/// One service check row as currently typed in the Settings form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckRow {
+    pub name: String,
+    pub url: String,
+    pub expected_status: String,
+}
+
+/// ``rows`` are the checks as typed: a name, an address, and an optional
+/// expected HTTP status specification each.
+pub fn checks(rows: &[CheckRow], timeout_text: &str, saved: &Settings) -> Form {
     let probes: Vec<Probe> = rows
         .iter()
-        .map(|(name, url)| Probe {
-            name: name.trim().into(),
-            url: url.trim().into(),
+        .map(|row| Probe {
+            name: row.name.trim().into(),
+            url: row.url.trim().into(),
+            expected_status: normalise_expected_status(Some(&row.expected_status)),
         })
         .collect();
     let timeout = number(timeout_text);
@@ -192,13 +204,22 @@ pub fn checks(rows: &[(String, String)], timeout_text: &str, saved: &Settings) -
         changes.insert("probe_timeout".into(), json!(timeout));
     }
     let problem = if probes.iter().any(|probe| probe.name.is_empty()) {
-        "Every check needs a name."
+        "Every check needs a name.".into()
     } else if probes.iter().any(|probe| !is_probe_address(&probe.url)) {
-        "Every address must start with http://, https:// or tcp://host:port."
+        "Every address must start with http://, https:// or tcp://host:port.".into()
+    } else if let Some(err) = probes.iter().find_map(|probe| {
+        let expected = probe.expected_status.as_deref()?;
+        if parse_tcp_target(&probe.url).is_some() {
+            Some("Expected status codes only apply to http:// and https:// checks.".into())
+        } else {
+            parse_expected_status(expected).err()
+        }
+    }) {
+        err
     } else if !timeout.is_some_and(|timeout| (0.1..=120.0).contains(&timeout)) {
-        "The timeout must be between 0.1 and 120 seconds."
+        "The timeout must be between 0.1 and 120 seconds.".into()
     } else {
-        ""
+        String::new()
     };
     Form {
         dirty: !changes.is_empty() || timeout.is_none(),
@@ -279,7 +300,7 @@ pub fn thresholds(fields: &ThresholdFields, saved: &Settings) -> Form {
     Form {
         dirty,
         changes,
-        problem,
+        problem: problem.into(),
     }
 }
 
@@ -291,6 +312,8 @@ pub struct AlertFields {
     pub cooldown: String,
     pub webhook_url: String,
     pub webhook_format: String,
+    pub webhook_authorization: String,
+    pub rules: AlertRules,
 }
 
 pub fn alerts(fields: &AlertFields, saved: &Settings) -> Form {
@@ -298,12 +321,15 @@ pub fn alerts(fields: &AlertFields, saved: &Settings) -> Form {
     let cooldown = whole(&fields.cooldown);
     let url = fields.webhook_url.trim().to_string();
     let format = fields.webhook_format.trim().to_ascii_lowercase();
+    let auth = fields.webhook_authorization.trim_matches(' ').to_string();
 
     let sustain_ok =
         sustain.is_some_and(|s| (MIN_ALERT_SUSTAIN_SECS..=MAX_ALERT_SUSTAIN_SECS).contains(&s));
     let cooldown_ok = cooldown.is_some_and(|c| c <= MAX_ALERT_COOLDOWN_SECS);
     let url_ok = url.is_empty() || is_web_address(&url);
     let format_ok = WEBHOOK_FORMATS.contains(&format.as_str());
+    let auth_len_ok = auth.len() <= MAX_WEBHOOK_AUTH_LEN;
+    let auth_chars_ok = auth.is_empty() || is_webhook_auth_valid(&auth);
 
     let mut diff = Map::new();
     if fields.enabled != saved.alerts.enabled {
@@ -331,6 +357,37 @@ pub fn alerts(fields: &AlertFields, saved: &Settings) -> Form {
     if format != saved.alerts.webhook_format {
         diff.insert("webhook_format".into(), json!(format));
     }
+    if auth != saved.alerts.webhook_authorization {
+        diff.insert("webhook_authorization".into(), json!(auth));
+    }
+
+    let mut rules_diff = Map::new();
+    let r = fields.rules;
+    let sr = saved.alerts.rules;
+    for (key, next, prev) in [
+        ("cpu", r.cpu, sr.cpu),
+        ("cpu_temp", r.cpu_temp, sr.cpu_temp),
+        ("gpu", r.gpu, sr.gpu),
+        ("gpu_temp", r.gpu_temp, sr.gpu_temp),
+        ("memory", r.memory, sr.memory),
+        ("swap", r.swap, sr.swap),
+        ("disk", r.disk, sr.disk),
+        ("disk_temp", r.disk_temp, sr.disk_temp),
+        ("disk_growth", r.disk_growth, sr.disk_growth),
+        ("battery", r.battery, sr.battery),
+        ("pressure", r.pressure, sr.pressure),
+        ("net_errors", r.net_errors, sr.net_errors),
+        ("probe", r.probe, sr.probe),
+        ("probe_slow", r.probe_slow, sr.probe_slow),
+        ("probe_tls", r.probe_tls, sr.probe_tls),
+    ] {
+        if next != prev {
+            rules_diff.insert(key.into(), json!(next));
+        }
+    }
+    if !rules_diff.is_empty() {
+        diff.insert("rules".into(), Value::Object(rules_diff));
+    }
 
     let mut changes = Map::new();
     let dirty = !diff.is_empty() || sustain.is_none() || cooldown.is_none();
@@ -346,6 +403,10 @@ pub fn alerts(fields: &AlertFields, saved: &Settings) -> Form {
         "The webhook address must start with http:// or https://."
     } else if !format_ok {
         "The webhook format must be auto, generic, ntfy, discord or slack."
+    } else if !auth_len_ok {
+        "The webhook authorisation header can't be longer than 1024 characters."
+    } else if !auth_chars_ok {
+        "The webhook authorisation header must use printable ASCII characters without line breaks."
     } else {
         ""
     };
@@ -353,7 +414,7 @@ pub fn alerts(fields: &AlertFields, saved: &Settings) -> Form {
     Form {
         dirty,
         changes,
-        problem,
+        problem: problem.into(),
     }
 }
 
@@ -419,8 +480,8 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        CUSTOM, LOCAL, NETWORK, address, checks, connections, from_command_line, level_shown,
-        scope_of, server, shown, uptime,
+        CUSTOM, CheckRow, LOCAL, NETWORK, address, checks, connections, from_command_line,
+        level_shown, scope_of, server, shown, uptime,
     };
     use crate::config::Settings;
     use crate::supervisor::Status;
@@ -524,52 +585,108 @@ mod tests {
         assert!(connections("0", "3600", &saved).problem.is_empty());
     }
 
-    fn rows(saved: &Settings) -> Vec<(String, String)> {
+    fn saved_with_probes() -> Settings {
+        Settings {
+            probes: vec![
+                crate::config::Probe {
+                    name: "Example".into(),
+                    url: "https://example.com".into(),
+                    expected_status: None,
+                },
+                crate::config::Probe {
+                    name: "API".into(),
+                    url: "https://api.example.com".into(),
+                    expected_status: Some("200, 204".into()),
+                },
+            ],
+            ..Settings::default()
+        }
+    }
+
+    fn rows(saved: &Settings) -> Vec<CheckRow> {
         saved
             .probes
             .iter()
-            .map(|probe| (probe.name.clone(), probe.url.clone()))
+            .map(|probe| CheckRow {
+                name: probe.name.clone(),
+                url: probe.url.clone(),
+                expected_status: probe.expected_status.clone().unwrap_or_default(),
+            })
             .collect()
     }
 
     #[test]
     fn the_checks_are_trimmed_and_compared_with_what_is_saved() {
-        let saved = Settings::default();
+        let saved = saved_with_probes();
         let mut typed = rows(&saved);
         assert!(!checks(&typed, "5", &saved).dirty);
-        // Spaces around a name are not a change.
-        typed[0].0 = format!("  {} ", typed[0].0);
+        // Spaces around a name or expected status are not a change.
+        typed[0].name = format!("  {} ", typed[0].name);
+        typed[0].expected_status = "   ".into();
+        typed[1].expected_status = "  200, 204  ".into();
         assert!(!checks(&typed, "5", &saved).dirty);
 
-        typed.push((" Router ".into(), " http://192.168.1.1/ ".into()));
+        typed.push(CheckRow {
+            name: " Router ".into(),
+            url: " http://192.168.1.1/ ".into(),
+            expected_status: " 200-299, 401 ".into(),
+        });
         let form = checks(&typed, "2.5", &saved);
         assert!(form.dirty && form.problem.is_empty());
         let probes = form.changes["probes"].as_array().expect("a list");
         assert_eq!(
             probes.last(),
-            Some(&json!({"name": "Router", "url": "http://192.168.1.1/"}))
+            Some(&json!({
+                "name": "Router",
+                "url": "http://192.168.1.1/",
+                "expected_status": "200-299, 401"
+            }))
         );
         assert_eq!(form.changes["probe_timeout"], json!(2.5));
+
+        // Clearing an existing expected_status marks the form dirty and omits the key.
+        let mut cleared = rows(&saved);
+        cleared[1].expected_status.clear();
+        let form = checks(&cleared, "5", &saved);
+        assert!(form.dirty && form.problem.is_empty());
+        let probes = form.changes["probes"].as_array().expect("a list");
+        assert!(probes[1].get("expected_status").is_none());
     }
 
     #[test]
     fn what_is_wrong_with_the_checks_is_said_in_the_pages_words() {
-        let saved = Settings::default();
+        let saved = saved_with_probes();
         let mut typed = rows(&saved);
-        typed.push((String::new(), "https://".into()));
+        typed.push(CheckRow {
+            name: String::new(),
+            url: "https://".into(),
+            expected_status: String::new(),
+        });
         assert_eq!(
             checks(&typed, "5", &saved).problem,
             "Every check needs a name."
         );
-        typed.last_mut().expect("a row").0 = "Router".into();
-        typed.last_mut().expect("a row").1 = "192.168.1.1".into();
+        typed.last_mut().expect("a row").name = "Router".into();
+        typed.last_mut().expect("a row").url = "192.168.1.1".into();
         assert_eq!(
             checks(&typed, "5", &saved).problem,
             "Every address must start with http://, https:// or tcp://host:port."
         );
-        typed.last_mut().expect("a row").1 = "tcp://192.168.1.1:445".into();
+        typed.last_mut().expect("a row").url = "tcp://192.168.1.1:445".into();
         assert_eq!(checks(&typed, "5", &saved).problem, "");
-        typed.last_mut().expect("a row").1 = "HTTP://192.168.1.1".into();
+        typed.last_mut().expect("a row").expected_status = "200".into();
+        assert_eq!(
+            checks(&typed, "5", &saved).problem,
+            "Expected status codes only apply to http:// and https:// checks."
+        );
+        typed.last_mut().expect("a row").url = "HTTP://192.168.1.1".into();
+        assert_eq!(checks(&typed, "5", &saved).problem, "");
+        typed.last_mut().expect("a row").expected_status = "300-200".into();
+        assert_eq!(
+            checks(&typed, "5", &saved).problem,
+            "Expected status range start must not exceed its end (e.g. 200-299)."
+        );
+        typed.last_mut().expect("a row").expected_status = "200, 204, 2xx".into();
         assert_eq!(checks(&typed, "5", &saved).problem, "");
         for timeout in ["0", "121", "", "soon"] {
             assert_eq!(
@@ -655,12 +772,17 @@ mod tests {
             cooldown: "300".into(),
             webhook_url: String::new(),
             webhook_format: "auto".into(),
+            webhook_authorization: String::new(),
+            rules: crate::config::AlertRules::default(),
         };
         assert!(!alerts(&default_a, &saved).dirty);
 
         let mut edited_a = default_a;
         edited_a.sustain = "15".into();
         edited_a.webhook_url = " https://ntfy.sh/vigil ".into();
+        edited_a.webhook_authorization = "  Bearer tk_123  ".into();
+        edited_a.rules.swap = false;
+        edited_a.rules.probe_tls = false;
         let verdict = alerts(&edited_a, &saved);
         assert!(verdict.dirty && verdict.problem.is_empty());
         assert_eq!(verdict.changes["alerts"]["sustain_seconds"], json!(15));
@@ -668,6 +790,30 @@ mod tests {
             verdict.changes["alerts"]["webhook_url"],
             json!("https://ntfy.sh/vigil")
         );
+        assert_eq!(
+            verdict.changes["alerts"]["webhook_authorization"],
+            json!("Bearer tk_123")
+        );
+        assert_eq!(
+            verdict.changes["alerts"]["rules"],
+            json!({ "swap": false, "probe_tls": false })
+        );
+
+        edited_a.webhook_authorization = "Bearer bad\r\nheader".into();
+        let bad_chars_problem = alerts(&edited_a, &saved).problem;
+        let mut bad_chars_settings = saved.clone();
+        bad_chars_settings.alerts.webhook_authorization = edited_a.webhook_authorization.clone();
+        assert_eq!(
+            bad_chars_problem,
+            bad_chars_settings.validate().unwrap_err()
+        );
+
+        edited_a.webhook_authorization = "x".repeat(1025);
+        let overlong_problem = alerts(&edited_a, &saved).problem;
+        let mut overlong_settings = saved.clone();
+        overlong_settings.alerts.webhook_authorization = edited_a.webhook_authorization.clone();
+        assert_eq!(overlong_problem, overlong_settings.validate().unwrap_err());
+        edited_a.webhook_authorization = String::new();
 
         edited_a.webhook_url = "ftp://bad".into();
         assert!(alerts(&edited_a, &saved).problem.contains("http://"));

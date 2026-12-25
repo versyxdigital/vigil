@@ -86,6 +86,7 @@ describe("diagnostics export builders", () => {
           status: "online",
           latency: 28,
           statusCode: 200,
+          expectedStatus: null,
           error: null,
           checkedAt: 1000,
           tlsExpiryDays: 42,
@@ -93,11 +94,51 @@ describe("diagnostics export builders", () => {
           historyMs: [28],
         },
         {
+          name: "Health",
+          url: "https://health.example",
+          status: "offline",
+          latency: 35,
+          statusCode: 302,
+          expectedStatus: "200",
+          error: "expected 200",
+          checkedAt: 1000,
+          tlsExpiryDays: null,
+          uptimePercent: 90.0,
+          historyMs: [null],
+        },
+        {
+          name: "Loop",
+          url: "https://loop.example",
+          status: "offline",
+          latency: 90,
+          statusCode: 302,
+          expectedStatus: "302",
+          error: "too many redirects",
+          checkedAt: 1000,
+          tlsExpiryDays: null,
+          uptimePercent: 0.0,
+          historyMs: [null],
+        },
+        {
+          name: "Timeout",
+          url: "https://slow.example",
+          status: "offline",
+          latency: null,
+          statusCode: null,
+          expectedStatus: "200",
+          error: "operation timed out",
+          checkedAt: 1000,
+          tlsExpiryDays: null,
+          uptimePercent: 0.0,
+          historyMs: [null],
+        },
+        {
           name: "DB",
           url: "tcp://127.0.0.1:5432",
           status: "offline",
           latency: null,
           statusCode: null,
+          expectedStatus: null,
           error: "connection refused",
           checkedAt: 1000,
           tlsExpiryDays: null,
@@ -132,6 +173,9 @@ describe("diagnostics export builders", () => {
     expect(md).toContain("39 °C");
     expect(md).not.toContain("/dev/loop0");
     expect(md).toContain("**API** — OK (28 ms) · TLS 42d · 99.8% uptime");
+    expect(md).toContain("**Health** — DOWN (HTTP 302, expected 200) · 90.0% uptime");
+    expect(md).toContain("**Loop** — DOWN (too many redirects) · 0.0% uptime");
+    expect(md).toContain("**Timeout** — DOWN (operation timed out) · 0.0% uptime");
     expect(md).toContain("**DB** — DOWN (connection refused)");
     expect(md).toContain("[ACTIVE] CPU usage at 86%");
     expect(md).toContain("**rustc** — 10.0% CPU · 1200 MiB");
@@ -149,6 +193,7 @@ describe("diagnostics export builders", () => {
           status: "online",
           latency: 20,
           statusCode: 200,
+          expectedStatus: "200, 204",
           error: null,
           checkedAt: 1000,
           tlsExpiryDays: 30,
@@ -163,8 +208,11 @@ describe("diagnostics export builders", () => {
       "/dev/nvme0n1p2",
     ]);
     expect((json.gpus as Array<{ name: string }>)[0].name).toBe("NVIDIA RTX 4080");
-    expect((json.probes as Array<{ url: string }>)[0].url).toBe(
+    expect((json.probes as Array<{ url: string; expected_status?: string }>)[0].url).toBe(
       "https://api.example:8443/health",
     );
+    expect(
+      (json.probes as Array<{ url: string; expected_status?: string }>)[0].expected_status,
+    ).toBe("200, 204");
   });
 });

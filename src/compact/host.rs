@@ -666,8 +666,6 @@ pub fn show(feed: &Feed) -> Result<(), String> {
     };
     let open = raise(feed, look, place)?;
     open.check_services();
-    // SAFETY: a plain call on this thread's own window.
-    unsafe { SetTimer(open.shell.hwnd, SERVICES_TIMER, SERVICES_EVERY_MS, None) };
     Ok(())
 }
 
@@ -1566,10 +1564,20 @@ fn shut() -> Option<WindowPlace> {
 }
 
 /// Has the services checked again now, if the window is open: the list of
-/// them was changed in Settings.
+/// them was changed in Settings. When all checks were removed, syncs directly
+/// from the empty cache and disarms ``SERVICES_TIMER`` without a redundant
+/// off-thread settings read.
 pub fn services_changed() {
     if let Some(open) = open() {
-        open.check_services();
+        if open.feed.probes.has_configured() {
+            open.check_services();
+        } else {
+            // SAFETY: plain timer control on this thread's own live window.
+            unsafe { KillTimer(open.shell.hwnd, SERVICES_TIMER) };
+            let cached = open.feed.probes.cached_if_present().unwrap_or_default();
+            view::show_services(&open.ui, &cached);
+            open.maybe_auto_fit(false);
+        }
     }
 }
 
@@ -2483,7 +2491,12 @@ impl Open {
             if let Some(cached) = self.feed.probes.cached_if_present() {
                 view::show_services(&self.ui, &cached);
             }
-            self.check_services();
+            if self.feed.probes.has_configured() {
+                self.check_services();
+            } else {
+                // SAFETY: plain timer control on this thread's own live window.
+                unsafe { KillTimer(self.shell.hwnd, SERVICES_TIMER) };
+            }
             self.maybe_auto_fit(true);
             // Flush Slint change trackers immediately so ``scroll-max`` and
             // clamped ``scroll-y`` reflect the restored compact size before
@@ -3779,7 +3792,11 @@ unsafe extern "system" fn window_proc(
                         if let Some(cached) = open.feed.probes.cached_if_present() {
                             view::show_services(&open.ui, &cached);
                         }
-                        open.check_services();
+                        if open.feed.probes.has_configured() {
+                            open.check_services();
+                        } else {
+                            KillTimer(hwnd, SERVICES_TIMER);
+                        }
                         open.maybe_auto_fit(false);
                     }
                 } else if open.shell.minimized() {
@@ -3804,6 +3821,9 @@ unsafe extern "system" fn window_proc(
             }
             WM_TIMER => {
                 match wparam {
+                    SERVICES_TIMER if !open.feed.probes.has_configured() => {
+                        KillTimer(hwnd, SERVICES_TIMER);
+                    }
                     SERVICES_TIMER
                         if !open.shell.minimized()
                             && (!open.ui.get_hud()
@@ -3835,12 +3855,27 @@ unsafe extern "system" fn window_proc(
             WM_SERVICES => {
                 open.checking.set(false);
                 open.ui.set_services_checking(false);
+                let mut latest_empty = None;
                 while let Ok(found) = open.checked.try_recv() {
+                    latest_empty = Some(found.is_empty());
                     view::show_services(&open.ui, &found);
+                }
+                // Keep the 30 s timer armed only while checks are configured
+                // so fresh installs with no probes do zero background polling.
+                if let Some(empty) = latest_empty {
+                    if empty && !open.feed.probes.has_configured() {
+                        KillTimer(hwnd, SERVICES_TIMER);
+                    } else {
+                        SetTimer(hwnd, SERVICES_TIMER, SERVICES_EVERY_MS, None);
+                    }
                 }
                 open.maybe_auto_fit(false);
                 if open.manual_recheck.replace(false) {
-                    open.show_toast("Services updated", false);
+                    if latest_empty == Some(true) {
+                        open.show_toast("No service checks configured", false);
+                    } else {
+                        open.show_toast("Services updated", false);
+                    }
                 }
                 0
             }
@@ -3867,10 +3902,25 @@ unsafe extern "system" fn window_proc(
                 0
             }
             WM_PROBES_REV => {
-                if !open.shell.minimized()
-                    && let Some(cached) = open.feed.probes.cached_if_present()
-                {
-                    view::show_services(&open.ui, &cached);
+                if !open.feed.probes.has_configured() {
+                    KillTimer(hwnd, SERVICES_TIMER);
+                }
+                if !open.shell.minimized() {
+                    match open.feed.probes.cached_if_present() {
+                        Some(cached) => {
+                            if cached.is_empty() && !open.feed.probes.has_configured() {
+                                KillTimer(hwnd, SERVICES_TIMER);
+                            } else {
+                                SetTimer(hwnd, SERVICES_TIMER, SERVICES_EVERY_MS, None);
+                            }
+                            view::show_services(&open.ui, &cached);
+                            open.maybe_auto_fit(false);
+                        }
+                        None if open.feed.probes.has_configured() => {
+                            open.check_services();
+                        }
+                        None => {}
+                    }
                 }
                 0
             }
@@ -5333,6 +5383,97 @@ mod tests {
         clear_recent_flyout_dismiss();
         assert!(!recently_dismissed_by_blur(Duration::from_secs(5)));
 
+        let _ = stop.send(());
+        collector.join().expect("the runtime's thread ends");
+    }
+
+    #[test]
+    fn empty_services_toast_and_probes_rev_clearing_work_live() {
+        use super::{WM_PROBES_REV, WM_SERVICES};
+        use crate::server::probes::ProbeResult;
+        use slint::Model;
+        use std::time::Duration;
+
+        let (handle_tx, handle_rx) = std_mpsc::channel();
+        let (stop, stopped) = oneshot::channel::<()>();
+        let collector = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .expect("a runtime");
+            handle_tx
+                .send(runtime.handle().clone())
+                .expect("a listener");
+            runtime.block_on(async {
+                let _ = stopped.await;
+            });
+        });
+        let runtime = handle_rx.recv().expect("the runtime's handle");
+        let (_readings_tx, readings) = watch::channel(Arc::new(snapshot(0)));
+        let (_status_tx, status) = watch::channel(crate::supervisor::Status::default());
+        let probes = Arc::new(ProbeRunner::new(
+            crate::server::probes_client().expect("probes client"),
+        ));
+        let feed = Feed {
+            readings,
+            history: Arc::new(crate::history::HistoryStore::default()),
+            alerts: Arc::new(crate::alerts::AlertEngine::new(
+                Default::default(),
+                Default::default(),
+                Default::default(),
+            )),
+            probes: probes.clone(),
+            updater: crate::updater::UpdateManager::for_tests(),
+            demand: Arc::new(crate::sampler::SamplerDemand::default()),
+            status,
+            active_ws: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            stats: Arc::new(crate::sampler::SamplerStats::default()),
+            runtime,
+        };
+
+        let live = raise(&feed, WindowLook::default(), None).expect("compact window opens");
+        let hwnd = live.shell.hwnd;
+
+        // Manual recheck returning an empty list shows the turnkey empty toast.
+        live.manual_recheck.set(true);
+        live.report.send(Vec::new()).unwrap();
+        // SAFETY: synthetic WM_SERVICES on this thread's live window.
+        unsafe { SendMessageW(hwnd, WM_SERVICES, 0, 0) };
+        assert_eq!(live.ui.get_services().row_count(), 0);
+        assert_eq!(
+            live.ui.get_toast_text().as_str(),
+            "No service checks configured"
+        );
+
+        // Populating a check via WM_SERVICES updates rows and shows "Services updated".
+        live.manual_recheck.set(true);
+        live.report
+            .send(vec![ProbeResult {
+                name: "API".into(),
+                url: "https://api.example.com".into(),
+                ok: true,
+                status_code: Some(200),
+                expected_status: None,
+                latency_ms: 42,
+                error: None,
+                tls_expiry_days: None,
+                uptime_percent: Some(100.0),
+                history_ms: vec![Some(42)],
+            }])
+            .unwrap();
+        // SAFETY: synthetic WM_SERVICES on this thread's live window.
+        unsafe { SendMessageW(hwnd, WM_SERVICES, 0, 0) };
+        assert_eq!(live.ui.get_services().row_count(), 1);
+        assert_eq!(live.ui.get_toast_text().as_str(), "Services updated");
+
+        // Clearing probes via ProbeRunner::clear_empty + WM_PROBES_REV clears the UI.
+        probes.clear_empty(Duration::from_secs(5));
+        // SAFETY: synthetic WM_PROBES_REV on this thread's live window.
+        unsafe { SendMessageW(hwnd, WM_PROBES_REV, 0, 0) };
+        assert_eq!(live.ui.get_services().row_count(), 0);
+
+        drop(live);
+        assert!(shut().is_some());
         let _ = stop.send(());
         collector.join().expect("the runtime's thread ends");
     }

@@ -74,16 +74,18 @@ What Vigil watches:
   when unset (`GET /healthz` stays unauthenticated).
 - **One-click diagnostics & CSV export**: copy a privacy-safe Markdown summary
   (or download JSON from the web dashboard navbar; copy Markdown from
-  Settings → About on Windows) that omits tokens and webhook URLs, and export
-  the buffered live chart history straight to CSV in the browser.
+  Settings → About on Windows) that omits tokens, webhook URLs and
+  authorisation headers, and export the buffered live chart history straight
+  to CSV in the browser.
 - **Sustained alerts & incident timeline**: tracks sustained threshold breaches
   (utilisation, temperatures, swap pressure, low battery, Linux PSI stalls,
   network error/drop bursts, fast-filling disks, slow service probes, service
-  outages and HTTPS TLS expiry) with recovery hysteresis, cooldowns,
-  maintenance mute/snooze (15 m to 24 h from tray, Settings or `/control`),
-  Windows wake-from-sleep spike suppression, top-3 processes captured at onset
-  (`GET /events`), native Windows tray notifications and badge status, plus
-  optional async webhooks (ntfy, Discord, Slack, or generic JSON POST).
+  outages and HTTPS TLS expiry) with per-rule enable/disable toggles, recovery
+  hysteresis, cooldowns, maintenance mute/snooze (15 m to 24 h from tray,
+  Settings or `/control`), Windows wake-from-sleep spike suppression, top-3
+  processes captured at onset (`GET /events`), native Windows tray
+  notifications and badge status, plus optional async webhooks (ntfy, Discord,
+  Slack, or generic JSON POST) with an optional redacted `Authorization` header.
 - **Top 10 processes**, grouped by name (with instance counts), sortable by
   CPU, GPU (on Windows) or memory. Memory is PSS when Vigil can read it
   (Linux, as root), else RSS or the working set, and the payload says which.
@@ -497,14 +499,18 @@ browser never sees any of it, on this computer or another):
   Scrolling up, or turning **Follow** off, holds it still; back at the
   end it follows again. While `RUST_LOG` is set, the level can't be
   changed here.
-- **Checks**: the service checks (a name and an `http://`, `https://` or
-  `tcp://host:port` target each, up to 50) and how long each may take.
+- **Checks**: the service checks (a name, an `http://`, `https://` or
+  `tcp://host:port` target, and an optional expected HTTP status specification
+  such as `200`, `200, 204`, `200-299` or `2xx` for HTTP/HTTPS checks, up to
+  50) and how long each may take.
 - **Alerts**: utilisation (%) and temperature (°C) warning/critical thresholds
   (with a **Defaults** shortcut), sustained-alert enable and desktop alert
-  switches, **Maintenance mute** quick-snooze buttons (30 m / 2 h / 8 h and
-  **Resume alerts**), sustain window and cooldown seconds, optional webhook URL
-  and format (`AUTO`, `JSON`, `NTFY`, `DISCORD`, `SLACK`), and a **Send test**
-  button.
+  switches, **Maintenance mute** quick-snooze buttons (30 m / 2 h and
+  **Resume alerts**), sustain window and cooldown seconds, optional webhook
+  URL, format (`AUTO`, `JSON`, `NTFY`, `DISCORD`, `SLACK`), masked **Webhook
+  Authorization** header (with Show/Hide reveal), collapsible per-rule **Alert
+  rules** toggles (all 15 rules, with an **All on** shortcut), and a **Send
+  test** button.
 - **About**: the version, a link to the source, how long Vigil has been
   running, Vigil's own footprint, where the settings and log files are
   (with a button that opens the settings file), **Quit Vigil** (which asks
@@ -663,27 +669,33 @@ If you set `RUST_LOG`, update any `vigil_collector` targets to `vigil`.
 | `ws_push_interval` | `1.0` | Seconds between readings, and between WebSocket frames |
 | `usage_thresholds` | CPU, memory and disk 80% / 95%, GPU 85% / 95% | `warning` and `critical` utilisation percentages for `cpu`, `gpu`, `memory` and `disk`. The disk thresholds apply to every partition |
 | `temp_thresholds` | CPU 75/90 °C, GPU 80/92 °C, drive 55/65 °C | `warning` and `critical` temperature thresholds in °C for `cpu`, `gpu` and `disk` (applied to temperature badge colours across the web dashboard, compact window and HUD strip, as well as sustained temperature alerts) |
-| `alerts` | enabled, desktop on, sustain 10 s, cooldown 300 s, no webhook | Sustained-breach alerting: `enabled`, `desktop_notifications` (Windows tray balloons), `sustain_seconds` (`1..=3600`), `cooldown_seconds` (`0..=86400`), optional `webhook_url` (`http://` / `https://`), and `webhook_format` (`auto`, `generic`, `ntfy`, `discord`, `slack`) |
-| `probes` | `[ ... ]` | List of `{name, url}` entries checked by `/probes`. Targets accept `http://`, `https://` or `tcp://host:port` (including `tcp://[ipv6]:port`). The defaults check `https://edcs.app` and `https://api.edcs.app` |
-| `probe_timeout` | `5.0` | Timeout for each request or TCP dial a check sends, seconds. An HTTP check whose `HEAD` is answered with 405 sends a `GET` with its own timeout, so it can take up to twice this |
+| `alerts` | enabled, desktop on, sustain 10 s, cooldown 300 s, no webhook, all 15 rules on | Sustained-breach alerting: `enabled`, `desktop_notifications` (Windows tray balloons), `sustain_seconds` (`1..=3600`), `cooldown_seconds` (`0..=86400`), optional `webhook_url` (`http://` / `https://`), `webhook_format` (`auto`, `generic`, `ntfy`, `discord`, `slack`), optional `webhook_authorization` (HTTP `Authorization` header value, up to 1024 printable ASCII chars, redacted from logs/diagnostics), and optional per-rule `rules` booleans (`cpu`, `cpu_temp`, `gpu`, `gpu_temp`, `memory`, `swap`, `disk`, `disk_temp`, `disk_growth`, `battery`, `pressure`, `net_errors`, `probe`, `probe_slow`, `probe_tls`, all `true` by default) |
+| `probes` | `[]` | List of `{name, url, expected_status?}` entries checked by `/probes`. Targets accept `http://`, `https://` or `tcp://host:port` (including `tcp://[ipv6]:port`). Optional `expected_status` on HTTP/HTTPS checks accepts comma-separated 3-digit codes (`100`–`599`), inclusive ranges (`200-299`) or status classes (`1xx`–`5xx`, up to 16 items; defaults to `200..=399` when omitted). Empty by default on fresh installs (zero background polling until checks are added); existing `settings.json` entries are preserved |
+| `probe_timeout` | `5.0` | Timeout for each request or TCP dial a check sends, seconds. An HTTP check whose `HEAD` is answered with 405 sends a `GET` with its own timeout (unless `405` matches `expected_status`), so it can take up to twice this |
 | `api_token` | `""` | Optional read-only token protecting public API and WebSocket endpoints (`/system`, `/network`, `/history`, `/events`, `/probes`, `/metrics`, `/worker`, `/connect`). Cookie-safe printable ASCII up to 256 characters (no spaces, `"`, `,`, `;` or `\`). Empty disables public auth |
 | `logging_enabled` | `true` | Logging on or off: the console, the log file and the log in Settings |
 | `log_level` | `"INFO"` | `DEBUG` / `INFO` / `WARNING` / `ERROR`, in any case (`WARN` works too). Anything else means `INFO` |
 
 Settings checks what you enter: a port from 1 to 65535, a connection
 limit up to 10,000, an interval of 0.1 to 3600 seconds, a check timeout
-of 0.1 to 120 seconds, up to 50 checks (each with a name and an
-`http://`, `https://` or `tcp://host:port` target, in any letter case),
+of 0.1 to 120 seconds, up to 50 checks (each with a name, an
+`http://`, `https://` or `tcp://host:port` target in any letter case,
+and an optional `expected_status` for HTTP/HTTPS targets using up to 16
+comma-separated codes `100`–`599`, inclusive ranges like `200-299`, or
+classes `1xx`–`5xx`),
 an optional cookie-safe printable-ASCII `api_token` (up to 256 characters, no
 spaces, `"`, `,`, `;` or `\`), valid utilisation (`0 < warning < critical <= 100`) and temperature
 (`0 < warning < critical <= 150`) threshold pairs, a sustain window of
 1 to 3600 seconds, a cooldown of 0 to 86,400 seconds, an optional
-`http://` or `https://` webhook URL, and a known webhook format. A file
+`http://` or `https://` webhook URL, a known webhook format, an optional
+printable-ASCII `webhook_authorization` header (up to 1024 characters without
+line breaks), and optional `alerts.rules` booleans. A file
 edited by hand isn't checked like that: Vigil keeps the interval between
 0.1 seconds and a day, the check timeout between 0.1 and 120 seconds,
 clamps alert sustain/cooldown bounds, normalises an unknown webhook
-format to `"auto"`, and defaults any invalid utilisation or temperature
-threshold pair.
+format to `"auto"`, clears an invalid `webhook_authorization` without logging
+the value, defaults any omitted alert rule to `true`, and defaults any invalid
+utilisation or temperature threshold pair.
 A save from Settings
 checks the whole file with the change laid over it, so while the file
 holds a value Settings wouldn't accept, every save there is refused with
@@ -711,7 +723,8 @@ Example:
     "disk": { "warning": 85, "critical": 95 }
   },
   "probes": [
-    { "name": "my site", "url": "https://example.com" }
+    { "name": "my site", "url": "https://example.com" },
+    { "name": "api health", "url": "https://api.example.com/health", "expected_status": "200, 204" }
   ]
 }
 ```
@@ -949,7 +962,8 @@ single-flight runner (`ProbeRunner`) with a 15-second TTL cache, so
 concurrent browsers, the compact window and the background alert monitor
 share one sweep rather than multiplying outbound traffic (saving checks in
 Settings invalidates the cache immediately). HTTP/HTTPS targets send `HEAD`
-(falling back to `GET` on `405`, following up to 10 redirects without
+(falling back to `GET` on `405` unless `405` matches `expected_status`,
+following up to 10 redirects without
 reading the body) and inspect the leaf TLS certificate expiry at most once
 per hour per host (`tls_expiry_days`, raising Warning alerts at `<= 14` days
 and Critical at `<= 3` days). `tcp://host:port` targets measure a raw TCP
@@ -959,10 +973,11 @@ connect handshake. Returns `{ "probes": [<entry>, ...] }` where each entry is:
 |---|---|---|
 | `name` | string | Probe label |
 | `url` | string | Probed URL or `tcp://host:port` target |
-| `ok` | boolean | `true` if the HTTP check returned 2xx/3xx or the TCP connect succeeded within the timeout |
+| `ok` | boolean | `true` if the HTTP check matched `expected_status` (or `200..=399` by default) or the TCP connect succeeded within the timeout |
 | `status_code` | number / null | HTTP status of the final response (`null` for TCP checks or transport failure) |
+| `expected_status` | string | Configured custom expected HTTP status specification (for example `"200"`, `"200, 204"`, `"200-299, 401"`, `"2xx"`); omitted when using the default `2xx`/`3xx` rule |
 | `latency_ms` | number | Time for the whole check in milliseconds, including redirects and any `GET` retry |
-| `error` | string / null | Error message on failure |
+| `error` | string / null | Error message on failure (for example `"expected 200"` on a custom status mismatch) |
 | `tls_expiry_days` | number | Days until the HTTPS leaf certificate expires (negative when expired; omitted for HTTP/TCP checks or when unavailable) |
 | `uptime_percent` | number | Rolling uptime percentage across up to the last 60 probe outcomes (omitted until recorded) |
 | `history_ms[]` | array | Up to the last 30 latency samples in ms, newest last (`null` for failed checks; omitted if empty) |

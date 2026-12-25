@@ -4,7 +4,7 @@
  * well is listed under it, and a press on the line lists them all.
  */
 import { computed, ref } from "vue";
-import { serviceLabel, useProbes } from "@/composables/useProbes";
+import { serviceLabel, useProbes, type ServiceState } from "@/composables/useProbes";
 
 const STORAGE_KEY = "vigil:compact-services-open";
 
@@ -38,6 +38,29 @@ function isWebUrl(url: string): boolean {
 
 function isTcpUrl(url: string): boolean {
   return /^tcp:\/\//i.test(url);
+}
+
+function codeBadgeTitle(svc: ServiceState): string | undefined {
+  if (svc.statusCode == null) return undefined;
+  if (svc.status === "offline") {
+    const expected = svc.expectedStatus?.trim() || null;
+    const err = svc.error?.trim() || null;
+    if (err && (!expected || err !== `expected ${expected}`)) {
+      return `HTTP ${svc.statusCode} (${err})`;
+    }
+    if (expected) {
+      return `HTTP ${svc.statusCode} (expected ${expected})`;
+    }
+    return `HTTP ${svc.statusCode}`;
+  }
+  if (svc.expectedStatus) {
+    return `HTTP ${svc.statusCode} (matches expected ${svc.expectedStatus})`;
+  }
+  return `HTTP ${svc.statusCode}`;
+}
+
+function offlineDetail(svc: ServiceState): string {
+  return svc.error || (svc.statusCode != null ? `HTTP ${svc.statusCode}` : "no response");
 }
 </script>
 
@@ -73,10 +96,16 @@ function isTcpUrl(url: string): boolean {
           >{{ svc.name }}</a
         >
         <span v-else class="name is-plain" :title="svc.url">{{ svc.name }}</span>
-        <span v-if="svc.statusCode != null" class="code">{{ svc.statusCode }}</span>
+        <span
+          v-if="svc.statusCode != null"
+          class="code"
+          :class="{ 'is-mismatch': svc.status === 'offline' }"
+          :title="codeBadgeTitle(svc)"
+          >{{ svc.statusCode }}</span
+        >
         <span v-else-if="isTcpUrl(svc.url)" class="code">TCP</span>
-        <span v-if="svc.status === 'offline'" class="latency error" :title="svc.error ?? 'no response'">
-          {{ svc.error ?? "no response" }}
+        <span v-if="svc.status === 'offline'" class="latency error" :title="offlineDetail(svc)">
+          {{ offlineDetail(svc) }}
         </span>
         <span v-else-if="svc.status === 'pending'" class="latency">–</span>
         <span v-else class="latency">{{ svc.latency }}<span class="unit">ms</span></span>
@@ -185,6 +214,11 @@ function isTcpUrl(url: string): boolean {
   font-size: 9.5px;
   color: var(--c-muted);
   background: var(--c-track);
+}
+.code.is-mismatch {
+  color: var(--c-crit);
+  background: color-mix(in srgb, var(--c-crit) 14%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--c-crit) 35%, transparent);
 }
 .latency { color: var(--c-text); }
 .latency.error {

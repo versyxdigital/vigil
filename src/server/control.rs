@@ -64,7 +64,6 @@ use tokio::sync::{oneshot, watch};
 
 use super::auth;
 use super::http::json_response;
-#[cfg(any(windows, test))]
 use super::probes::ProbeRunner;
 use crate::alerts::{AlertEngine, AlertTestError, TestAlertRequest};
 use crate::config;
@@ -91,7 +90,6 @@ pub struct Panel {
     pub sampler_json: Arc<CachedJson>,
     pub stats: Arc<SamplerStats>,
     pub alerts: Arc<AlertEngine>,
-    #[cfg(any(windows, test))]
     pub probes: Arc<ProbeRunner>,
     pub updater: Arc<UpdateManager>,
     pub started: Instant,
@@ -177,11 +175,32 @@ impl Panel {
     /// address means something, and a port that is taken shows at the
     /// next start.
     pub async fn change(&self, changes: &serde_json::Value) -> Result<Changed, Refusal> {
-        let new = config::read_settings()
+        self.change_with(changes, config::read_settings, |settings| async move {
+            config::save_settings(&settings)
+        })
+        .await
+    }
+
+    async fn change_with<R, S, Fut>(
+        &self,
+        changes: &serde_json::Value,
+        read: R,
+        save: S,
+    ) -> Result<Changed, Refusal>
+    where
+        R: FnOnce() -> config::Settings,
+        S: FnOnce(config::Settings) -> Fut,
+        Fut: std::future::Future<Output = std::io::Result<()>>,
+    {
+        let previous = read();
+        let new = previous
+            .clone()
             .merged(changes)
             .map_err(|e| Refusal::new(StatusCode::BAD_REQUEST, e))?;
         new.validate()
             .map_err(|e| Refusal::new(StatusCode::BAD_REQUEST, e))?;
+        let probes_changed = previous.probes != new.probes
+            || (previous.probe_timeout - new.probe_timeout).abs() > f64::EPSILON;
         self.ask(|reply| Command::Apply {
             settings: Box::new(new.clone()),
             address_set: changes.get("address").is_some(),
@@ -190,13 +209,26 @@ impl Panel {
         })
         .await
         .map_err(|e| Refusal::new(StatusCode::CONFLICT, e))?;
-        if let Err(e) = config::save_settings(&new) {
+        if let Err(e) = save(new.clone()).await {
             let message = format!(
                 "The change is in use, but the settings file couldn't be written, \
                  so it won't last past the next start: {e}."
             );
             tracing::error!("{message}");
             return Err(Refusal::new(StatusCode::INTERNAL_SERVER_ERROR, message));
+        }
+        // Reconcile ``ProbeRunner`` once ``settings.json`` is atomically in
+        // place on disk so concurrent ``/probes`` peeks or ``WM_PROBES_REV``
+        // wakeups cannot read stale pre-save probe targets or revert
+        // ``configured``.
+        if probes_changed {
+            if new.probes.is_empty() {
+                self.probes
+                    .clear_empty(super::probes::probe_timeout(new.probe_timeout));
+                self.alerts.evaluate_probes_and_dispatch(&[]);
+            } else {
+                self.probes.reload_configured();
+            }
         }
         tracing::info!("Settings saved");
         Ok(Changed {
@@ -1274,5 +1306,153 @@ mod tests {
 
         stop.notify_one();
         task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn panel_change_reconciles_probes_only_after_settings_are_saved() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::sync::oneshot;
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let active_ws = Arc::new(AtomicUsize::new(0));
+        let initial = config::Settings::default();
+        let mut supervisor = crate::supervisor::Supervisor::new(
+            initial.clone(),
+            None,
+            None,
+            false,
+            active_ws.clone(),
+        );
+        let probes = supervisor.probes();
+        let alerts = supervisor.sampler_alerts();
+        let (commands, mut requests) = mpsc::unbounded_channel();
+        let panel = Panel {
+            commands,
+            status: supervisor.status(),
+            active_ws,
+            max_ws: supervisor.max_ws(),
+            sampler_json: supervisor.sampler_json(),
+            stats: supervisor.sampler_stats(),
+            alerts: alerts.clone(),
+            probes: probes.clone(),
+            updater: UpdateManager::for_tests(),
+            started: Instant::now(),
+        };
+        let sup_task = tokio::spawn(async move {
+            let _ = supervisor
+                .run(&mut requests, std::future::pending::<()>())
+                .await;
+        });
+
+        let mut rev_rx = probes.subscribe_revision();
+        assert!(!probes.has_configured());
+
+        // 1. Adding probes ([] -> [API]): ``revision_tx`` must not fire during
+        // ``Command::Apply`` before ``save`` completes, and even if a racing
+        // pre-save peek flipped ``configured`` to false and cached ``[]`` in
+        // that window, post-save reconciliation restores configured, clears
+        // the stale cache, and bumps ``revision_tx`` once saved.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let api_url = format!("http://127.0.0.1:{port}/health");
+        let add_patch = serde_json::json!({
+            "probes": [{ "name": "API", "url": api_url }]
+        });
+        let saw_no_premature_rev = Arc::new(AtomicBool::new(false));
+        let saw_clone = saw_no_premature_rev.clone();
+        let probes_in_save = probes.clone();
+        let rev_before_add = *rev_rx.borrow();
+        let added = panel
+            .change_with(
+                &add_patch,
+                || initial.clone(),
+                move |_saved| async move {
+                    saw_clone.store(
+                        *probes_in_save.subscribe_revision().borrow() == rev_before_add,
+                        Ordering::Release,
+                    );
+                    // Simulate a racing pre-save ``/probes`` reading old ``[]``.
+                    probes_in_save.clear_empty(Duration::from_secs(5));
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+        assert!(saw_no_premature_rev.load(Ordering::Acquire));
+        assert!(probes.has_configured());
+        assert_eq!(probes.cached_if_present(), None);
+        assert!(rev_rx.has_changed().unwrap());
+        let _ = rev_rx.borrow_and_update();
+
+        // 2. Removing all probes ([API] -> []): even if a concurrent pre-save
+        // ``/probes`` sweep starts against old ``[API]`` right between
+        // ``Command::Apply`` and ``save`` completing, post-save ``clear_empty``
+        // advances ``generation`` so the in-flight sweep discards its stale
+        // result and cannot repopulate cache, history, or probe alerts.
+        let (accepted_tx, accepted_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let mut accepted_tx = Some(accepted_tx);
+            let mut release_rx = Some(release_rx);
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 256];
+                let _ = sock.read(&mut buf).await;
+                if let Some(tx) = accepted_tx.take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = release_rx.take() {
+                    let _ = rx.await;
+                }
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+            }
+        });
+
+        let saved_with_api = added.settings.clone();
+        let stale_targets = saved_with_api.probes.clone();
+        let probes_for_race = probes.clone();
+        let race_handle = Arc::new(std::sync::Mutex::new(None));
+        let race_slot = race_handle.clone();
+        let remove_patch = serde_json::json!({ "probes": [] });
+
+        panel
+            .change_with(
+                &remove_patch,
+                || saved_with_api.clone(),
+                move |_saved| async move {
+                    // Right between ``Apply`` and ``save`` finishing, a
+                    // concurrent pre-save peek sees old ``[API]`` and begins
+                    // sweeping it.
+                    probes_for_race.set_configured(true);
+                    let handle = tokio::spawn({
+                        let p = probes_for_race.clone();
+                        let t = stale_targets.clone();
+                        async move { p.run_targets(t, Duration::from_secs(5)).await }
+                    });
+                    accepted_rx.await.unwrap();
+                    *race_slot.lock().unwrap() = Some(handle);
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+
+        let _ = release_tx.send(());
+        let handle = race_handle.lock().unwrap().take().unwrap();
+        let raced = handle.await.unwrap();
+        assert!(raced.probes.is_empty());
+        assert!(!probes.has_configured());
+        assert_eq!(probes.cached_if_present(), Some(Vec::new()));
+        assert_eq!(alerts.summary_counts().1, 0);
+
+        server.abort();
+        let _ = panel.commands.send(Command::Quit);
+        sup_task.await.unwrap();
     }
 }

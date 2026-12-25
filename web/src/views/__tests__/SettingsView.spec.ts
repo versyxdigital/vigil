@@ -468,4 +468,192 @@ describe("SettingsView", () => {
     expect(wrapper.findAll("button").some((b) => b.text().includes("Mute 30 min"))).toBe(true);
     wrapper.unmount();
   });
+
+  it("saves minimal per-rule alert diffs, validates webhook authorisation, and forwards it on Send test", async () => {
+    const saved = mockSettings({
+      alerts: {
+        enabled: true,
+        desktop_notifications: true,
+        sustain_seconds: 10,
+        cooldown_seconds: 300,
+        webhook_url: "https://ntfy.example/alerts",
+        webhook_format: "ntfy",
+        webhook_authorization: "",
+      },
+    });
+    fetchMock.mockImplementation((url: string, init?: RequestInit) => {
+      if (url.endsWith("/control/status")) return jsonResponse(mockStatus);
+      if (url.endsWith("/control/settings") && init?.method === "PUT") {
+        const body = JSON.parse(String(init.body));
+        return jsonResponse({
+          settings: {
+            ...saved,
+            alerts: {
+              ...saved.alerts,
+              ...body.alerts,
+              rules: { ...(saved.alerts?.rules ?? {}), ...(body.alerts?.rules ?? {}) },
+            },
+          },
+          status: mockStatus,
+        });
+      }
+      if (url.endsWith("/control/settings")) return jsonResponse(saved);
+      if (url.endsWith("/control/alerts/test") && init?.method === "POST") {
+        return jsonResponse({ message: "Test alert sent to webhook." });
+      }
+      if (url.includes("/control/logs")) return jsonResponse({ lines: [], newest: 0 });
+      return jsonResponse({}, 404);
+    });
+
+    const wrapper = mountSettings();
+    await settle();
+
+    // Masked Webhook Authorization toggles visibility cleanly.
+    const authInput = wrapper.find("#alerts-webhook-auth");
+    expect(authInput.attributes("type")).toBe("password");
+    const revealBtn = wrapper.find('button[aria-label="Show authorisation header"]');
+    await revealBtn.trigger("click");
+    expect(authInput.attributes("type")).toBe("text");
+
+    // Non-printable/non-ASCII or overlong webhook authorisation values are rejected.
+    await authInput.setValue("Bearer\tbad");
+    await authInput.trigger("input");
+    expect(wrapper.text()).toContain("printable ASCII characters without line breaks");
+    expect(authInput.attributes("aria-invalid")).toBe("true");
+
+    await authInput.setValue("x".repeat(1025));
+    await authInput.trigger("input");
+    expect(wrapper.text()).toContain("1024 characters");
+    expect(authInput.attributes("aria-invalid")).toBe("true");
+
+    // Valid Bearer value clears validation error and forwards on Send test.
+    await authInput.setValue("  Bearer tk_live_test  ");
+    await authInput.trigger("input");
+    expect(authInput.attributes("aria-invalid")).toBe("false");
+
+    const testBtn = wrapper.findAll("button").find((b) => b.text().includes("Send test"))!;
+    await testBtn.trigger("click");
+    await settle();
+
+    const testCall = fetchMock.mock.calls.find(
+      ([url, init]) => String(url).endsWith("/control/alerts/test") && init?.method === "POST",
+    );
+    expect(testCall).toBeTruthy();
+    expect(JSON.parse(String(testCall![1].body)).webhook_authorization).toBe("Bearer tk_live_test");
+
+    // Expand Alert rules, disable two individual rules, and verify minimal alerts.rules patch.
+    const disclosure = wrapper.find("button.rules-disclosure");
+    expect(disclosure.attributes("aria-expanded")).toBe("false");
+    expect(disclosure.text()).toContain("15/15 enabled");
+    await disclosure.trigger("click");
+    expect(disclosure.attributes("aria-expanded")).toBe("true");
+
+    const swapToggle = wrapper
+      .findAll("#alert-rules-grid label.s-switch")
+      .find((l) => l.text().includes("Swap usage"))!
+      .find("input");
+    const tlsToggle = wrapper
+      .findAll("#alert-rules-grid label.s-switch")
+      .find((l) => l.text().includes("TLS expiry"))!
+      .find("input");
+    await swapToggle.setValue(false);
+    await tlsToggle.setValue(false);
+    expect(disclosure.text()).toContain("13/15 enabled");
+
+    const alertsFormEl = authInput.element.closest("form")!;
+    await wrapper
+      .findAll("form")
+      .find((f) => f.element === alertsFormEl)!
+      .trigger("submit");
+    await settle();
+
+    const putCall = fetchMock.mock.calls.find(
+      ([url, init]) => String(url).endsWith("/control/settings") && init?.method === "PUT",
+    );
+    expect(putCall).toBeTruthy();
+    expect(JSON.parse(String(putCall![1].body))).toEqual({
+      alerts: {
+        webhook_authorization: "Bearer tk_live_test",
+        rules: { swap: false, probe_tls: false },
+      },
+    });
+
+    // Enable all restores 15/15 cleanly.
+    const enableAllBtn = wrapper.findAll("button").find((b) => b.text().includes("Enable all"))!;
+    await enableAllBtn.trigger("click");
+    expect(disclosure.text()).toContain("15/15 enabled");
+    wrapper.unmount();
+  });
+
+  it("validates and saves per-probe expected HTTP status codes while rejecting TCP expectations", async () => {
+    const saved = mockSettings({
+      probes: [
+        { name: "API", url: "https://api.example.com/health", expected_status: "200" },
+        { name: "DB", url: "tcp://127.0.0.1:5432" },
+      ],
+    });
+    fetchMock.mockImplementation((url: string, init?: RequestInit) => {
+      if (url.endsWith("/control/status")) return jsonResponse(mockStatus);
+      if (url.endsWith("/control/settings") && init?.method === "PUT") {
+        const body = JSON.parse(String(init.body));
+        return jsonResponse({
+          settings: { ...saved, ...body },
+          status: mockStatus,
+        });
+      }
+      if (url.endsWith("/control/settings")) return jsonResponse(saved);
+      if (url.includes("/control/logs")) return jsonResponse({ lines: [], newest: 0 });
+      return jsonResponse({}, 404);
+    });
+
+    const wrapper = mountSettings();
+    await settle();
+
+    const rows = wrapper.findAll(".check-row");
+    expect(rows).toHaveLength(2);
+    const httpExpected = rows[0].find("input.check-expected");
+    const tcpExpected = rows[1].find("input.check-expected");
+
+    expect((httpExpected.element as HTMLInputElement).value).toBe("200");
+    // Empty expected status on tcp:// is disabled.
+    expect(tcpExpected.attributes("disabled")).toBeDefined();
+
+    // Invalid spec blocks save and marks aria-invalid.
+    await httpExpected.setValue("300-200");
+    await httpExpected.trigger("input");
+    expect(httpExpected.attributes("aria-invalid")).toBe("true");
+    expect(wrapper.text()).toContain("not exceed its end");
+
+    // Switching URL to tcp:// while expected_status is populated keeps field editable and reports TCP error.
+    await httpExpected.setValue("200, 204");
+    await rows[0].find("input.check-url").setValue("tcp://10.0.0.1:8080");
+    expect(httpExpected.attributes("disabled")).toBeUndefined();
+    expect(httpExpected.attributes("aria-invalid")).toBe("true");
+    expect(wrapper.text()).toContain("only apply to http:// and https://");
+
+    // Restoring HTTPS URL and saving emits trimmed expected_status and omits empty keys.
+    await rows[0].find("input.check-url").setValue("https://api.example.com/health");
+    await httpExpected.setValue("  200-299, 401  ");
+    await httpExpected.trigger("input");
+    expect(httpExpected.attributes("aria-invalid")).toBe("false");
+
+    const checksForm = httpExpected.element.closest("form")!;
+    await wrapper
+      .findAll("form")
+      .find((f) => f.element === checksForm)!
+      .trigger("submit");
+    await settle();
+
+    const putCall = fetchMock.mock.calls.find(
+      ([url, init]) => String(url).endsWith("/control/settings") && init?.method === "PUT",
+    );
+    expect(putCall).toBeTruthy();
+    expect(JSON.parse(String(putCall![1].body))).toEqual({
+      probes: [
+        { name: "API", url: "https://api.example.com/health", expected_status: "200-299, 401" },
+        { name: "DB", url: "tcp://127.0.0.1:5432" },
+      ],
+    });
+    wrapper.unmount();
+  });
 });

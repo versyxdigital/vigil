@@ -1319,11 +1319,14 @@ component Services inherits Rectangle {
                     overflow: elide;
                 }
                 if row.code != "": VerticalLayout {
+                    property <bool> code-error: row.status == 3 && row.code != "TCP";
                     alignment: center;
                     Rectangle {
                         height: 14px;
                         border-radius: 4px;
-                        background: Theme.track;
+                        background: code-error ? Theme.crit.with-alpha(0.14) : Theme.track;
+                        border-width: code-error ? 1px : 0px;
+                        border-color: code-error ? Theme.crit.with-alpha(0.35) : transparent;
                         HorizontalLayout {
                             padding-left: 5px;
                             padding-right: 5px;
@@ -1331,7 +1334,7 @@ component Services inherits Rectangle {
                                 text: row.code;
                                 font-family: Type.mono;
                                 font-size: 9.5px;
-                                color: Theme.muted;
+                                color: code-error ? Theme.crit : Theme.muted;
                                 vertical-alignment: center;
                             }
                         }

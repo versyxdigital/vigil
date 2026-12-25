@@ -216,6 +216,7 @@ fn probes(all_well: bool) -> Vec<ProbeResult> {
         url: format!("https://{name}/"),
         ok,
         status_code: ok.then_some(200),
+        expected_status: None,
         latency_ms,
         error: error.map(str::to_string),
         tls_expiry_days: None,
@@ -224,7 +225,7 @@ fn probes(all_well: bool) -> Vec<ProbeResult> {
     };
     vec![
         probe("versyx.digital", true, 48, None),
-        probe("status.edcs.app", true, 112, None),
+        probe("status.example.com", true, 112, None),
         probe(
             "api.example.com",
             all_well,
@@ -2508,6 +2509,7 @@ fn services_tls_badges_uptime_and_manual_recheck_button_work_cleanly() {
             url: "https://versyx.digital/".into(),
             ok: true,
             status_code: Some(200),
+            expected_status: None,
             latency_ms: 42,
             error: None,
             tls_expiry_days: Some(68), // healthy -> omitted
@@ -2515,10 +2517,11 @@ fn services_tls_badges_uptime_and_manual_recheck_button_work_cleanly() {
             history_ms: Vec::new(),
         },
         ProbeResult {
-            name: "auth.edcs.app".into(),
-            url: "https://auth.edcs.app/".into(),
+            name: "auth.example.com".into(),
+            url: "https://auth.example.com/".into(),
             ok: true,
             status_code: Some(200),
+            expected_status: None,
             latency_ms: 85,
             error: None,
             tls_expiry_days: Some(10), // <= 14 d warning -> auto-surfaces when collapsed
@@ -2530,6 +2533,7 @@ fn services_tls_badges_uptime_and_manual_recheck_button_work_cleanly() {
             url: "https://legacy.example.com/".into(),
             ok: true,
             status_code: Some(200),
+            expected_status: None,
             latency_ms: 64,
             error: None,
             tls_expiry_days: Some(2), // <= 3 d critical
@@ -2537,10 +2541,23 @@ fn services_tls_badges_uptime_and_manual_recheck_button_work_cleanly() {
             history_ms: Vec::new(),
         },
         ProbeResult {
+            name: "api.internal".into(),
+            url: "https://api.internal/health".into(),
+            ok: false,
+            status_code: Some(302),
+            expected_status: Some("200".into()),
+            latency_ms: 38,
+            error: Some("expected 200".into()),
+            tls_expiry_days: None,
+            uptime_percent: Some(91.2),
+            history_ms: Vec::new(),
+        },
+        ProbeResult {
             name: "db.internal".into(),
             url: "tcp://10.0.0.10:5432".into(),
             ok: false,
             status_code: None,
+            expected_status: None,
             latency_ms: 5000,
             error: Some("connection timed out".into()),
             tls_expiry_days: None,
@@ -2575,8 +2592,12 @@ fn services_tls_badges_uptime_and_manual_recheck_button_work_cleanly() {
     assert_eq!(r2.uptime.as_str(), "85.0%");
     assert_eq!(r2.uptime_level, 2);
     let r3 = shown.ui.get_services().row_data(3).unwrap();
-    assert_eq!(r3.code.as_str(), "TCP");
-    assert_eq!(r3.uptime.as_str(), "62.5%");
+    assert_eq!(r3.code.as_str(), "302");
+    assert_eq!(r3.detail.as_str(), "expected 200");
+    assert_eq!(r3.status, 3);
+    let r4 = shown.ui.get_services().row_data(4).unwrap();
+    assert_eq!(r4.code.as_str(), "TCP");
+    assert_eq!(r4.uptime.as_str(), "62.5%");
 
     // Clicking the header Recheck pill triggers Host.recheck-services without
     // toggling services-open. Services header y sits just above Processes.

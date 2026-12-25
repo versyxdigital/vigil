@@ -107,6 +107,7 @@ async function fetchSnapshotExtras(): Promise<{
           url: string;
           ok: boolean;
           status_code: number | null;
+          expected_status?: string | null;
           latency_ms: number;
           error: string | null;
           tls_expiry_days?: number | null;
@@ -121,6 +122,10 @@ async function fetchSnapshotExtras(): Promise<{
           status: !p.ok ? "offline" : p.latency_ms >= slowMs ? "slow" : "online",
           latency: p.latency_ms,
           statusCode: p.status_code,
+          expectedStatus:
+            typeof p.expected_status === "string" && p.expected_status.trim()
+              ? p.expected_status.trim()
+              : null,
           error: p.error,
           checkedAt: Date.now(),
           tlsExpiryDays: typeof p.tls_expiry_days === "number" ? p.tls_expiry_days : null,

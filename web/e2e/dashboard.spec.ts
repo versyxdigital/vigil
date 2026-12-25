@@ -106,8 +106,12 @@ function fallsQuiet(socket: WebSocketRoute) {
  * handed (with how many sockets came before it). /control answers 404, as
  * on the public server.
  */
-async function collector(page: Page, feed: (socket: WebSocketRoute, before: number) => void) {
-  const calls = { system: 0, worker: 0, sockets: 0 };
+async function collector(
+  page: Page,
+  feed: (socket: WebSocketRoute, before: number) => void,
+  probeBody: { probes: Array<Record<string, unknown>> } = probes,
+) {
+  const calls = { system: 0, worker: 0, sockets: 0, probes: 0 };
   await page.route(
     (url) => url.pathname === "/system",
     (route) => {
@@ -117,7 +121,10 @@ async function collector(page: Page, feed: (socket: WebSocketRoute, before: numb
   );
   await page.route(
     (url) => url.pathname === "/probes",
-    (route) => route.fulfill({ json: probes }),
+    (route) => {
+      calls.probes++;
+      return route.fulfill({ json: probeBody });
+    },
   );
   await page.route(
     (url) => url.pathname === "/events",
@@ -355,5 +362,60 @@ test("reconnects on its own when the feed goes quiet", async ({ page }) => {
 
   await expect(chip(page)).toHaveText("LIVE");
   expect(calls.worker).toBe(2);
+  expect(seen).toEqual([]);
+});
+
+test("shows a clean empty state in Service Status when no probes are configured", async ({ page }) => {
+  const seen = errors(page);
+  const calls = await collector(page, stream, { probes: [] });
+
+  await page.goto("/");
+
+  await expect(chip(page)).toHaveText("LIVE");
+  await expect(page.locator(".overall-pill")).toContainText("Not configured");
+  await expect(page.getByText("No service checks configured")).toBeVisible();
+  expect(calls.probes).toBe(1);
+  expect(seen).toEqual([]);
+});
+
+test("displays custom expected HTTP status mismatches clearly in Service Status", async ({ page }) => {
+  const seen = errors(page);
+  await collector(page, stream, {
+    probes: [
+      {
+        name: "auth-gate",
+        url: "https://auth.example.com",
+        ok: true,
+        status_code: 401,
+        expected_status: "401",
+        latency_ms: 28,
+        error: null,
+      },
+      {
+        name: "health-api",
+        url: "https://api.example.com/health",
+        ok: false,
+        status_code: 302,
+        expected_status: "200",
+        latency_ms: 41,
+        error: "expected 200",
+      },
+    ],
+  });
+
+  await page.goto("/");
+
+  await expect(chip(page)).toHaveText("LIVE");
+  await expect(page.locator(".overall-pill")).toContainText("1 Down");
+  const authRow = page.locator(".service-row", { hasText: "auth-gate" });
+  await expect(authRow).toHaveClass(/is-online/);
+  await expect(authRow.locator(".code-badge")).toHaveText("401");
+  await expect(authRow.locator(".code-badge")).toHaveClass(/code-2xx/);
+
+  const healthRow = page.locator(".service-row", { hasText: "health-api" });
+  await expect(healthRow).toHaveClass(/is-offline/);
+  await expect(healthRow.locator(".code-badge")).toHaveText("302");
+  await expect(healthRow.locator(".code-badge")).toHaveClass(/code-mismatch/);
+  await expect(healthRow.locator(".latency-error")).toHaveText("expected 200");
   expect(seen).toEqual([]);
 });

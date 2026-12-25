@@ -25,24 +25,241 @@ pub const MAX_ALERT_COOLDOWN_SECS: u64 = 86_400;
 pub const DEFAULT_ALERT_COOLDOWN_SECS: u64 = 300;
 /// Supported webhook payload formats; ``auto`` picks from the URL.
 pub const WEBHOOK_FORMATS: [&str; 5] = ["auto", "generic", "ntfy", "discord", "slack"];
+/// Maximum byte length accepted for ``alerts.webhook_authorization``.
+pub const MAX_WEBHOOK_AUTH_LEN: usize = 1024;
+/// Allowed keys inside ``alerts.rules``, matching ``Incident::metric`` 1-to-1.
+pub const ALERT_RULE_KEYS: [&str; 15] = [
+    "cpu",
+    "cpu_temp",
+    "gpu",
+    "gpu_temp",
+    "memory",
+    "swap",
+    "disk",
+    "disk_temp",
+    "disk_growth",
+    "battery",
+    "pressure",
+    "net_errors",
+    "probe",
+    "probe_slow",
+    "probe_tls",
+];
+
+/// Maximum number of comma-separated entries in ``Probe::expected_status``.
+pub const MAX_EXPECTED_STATUS_ITEMS: usize = 16;
+/// Maximum byte length allowed for ``Probe::expected_status``.
+pub const MAX_EXPECTED_STATUS_LEN: usize = 160;
+
+/// Inclusive HTTP status code range (``100..=599``) parsed from
+/// ``Probe::expected_status``.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatusRange {
+    pub start: u16,
+    pub end: u16,
+}
+
+impl StatusRange {
+    pub const fn contains(self, code: u16) -> bool {
+        code >= self.start && code <= self.end
+    }
+}
+
+/// Normalises an optional ``expected_status`` string by trimming surrounding
+/// ASCII spaces and turning blank values into ``None``.
+pub fn normalise_expected_status(raw: Option<&str>) -> Option<String> {
+    raw.map(|s| s.trim_matches(' '))
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn parse_status_code_token(raw: &str) -> Option<u16> {
+    let token = raw.trim_matches(' ');
+    if token.len() != 3 || !token.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let code: u16 = token.parse().ok()?;
+    (100..=599).contains(&code).then_some(code)
+}
+
+/// Parses an optional ``Probe::expected_status`` specification into inclusive
+/// HTTP status ranges.
+///
+/// Accepts up to ``MAX_EXPECTED_STATUS_LEN`` ASCII characters containing
+/// comma-separated tokens (up to ``MAX_EXPECTED_STATUS_ITEMS``): exact 3-digit
+/// HTTP codes (``200``), inclusive ranges (``200-299``), and case-insensitive
+/// status class shorthands (``1xx``–``5xx``). An empty or space-only string
+/// returns ``Ok(vec![])`` (meaning the default ``200..=399`` rule).
+pub fn parse_expected_status(spec: &str) -> Result<Vec<StatusRange>, String> {
+    let trimmed = spec.trim_matches(' ');
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    if trimmed.len() > MAX_EXPECTED_STATUS_LEN {
+        return Err(format!(
+            "Expected status can't be longer than {MAX_EXPECTED_STATUS_LEN} characters."
+        ));
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_digit() || matches!(b, b',' | b'-' | b' ' | b'x' | b'X'))
+    {
+        return Err(
+            "Expected status must use HTTP codes 100–599, ranges (200-299) or classes (2xx)."
+                .into(),
+        );
+    }
+    let parts: Vec<&str> = trimmed.split(',').collect();
+    if parts.len() > MAX_EXPECTED_STATUS_ITEMS {
+        return Err(format!(
+            "Expected status can list at most {MAX_EXPECTED_STATUS_ITEMS} codes or ranges."
+        ));
+    }
+    let mut ranges = Vec::with_capacity(parts.len());
+    for raw_part in parts {
+        let token = raw_part.trim_matches(' ');
+        if token.is_empty() {
+            return Err(
+                "Expected status can't contain empty entries (use e.g. 200, 204, 200-299 or 2xx)."
+                    .into(),
+            );
+        }
+        let bytes = token.as_bytes();
+        if bytes.len() == 3 && bytes[1..].eq_ignore_ascii_case(b"xx") {
+            if (b'1'..=b'5').contains(&bytes[0]) {
+                let start = u16::from(bytes[0] - b'0') * 100;
+                ranges.push(StatusRange {
+                    start,
+                    end: start + 99,
+                });
+                continue;
+            }
+            return Err(
+                "Expected status must use HTTP codes 100–599, ranges (200-299) or classes (2xx)."
+                    .into(),
+            );
+        }
+        if let Some((lo_raw, hi_raw)) = token.split_once('-') {
+            let (Some(start), Some(end)) = (
+                parse_status_code_token(lo_raw),
+                parse_status_code_token(hi_raw),
+            ) else {
+                return Err(
+                    "Expected status must use HTTP codes 100–599, ranges (200-299) or classes (2xx)."
+                        .into(),
+                );
+            };
+            if start > end {
+                return Err(
+                    "Expected status range start must not exceed its end (e.g. 200-299).".into(),
+                );
+            }
+            ranges.push(StatusRange { start, end });
+            continue;
+        }
+        let Some(code) = parse_status_code_token(token) else {
+            return Err(
+                "Expected status must use HTTP codes 100–599, ranges (200-299) or classes (2xx)."
+                    .into(),
+            );
+        };
+        ranges.push(StatusRange {
+            start: code,
+            end: code,
+        });
+    }
+    Ok(ranges)
+}
+
+/// Evaluates whether HTTP status ``code`` satisfies ``spec``. Omitted, empty,
+/// or hand-edited invalid values fall back safely to standard ``2xx``/``3xx``
+/// (``200..=399``) without panicking.
+pub fn matches_expected_status(code: u16, spec: Option<&str>) -> bool {
+    let Some(raw) = spec.map(|s| s.trim_matches(' ')).filter(|s| !s.is_empty()) else {
+        return (200..=399).contains(&code);
+    };
+    match parse_expected_status(raw) {
+        Ok(ranges) if !ranges.is_empty() => ranges.iter().any(|r| r.contains(code)),
+        _ => (200..=399).contains(&code),
+    }
+}
+
+/// Forgiving deserialiser for ``Probe::expected_status`` accepting omitted,
+/// ``null``, a string (``"200, 204"``), an integer (``200``), or an array of
+/// non-empty strings/integers (``[200, "300-399"]``) in hand-edited
+/// ``settings.json``.
+fn deserialize_expected_status<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value: Option<serde_json::Value> = Option::deserialize(deserializer)?;
+    match value {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(s)) => Ok(normalise_expected_status(Some(&s))),
+        Some(serde_json::Value::Number(n)) => n
+            .as_u64()
+            .map(|code| Some(code.to_string()))
+            .ok_or_else(|| {
+                serde::de::Error::custom(
+                    "expected_status must be a string, status code integer, or array of codes",
+                )
+            }),
+        Some(serde_json::Value::Array(items)) => {
+            if items.is_empty() {
+                return Ok(None);
+            }
+            let mut parts = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    serde_json::Value::String(s) => {
+                        let trimmed = s.trim_matches(' ');
+                        if trimmed.is_empty() {
+                            return Err(serde::de::Error::custom(
+                                "expected_status array items must not be empty",
+                            ));
+                        }
+                        parts.push(trimmed.to_string());
+                    }
+                    serde_json::Value::Number(n) => {
+                        let code = n.as_u64().ok_or_else(|| {
+                            serde::de::Error::custom(
+                                "expected_status array items must be strings or integers",
+                            )
+                        })?;
+                        parts.push(code.to_string());
+                    }
+                    _ => {
+                        return Err(serde::de::Error::custom(
+                            "expected_status array items must be strings or integers",
+                        ));
+                    }
+                }
+            }
+            Ok(Some(parts.join(", ")))
+        }
+        Some(_) => Err(serde::de::Error::custom(
+            "expected_status must be a string, status code integer, or array of codes",
+        )),
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Probe {
     pub name: String,
     pub url: String,
+    /// Optional expected HTTP status codes, inclusive ranges, or classes
+    /// (for example ``"200"``, ``"200, 204"``, ``"200-299, 401"``, ``"2xx"``).
+    /// Omitted when unset (defaults to ``200..=399``).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_expected_status"
+    )]
+    pub expected_status: Option<String>,
 }
 
 fn default_probes() -> Vec<Probe> {
-    vec![
-        Probe {
-            name: "edcs.app".into(),
-            url: "https://edcs.app".into(),
-        },
-        Probe {
-            name: "api.edcs.app".into(),
-            url: "https://api.edcs.app".into(),
-        },
-    ]
+    Vec::new()
 }
 
 /// The utilisation percentages at which a metric enters each band.
@@ -278,6 +495,127 @@ impl From<TempThresholdChanges> for TempThresholds {
     }
 }
 
+/// Per-rule enable switches for ``AlertEngine`` (all ``true`` by default).
+/// Field names match ``Incident::metric`` 1-to-1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "AlertRulesChanges")]
+pub struct AlertRules {
+    pub cpu: bool,
+    pub cpu_temp: bool,
+    pub gpu: bool,
+    pub gpu_temp: bool,
+    pub memory: bool,
+    pub swap: bool,
+    pub disk: bool,
+    pub disk_temp: bool,
+    pub disk_growth: bool,
+    pub battery: bool,
+    pub pressure: bool,
+    pub net_errors: bool,
+    pub probe: bool,
+    pub probe_slow: bool,
+    pub probe_tls: bool,
+}
+
+impl Default for AlertRules {
+    fn default() -> Self {
+        Self {
+            cpu: true,
+            cpu_temp: true,
+            gpu: true,
+            gpu_temp: true,
+            memory: true,
+            swap: true,
+            disk: true,
+            disk_temp: true,
+            disk_growth: true,
+            battery: true,
+            pressure: true,
+            net_errors: true,
+            probe: true,
+            probe_slow: true,
+            probe_tls: true,
+        }
+    }
+}
+
+impl AlertRules {
+    /// Whether any of the three service-probe alert rules is enabled.
+    pub const fn any_probe_enabled(self) -> bool {
+        self.probe || self.probe_slow || self.probe_tls
+    }
+
+    /// Looks up whether ``metric`` (an ``Incident::metric`` key) is enabled.
+    pub fn is_enabled(self, metric: &str) -> bool {
+        match metric {
+            "cpu" => self.cpu,
+            "cpu_temp" => self.cpu_temp,
+            "gpu" => self.gpu,
+            "gpu_temp" => self.gpu_temp,
+            "memory" => self.memory,
+            "swap" => self.swap,
+            "disk" => self.disk,
+            "disk_temp" => self.disk_temp,
+            "disk_growth" => self.disk_growth,
+            "battery" => self.battery,
+            "pressure" => self.pressure,
+            "net_errors" => self.net_errors,
+            "probe" => self.probe,
+            "probe_slow" => self.probe_slow,
+            "probe_tls" => self.probe_tls,
+            _ => true,
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct AlertRulesChanges {
+    cpu: Option<bool>,
+    cpu_temp: Option<bool>,
+    gpu: Option<bool>,
+    gpu_temp: Option<bool>,
+    memory: Option<bool>,
+    swap: Option<bool>,
+    disk: Option<bool>,
+    disk_temp: Option<bool>,
+    disk_growth: Option<bool>,
+    battery: Option<bool>,
+    pressure: Option<bool>,
+    net_errors: Option<bool>,
+    probe: Option<bool>,
+    probe_slow: Option<bool>,
+    probe_tls: Option<bool>,
+}
+
+impl AlertRulesChanges {
+    fn over(self, existing: AlertRules) -> AlertRules {
+        AlertRules {
+            cpu: self.cpu.unwrap_or(existing.cpu),
+            cpu_temp: self.cpu_temp.unwrap_or(existing.cpu_temp),
+            gpu: self.gpu.unwrap_or(existing.gpu),
+            gpu_temp: self.gpu_temp.unwrap_or(existing.gpu_temp),
+            memory: self.memory.unwrap_or(existing.memory),
+            swap: self.swap.unwrap_or(existing.swap),
+            disk: self.disk.unwrap_or(existing.disk),
+            disk_temp: self.disk_temp.unwrap_or(existing.disk_temp),
+            disk_growth: self.disk_growth.unwrap_or(existing.disk_growth),
+            battery: self.battery.unwrap_or(existing.battery),
+            pressure: self.pressure.unwrap_or(existing.pressure),
+            net_errors: self.net_errors.unwrap_or(existing.net_errors),
+            probe: self.probe.unwrap_or(existing.probe),
+            probe_slow: self.probe_slow.unwrap_or(existing.probe_slow),
+            probe_tls: self.probe_tls.unwrap_or(existing.probe_tls),
+        }
+    }
+}
+
+impl From<AlertRulesChanges> for AlertRules {
+    fn from(changes: AlertRulesChanges) -> Self {
+        changes.over(Self::default())
+    }
+}
+
 /// Sustained-breach alerting and notification sink configuration.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "AlertSettingsChanges")]
@@ -288,6 +626,12 @@ pub struct AlertSettings {
     pub cooldown_seconds: u64,
     pub webhook_url: String,
     pub webhook_format: String,
+    /// Optional HTTP ``Authorization`` header value sent on webhook ``POST``
+    /// requests (for example ``Bearer <token>`` for private ``ntfy`` topics).
+    /// Empty omits the header.
+    pub webhook_authorization: String,
+    /// Per-rule alert enable switches (all enabled by default).
+    pub rules: AlertRules,
 }
 
 impl std::fmt::Debug for AlertSettings {
@@ -306,6 +650,15 @@ impl std::fmt::Debug for AlertSettings {
                 },
             )
             .field("webhook_format", &self.webhook_format)
+            .field(
+                "webhook_authorization",
+                &if self.webhook_authorization.is_empty() {
+                    ""
+                } else {
+                    "<redacted>"
+                },
+            )
+            .field("rules", &self.rules)
             .finish()
     }
 }
@@ -319,6 +672,8 @@ impl Default for AlertSettings {
             cooldown_seconds: DEFAULT_ALERT_COOLDOWN_SECS,
             webhook_url: String::new(),
             webhook_format: "auto".into(),
+            webhook_authorization: String::new(),
+            rules: AlertRules::default(),
         }
     }
 }
@@ -338,6 +693,15 @@ impl AlertSettings {
         } else {
             "auto".into()
         };
+        self.webhook_authorization = self.webhook_authorization.trim_matches(' ').to_string();
+        if !self.webhook_authorization.is_empty()
+            && !is_webhook_auth_valid(&self.webhook_authorization)
+        {
+            tracing::warn!(
+                "Ignoring invalid alerts.webhook_authorization in settings.json (must be <= {MAX_WEBHOOK_AUTH_LEN} printable ASCII characters)"
+            );
+            self.webhook_authorization.clear();
+        }
         self
     }
 }
@@ -351,6 +715,8 @@ struct AlertSettingsChanges {
     cooldown_seconds: Option<u64>,
     webhook_url: Option<String>,
     webhook_format: Option<String>,
+    webhook_authorization: Option<String>,
+    rules: Option<AlertRulesChanges>,
 }
 
 impl AlertSettingsChanges {
@@ -370,6 +736,14 @@ impl AlertSettingsChanges {
                 .webhook_format
                 .map(|fmt| fmt.trim().to_ascii_lowercase())
                 .unwrap_or(existing.webhook_format),
+            webhook_authorization: self
+                .webhook_authorization
+                .map(|auth| auth.trim_matches(' ').to_string())
+                .unwrap_or(existing.webhook_authorization),
+            rules: match self.rules {
+                Some(changes) => changes.over(existing.rules),
+                None => existing.rules,
+            },
         }
     }
 }
@@ -552,6 +926,20 @@ impl Settings {
         if !WEBHOOK_FORMATS.contains(&format.as_str()) {
             return Err("The webhook format must be auto, generic, ntfy, discord or slack.".into());
         }
+        let webhook_auth = self.alerts.webhook_authorization.trim_matches(' ');
+        if !webhook_auth.is_empty() {
+            if webhook_auth.len() > MAX_WEBHOOK_AUTH_LEN {
+                return Err(format!(
+                    "The webhook authorisation header can't be longer than {MAX_WEBHOOK_AUTH_LEN} characters."
+                ));
+            }
+            if !is_webhook_auth_valid(webhook_auth) {
+                return Err(
+                    "The webhook authorisation header must use printable ASCII characters without line breaks."
+                        .into(),
+                );
+            }
+        }
         if !LOG_LEVELS.contains(&self.log_level.to_uppercase().as_str()) {
             return Err("The log level must be DEBUG, INFO, WARNING or ERROR.".into());
         }
@@ -583,6 +971,25 @@ impl Settings {
                     probe.name
                 ));
             }
+            if let Some(expected) = probe
+                .expected_status
+                .as_deref()
+                .map(|s| s.trim_matches(' '))
+                .filter(|s| !s.is_empty())
+            {
+                if parse_tcp_target(&probe.url).is_some() {
+                    return Err(format!(
+                        "Expected status codes only apply to http:// and https:// checks, not \"{}\".",
+                        probe.name
+                    ));
+                }
+                if let Err(err) = parse_expected_status(expected) {
+                    return Err(format!(
+                        "The expected status for \"{}\" is invalid: {err}",
+                        probe.name
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -593,6 +1000,14 @@ impl Settings {
         let Some(changes) = changes.as_object() else {
             return Err("Expected a JSON object of settings.".into());
         };
+        if let Some(new_probes) = changes.get("probes") {
+            let Some(items) = new_probes.as_array() else {
+                return Err("Expected a JSON array for \"probes\".".into());
+            };
+            for item in items {
+                reject_unknown_keys(item, "probes", &["name", "url", "expected_status"])?;
+            }
+        }
         let mut value = serde_json::to_value(self).map_err(|e| e.to_string())?;
         if let Some(current) = value.as_object_mut() {
             for (key, new) in changes {
@@ -637,13 +1052,21 @@ impl Settings {
                     "cooldown_seconds",
                     "webhook_url",
                     "webhook_format",
+                    "webhook_authorization",
+                    "rules",
                 ],
             )?;
+            if let Some(rules) = new.get("rules") {
+                reject_unknown_keys(rules, "alerts.rules", &ALERT_RULE_KEYS)?;
+            }
             let changes: AlertSettingsChanges =
                 serde_json::from_value(new.clone()).map_err(invalid)?;
             settings.alerts = changes.over(self.alerts.clone());
         }
         settings.api_token = settings.api_token.trim().to_string();
+        for probe in &mut settings.probes {
+            probe.expected_status = normalise_expected_status(probe.expected_status.as_deref());
+        }
         Ok(settings)
     }
 }
@@ -699,6 +1122,14 @@ pub fn is_api_token_chars_valid(token: &str) -> bool {
     token
         .bytes()
         .all(|b| (0x21..=0x7E).contains(&b) && !matches!(b, b'"' | b',' | b';' | b'\\'))
+}
+
+/// Checks whether ``value`` is safe for an HTTP ``Authorization`` header:
+/// at most ``MAX_WEBHOOK_AUTH_LEN`` bytes of printable ASCII (``0x20..=0x7E``,
+/// permitting spaces such as ``Bearer <token>`` while rejecting CR, LF, NUL,
+/// control characters, and non-ASCII bytes). Empty is valid (omits header).
+pub fn is_webhook_auth_valid(value: &str) -> bool {
+    value.len() <= MAX_WEBHOOK_AUTH_LEN && value.bytes().all(|b| (0x20..=0x7E).contains(&b))
 }
 
 /// Parses a ``tcp://host:port`` (or ``tcp://[ipv6]:port``) service-check
@@ -2106,6 +2537,30 @@ mod tests {
         assert_eq!(s.port_number, 4700);
         assert_eq!(s.address, super::DEFAULT_ADDRESS);
         assert_eq!(s.max_ws_connections, super::DEFAULT_MAX_WS_CONNECTIONS);
+        assert!(s.probes.is_empty());
+    }
+
+    #[test]
+    fn fresh_install_defaults_to_empty_probes_while_existing_probes_are_preserved() {
+        let dir = scratch("empty-default-probes");
+        let (fresh, _) = load_settings_at(&dir);
+        assert!(fresh.probes.is_empty());
+        let saved: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("settings.json")).unwrap()).unwrap();
+        assert_eq!(saved["probes"], serde_json::json!([]));
+
+        // Existing probes in settings.json stay untouched on subsequent loads.
+        fs::write(
+            dir.join("settings.json"),
+            r#"{"probes":[{"name":"API","url":"https://api.example.com/health"}]}"#,
+        )
+        .unwrap();
+        let (existing, _) = load_settings_at(&dir);
+        assert_eq!(existing.probes.len(), 1);
+        assert_eq!(existing.probes[0].name, "API");
+        assert_eq!(existing.probes[0].url, "https://api.example.com/health");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2121,7 +2576,16 @@ mod tests {
         assert!(bad(|s| s.address = "  ".into()).contains("address"));
         assert!(bad(|s| s.max_ws_connections = 10_001).contains("limit"));
         assert!(bad(|s| s.log_level = "LOUD".into()).contains("log level"));
-        assert!(bad(|s| s.probes[0].url = "ftp://x".into()).contains("http"));
+        assert!(
+            bad(|s| {
+                s.probes.push(super::Probe {
+                    name: "Bad".into(),
+                    url: "ftp://x".into(),
+                    expected_status: None,
+                });
+            })
+            .contains("http")
+        );
         assert!(bad(|s| s.probe_timeout = 120.5).contains("timeout"));
         assert!(bad(|s| s.probe_timeout = f64::NAN).contains("timeout"));
         assert!(bad(|s| s.usage_thresholds.cpu.warning = 95.0).contains("CPU warning threshold"));
@@ -2135,6 +2599,289 @@ mod tests {
         assert!(bad(|s| s.alerts.cooldown_seconds = 90_000).contains("cooldown"));
         assert!(bad(|s| s.alerts.webhook_url = "ftp://example.com".into()).contains("webhook"));
         assert!(bad(|s| s.alerts.webhook_format = "pagerduty".into()).contains("webhook format"));
+        assert!(
+            bad(|s| s.alerts.webhook_authorization = "Bearer bad\r\nX-Injected: 1".into())
+                .contains("authorisation")
+        );
+        assert!(
+            bad(|s| s.alerts.webhook_authorization = "Bearer bad\n".into())
+                .contains("authorisation")
+        );
+        assert!(
+            bad(|s| s.alerts.webhook_authorization = "x".repeat(super::MAX_WEBHOOK_AUTH_LEN + 1))
+                .contains("authorisation")
+        );
+    }
+
+    #[test]
+    fn alert_rules_and_webhook_authorization_merge_validate_sanitise_and_redact() {
+        let defaults = Settings::default();
+        assert_eq!(defaults.alerts.rules, super::AlertRules::default());
+        assert!(defaults.alerts.rules.any_probe_enabled());
+        assert!(defaults.alerts.webhook_authorization.is_empty());
+
+        // Legacy settings.json without rules or webhook_authorization defaults safely.
+        let legacy =
+            parse_settings(r#"{"alerts":{"enabled":true,"webhook_format":"ntfy"}}"#).unwrap();
+        assert_eq!(legacy.alerts.rules, super::AlertRules::default());
+        assert!(legacy.alerts.webhook_authorization.is_empty());
+
+        // Hand-edited invalid webhook_authorization is cleared without panicking.
+        let bad_manual = parse_settings(
+            r#"{"alerts":{"webhook_authorization":"Bearer bad\r\nheader","rules":{"swap":false,"probe_tls":false}}}"#,
+        )
+        .unwrap();
+        assert!(bad_manual.alerts.webhook_authorization.is_empty());
+        assert!(!bad_manual.alerts.rules.swap);
+        assert!(!bad_manual.alerts.rules.probe_tls);
+        assert!(bad_manual.alerts.rules.cpu);
+
+        // Partial merge preserves untouched rules and webhook_authorization.
+        let with_auth = defaults
+            .merged(&serde_json::json!({
+                "alerts": {
+                    "webhook_authorization": "  Bearer tk_secret_123  ",
+                    "rules": { "swap": false, "disk_growth": false }
+                }
+            }))
+            .unwrap();
+        assert_eq!(
+            with_auth.alerts.webhook_authorization,
+            "Bearer tk_secret_123"
+        );
+        assert!(!with_auth.alerts.rules.swap);
+        assert!(!with_auth.alerts.rules.disk_growth);
+        assert!(with_auth.alerts.rules.cpu);
+        assert!(with_auth.validate().is_ok());
+
+        let updated_rule = with_auth
+            .merged(&serde_json::json!({
+                "alerts": { "rules": { "probe": false } }
+            }))
+            .unwrap();
+        assert_eq!(
+            updated_rule.alerts.webhook_authorization,
+            "Bearer tk_secret_123"
+        );
+        assert!(!updated_rule.alerts.rules.swap);
+        assert!(!updated_rule.alerts.rules.disk_growth);
+        assert!(!updated_rule.alerts.rules.probe);
+        assert!(updated_rule.alerts.rules.probe_slow);
+
+        // Unknown key under alerts.rules is rejected cleanly.
+        assert!(
+            defaults
+                .merged(&serde_json::json!({ "alerts": { "rules": { "bogus": false } } }))
+                .is_err()
+        );
+        // Trailing newline is preserved through merged() so validate() rejects it.
+        let trailing_nl = defaults
+            .merged(&serde_json::json!({
+                "alerts": { "webhook_authorization": "Bearer tk_secret\n" }
+            }))
+            .unwrap();
+        assert!(trailing_nl.validate().is_err());
+
+        // Debug redacts webhook_authorization on both AlertSettings and Settings.
+        let debug_alert = format!("{:?}", with_auth.alerts);
+        let debug_settings = format!("{:?}", with_auth);
+        assert!(!debug_alert.contains("tk_secret_123"));
+        assert!(!debug_settings.contains("tk_secret_123"));
+        assert!(debug_alert.contains("<redacted>"));
+    }
+
+    #[test]
+    fn expected_status_parses_matches_deserialises_and_validates() {
+        use super::{
+            MAX_EXPECTED_STATUS_ITEMS, MAX_EXPECTED_STATUS_LEN, Probe, StatusRange,
+            matches_expected_status, parse_expected_status,
+        };
+
+        // Empty / omitted defaults to 200..=399.
+        assert_eq!(parse_expected_status("").unwrap(), vec![]);
+        assert_eq!(parse_expected_status("   ").unwrap(), vec![]);
+        assert!(matches_expected_status(200, None));
+        assert!(matches_expected_status(302, Some("")));
+        assert!(!matches_expected_status(401, None));
+        assert!(!matches_expected_status(500, None));
+
+        // Exact codes, lists, ranges, and class shorthands.
+        assert_eq!(
+            parse_expected_status("200").unwrap(),
+            vec![StatusRange {
+                start: 200,
+                end: 200
+            }]
+        );
+        assert_eq!(
+            parse_expected_status("200, 204, 200-299, 4xx, 3XX").unwrap(),
+            vec![
+                StatusRange {
+                    start: 200,
+                    end: 200
+                },
+                StatusRange {
+                    start: 204,
+                    end: 204
+                },
+                StatusRange {
+                    start: 200,
+                    end: 299
+                },
+                StatusRange {
+                    start: 400,
+                    end: 499
+                },
+                StatusRange {
+                    start: 300,
+                    end: 399
+                },
+            ]
+        );
+        assert!(matches_expected_status(204, Some("200, 204")));
+        assert!(!matches_expected_status(302, Some("200, 204")));
+        assert!(matches_expected_status(401, Some("200-299, 401")));
+        assert!(!matches_expected_status(403, Some("200-299, 401")));
+        assert!(matches_expected_status(299, Some("2xx")));
+        assert!(!matches_expected_status(300, Some("2xx")));
+
+        // Invalid specs (including newlines, tabs, non-ASCII spaces, overlong padding)
+        // return clear errors and fall back safely to 200..=399 in matcher.
+        let overlong = format!("200,{}204", " ".repeat(MAX_EXPECTED_STATUS_LEN));
+        for bad in [
+            "99",
+            "600",
+            "0200",
+            "+200",
+            "200-199",
+            "200-250-300",
+            "0xx",
+            "6xx",
+            "200,",
+            ",200",
+            "200,,204",
+            "ok",
+            "200\n",
+            "200,\n204",
+            "200\r\n-\r\n299",
+            "200,\t204",
+            "200,\u{00A0}204",
+            overlong.as_str(),
+        ] {
+            assert!(parse_expected_status(bad).is_err(), "{bad:?} should fail");
+            assert!(matches_expected_status(200, Some(bad)));
+            assert!(!matches_expected_status(500, Some(bad)));
+        }
+        assert!(
+            parse_expected_status(&overlong)
+                .unwrap_err()
+                .contains(&MAX_EXPECTED_STATUS_LEN.to_string())
+        );
+
+        let too_many = (0..=MAX_EXPECTED_STATUS_ITEMS)
+            .map(|i| (200 + i).to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        assert!(
+            parse_expected_status(&too_many)
+                .unwrap_err()
+                .contains(&format!("at most {MAX_EXPECTED_STATUS_ITEMS}"))
+        );
+        // Upfront cap check triggers even when an earlier token is also invalid.
+        let too_many_with_bad = format!(
+            "999, {}",
+            (0..MAX_EXPECTED_STATUS_ITEMS)
+                .map(|i| (200 + i).to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        assert!(
+            parse_expected_status(&too_many_with_bad)
+                .unwrap_err()
+                .contains(&format!("at most {MAX_EXPECTED_STATUS_ITEMS}"))
+        );
+
+        // Forgiving JSON deserialisation accepts omitted, null, empty array, string,
+        // integer, or non-empty array, and omits expected_status when unset on serialisation.
+        let parsed = parse_settings(
+            r#"{"probes":[
+                {"name":"Default","url":"https://a.example"},
+                {"name":"Null","url":"https://n.example","expected_status":null},
+                {"name":"EmptyArr","url":"https://e.example","expected_status":[]},
+                {"name":"Int","url":"https://b.example","expected_status":204},
+                {"name":"Arr","url":"https://c.example","expected_status":[200,"300-399"]},
+                {"name":"Blank","url":"https://d.example","expected_status":"   "}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.probes[0].expected_status, None);
+        assert_eq!(parsed.probes[1].expected_status, None);
+        assert_eq!(parsed.probes[2].expected_status, None);
+        assert_eq!(parsed.probes[3].expected_status.as_deref(), Some("204"));
+        assert_eq!(
+            parsed.probes[4].expected_status.as_deref(),
+            Some("200, 300-399")
+        );
+        assert_eq!(parsed.probes[5].expected_status, None);
+        assert!(parsed.validate().is_ok());
+
+        // Malformed array items, negative/float numbers, and non-string/number shapes fail cleanly.
+        for bad_json in [
+            r#"{"probes":[{"name":"A","url":"https://a.example","expected_status":[""]}]}"#,
+            r#"{"probes":[{"name":"A","url":"https://a.example","expected_status":["   "]}]}"#,
+            r#"{"probes":[{"name":"A","url":"https://a.example","expected_status":["",""]}]}"#,
+            r#"{"probes":[{"name":"A","url":"https://a.example","expected_status":[200,""]}]}"#,
+            r#"{"probes":[{"name":"A","url":"https://a.example","expected_status":-200}]}"#,
+            r#"{"probes":[{"name":"A","url":"https://a.example","expected_status":200.5}]}"#,
+            r#"{"probes":[{"name":"A","url":"https://a.example","expected_status":true}]}"#,
+        ] {
+            assert!(
+                parse_settings(bad_json).is_err(),
+                "{bad_json} should fail deserialisation"
+            );
+        }
+
+        // Settings::merged rejects unknown probe keys and non-array probes on API updates.
+        assert!(
+            Settings::default()
+                .merged(&serde_json::json!({
+                    "probes": [{ "name": "A", "url": "https://a.example", "expectedStatus": "200" }]
+                }))
+                .is_err()
+        );
+        assert!(
+            Settings::default()
+                .merged(&serde_json::json!({ "probes": "not-an-array" }))
+                .is_err()
+        );
+
+        let serialised = serde_json::to_string(&parsed.probes[0]).unwrap();
+        assert!(!serialised.contains("expected_status"));
+
+        // Settings::validate rejects expected_status on tcp:// probes, newlines, and invalid specs.
+        let mut tcp_bad = Settings::default();
+        tcp_bad.probes.push(Probe {
+            name: "DB".into(),
+            url: "tcp://127.0.0.1:5432".into(),
+            expected_status: Some("200".into()),
+        });
+        assert!(tcp_bad.validate().unwrap_err().contains("http://"));
+
+        let mut nl_bad = Settings::default();
+        nl_bad.probes.push(Probe {
+            name: "API".into(),
+            url: "https://api.example".into(),
+            expected_status: Some("200\n".into()),
+        });
+        assert!(nl_bad.validate().is_err());
+
+        let mut spec_bad = Settings::default();
+        spec_bad.probes.push(Probe {
+            name: "API".into(),
+            url: "https://api.example".into(),
+            expected_status: Some("600".into()),
+        });
+        assert!(spec_bad.validate().unwrap_err().contains("expected status"));
     }
 
     #[test]
@@ -2239,7 +2986,11 @@ mod tests {
     fn validate_takes_web_addresses_in_any_letter_case() {
         let with_url = |url: &str| {
             let mut s = Settings::default();
-            s.probes[0].url = url.into();
+            s.probes.push(super::Probe {
+                name: "Site".into(),
+                url: url.into(),
+                expected_status: None,
+            });
             s.validate()
         };
         for url in [

@@ -15,12 +15,12 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
-use super::form::{self, AlertFields, ThresholdFields};
+use super::form::{self, AlertFields, CheckRow, ThresholdFields};
 use super::log::Log;
 use crate::alerts::TestAlertRequest;
 use crate::config::{
-    self, CompactCardPrefs, FlyoutPrefs, HudPrefs, MAX_PROBES, Settings, TempThresholds,
-    ThemeMode as ConfigThemeMode, UsageThresholds,
+    self, AlertRules, CompactCardPrefs, FlyoutPrefs, HudPrefs, MAX_PROBES, Settings,
+    TempThresholds, ThemeMode as ConfigThemeMode, UsageThresholds,
 };
 use crate::log::Line;
 use crate::native::ui::{
@@ -768,6 +768,7 @@ impl Inner {
             .map(|probe| Check {
                 name: probe.name.as_str().into(),
                 url: probe.url.as_str().into(),
+                expected_status: probe.expected_status.as_deref().unwrap_or_default().into(),
             })
             .collect();
         // Left alone when it already says the same, so a field being
@@ -783,10 +784,14 @@ impl Inner {
     }
 
     /// The service checks as typed.
-    fn check_rows(&self) -> Vec<(String, String)> {
+    fn check_rows(&self) -> Vec<CheckRow> {
         self.checks
             .iter()
-            .map(|check| (check.name.to_string(), check.url.to_string()))
+            .map(|check| CheckRow {
+                name: check.name.to_string(),
+                url: check.url.to_string(),
+                expected_status: check.expected_status.to_string(),
+            })
             .collect()
     }
 
@@ -831,6 +836,22 @@ impl Inner {
         form.set_alerts_cooldown(alerts.cooldown_seconds.to_string().into());
         form.set_alerts_webhook_url(alerts.webhook_url.as_str().into());
         form.set_alerts_webhook_format(alerts.webhook_format.as_str().into());
+        form.set_alerts_webhook_auth(alerts.webhook_authorization.as_str().into());
+        form.set_rule_cpu(alerts.rules.cpu);
+        form.set_rule_cpu_temp(alerts.rules.cpu_temp);
+        form.set_rule_gpu(alerts.rules.gpu);
+        form.set_rule_gpu_temp(alerts.rules.gpu_temp);
+        form.set_rule_memory(alerts.rules.memory);
+        form.set_rule_swap(alerts.rules.swap);
+        form.set_rule_disk(alerts.rules.disk);
+        form.set_rule_disk_temp(alerts.rules.disk_temp);
+        form.set_rule_disk_growth(alerts.rules.disk_growth);
+        form.set_rule_battery(alerts.rules.battery);
+        form.set_rule_pressure(alerts.rules.pressure);
+        form.set_rule_net_errors(alerts.rules.net_errors);
+        form.set_rule_probe(alerts.rules.probe);
+        form.set_rule_probe_slow(alerts.rules.probe_slow);
+        form.set_rule_probe_tls(alerts.rules.probe_tls);
         form.set_alerts_edits(form.get_alerts_edits().wrapping_add(1));
     }
 }
@@ -855,6 +876,24 @@ fn read_alerts(form: &Form) -> AlertFields {
         cooldown: form.get_alerts_cooldown().into(),
         webhook_url: form.get_alerts_webhook_url().into(),
         webhook_format: form.get_alerts_webhook_format().into(),
+        webhook_authorization: form.get_alerts_webhook_auth().into(),
+        rules: AlertRules {
+            cpu: form.get_rule_cpu(),
+            cpu_temp: form.get_rule_cpu_temp(),
+            gpu: form.get_rule_gpu(),
+            gpu_temp: form.get_rule_gpu_temp(),
+            memory: form.get_rule_memory(),
+            swap: form.get_rule_swap(),
+            disk: form.get_rule_disk(),
+            disk_temp: form.get_rule_disk_temp(),
+            disk_growth: form.get_rule_disk_growth(),
+            battery: form.get_rule_battery(),
+            pressure: form.get_rule_pressure(),
+            net_errors: form.get_rule_net_errors(),
+            probe: form.get_rule_probe(),
+            probe_slow: form.get_rule_probe_slow(),
+            probe_tls: form.get_rule_probe_tls(),
+        },
     }
 }
 
@@ -961,6 +1000,11 @@ fn listen(ui: &SettingsWindow, inner: &Rc<Inner>) {
                 problem: verdict.problem.into(),
             }
         }
+    });
+    form.on_is_tcp_probe(|url| {
+        url.trim()
+            .get(..6)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("tcp://"))
     });
     form.on_thresholds_verdict({
         let (ui, inner) = (ui.as_weak(), inner.clone());
@@ -1334,6 +1378,7 @@ fn listen(ui: &SettingsWindow, inner: &Rc<Inner>) {
             inner.checks.push(Check {
                 name: SharedString::default(),
                 url: "https://".into(),
+                expected_status: SharedString::default(),
             });
             let form = ui.global::<Form>();
             form.set_checks_edits(form.get_checks_edits().wrapping_add(1));
@@ -1396,6 +1441,25 @@ fn listen(ui: &SettingsWindow, inner: &Rc<Inner>) {
         }
     }));
     form.on_reset_alerts(with(|ui, inner| inner.fill_alerts_form(ui)));
+    form.on_enable_all_alert_rules(with(|ui, _| {
+        let form = ui.global::<Form>();
+        form.set_rule_cpu(true);
+        form.set_rule_cpu_temp(true);
+        form.set_rule_gpu(true);
+        form.set_rule_gpu_temp(true);
+        form.set_rule_memory(true);
+        form.set_rule_swap(true);
+        form.set_rule_disk(true);
+        form.set_rule_disk_temp(true);
+        form.set_rule_disk_growth(true);
+        form.set_rule_battery(true);
+        form.set_rule_pressure(true);
+        form.set_rule_net_errors(true);
+        form.set_rule_probe(true);
+        form.set_rule_probe_slow(true);
+        form.set_rule_probe_tls(true);
+        form.set_alerts_edits(form.get_alerts_edits().wrapping_add(1));
+    }));
     form.on_test_alert(with(|ui, inner| {
         let fields = read_alerts(&ui.global::<Form>());
         let verdict = form::alerts(&fields, &inner.state.borrow().saved);
@@ -1404,6 +1468,9 @@ fn listen(ui: &SettingsWindow, inner: &Rc<Inner>) {
                 desktop_notifications: Some(fields.desktop_notifications),
                 webhook_url: Some(fields.webhook_url.trim().to_string()),
                 webhook_format: Some(fields.webhook_format.trim().to_ascii_lowercase()),
+                webhook_authorization: Some(
+                    fields.webhook_authorization.trim_matches(' ').to_string(),
+                ),
             });
             inner.job(ui, Section::Alerts, "", work);
         }

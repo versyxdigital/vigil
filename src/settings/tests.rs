@@ -65,14 +65,17 @@ pub(super) fn settings() -> Settings {
             Probe {
                 name: "versyx.digital".into(),
                 url: "https://versyx.digital".into(),
+                expected_status: None,
             },
             Probe {
-                name: "status.edcs.app".into(),
-                url: "https://status.edcs.app/health".into(),
+                name: "status.example.com".into(),
+                url: "https://status.example.com/health".into(),
+                expected_status: Some("200".into()),
             },
             Probe {
                 name: "Router".into(),
                 url: "http://192.168.1.1/".into(),
+                expected_status: None,
             },
         ],
         ..Settings::default()
@@ -85,7 +88,7 @@ pub(super) fn log_lines(from: u64, count: u64) -> Vec<Line> {
         concat!(" INFO vigil: Vigil ", env!("CARGO_PKG_VERSION"), " started"),
         " INFO vigil::supervisor: Listening on localhost:4500",
         "DEBUG vigil::server::ws: A dashboard connected from 127.0.0.1:53122 (1 of 20)",
-        " WARN vigil::server::probes: status.edcs.app took 1840 ms to answer",
+        " WARN vigil::server::probes: status.example.com took 1840 ms to answer",
         " INFO vigil::server::control: Settings saved",
         "ERROR vigil::supervisor: Couldn't listen on 0.0.0.0:80: access denied (os error 10013)",
         " INFO vigil::supervisor: Listening on localhost:4500",
@@ -775,10 +778,11 @@ fn copy_and_paste_work_in_a_field() {
     assert_eq!(shown.form().get_log_filter(), "warnwarn");
 }
 
-/// Where the fourth check's name and address are typed on the Checks tab
-/// at the usual size.
-const FOURTH_NAME: (f32, f32) = (70.0, 206.0);
-const FOURTH_ADDRESS: (f32, f32) = (250.0, 206.0);
+/// Where the fourth check's name, address and expected status are typed on the
+/// Checks tab at the usual size.
+const FOURTH_NAME: (f32, f32) = (70.0, 338.0);
+const FOURTH_ADDRESS: (f32, f32) = (250.0, 338.0);
+const FOURTH_EXPECTED: (f32, f32) = (120.0, 366.0);
 
 #[test]
 fn a_check_is_added_typed_in_and_saved() {
@@ -808,6 +812,20 @@ fn a_check_is_added_typed_in_and_saved() {
     );
     shown.type_in("/nas.local/");
     assert_eq!(verdict(&shown).problem, "");
+
+    // Typing an invalid expected status blocks saving until fixed.
+    shown.click(FOURTH_EXPECTED.0, FOURTH_EXPECTED.1);
+    shown.type_in("999");
+    assert!(
+        verdict(&shown).problem.contains("100–599"),
+        "{}",
+        verdict(&shown).problem
+    );
+    for _ in 0..3 {
+        shown.press(Key::Backspace);
+    }
+    shown.type_in("200, 204");
+    assert_eq!(verdict(&shown).problem, "");
     shown.save("settings-checks-edited");
 
     shown.form().invoke_save_checks();
@@ -816,6 +834,7 @@ fn a_check_is_added_typed_in_and_saved() {
     probes.push(Probe {
         name: "NAS".into(),
         url: "https://nas.local/".into(),
+        expected_status: Some("200, 204".into()),
     });
     assert_eq!(
         shown.asked(),
@@ -839,6 +858,21 @@ fn a_check_is_added_typed_in_and_saved() {
         Instant::now(),
     );
     assert!(!verdict(&shown).dirty);
+
+    // Narrow 360 px Checks preview verifies two-line rows do not clip.
+    assert!(
+        shown
+            .form()
+            .invoke_is_tcp_probe("tcp://127.0.0.1:5432".into())
+    );
+    assert!(
+        !shown
+            .form()
+            .invoke_is_tcp_probe("https://example.com".into())
+    );
+    let narrow = Shown::new(360, 520, 1.0, true, CHECKS);
+    narrow.save("settings-checks-narrow");
+    assert_eq!((narrow.frame.width, narrow.frame.height), (360, 520));
 }
 
 #[test]
@@ -858,7 +892,7 @@ fn a_check_is_removed_and_discard_puts_it_back() {
     };
     assert_eq!(changes["probe_timeout"], json!(2.5));
     assert_eq!(changes["probes"].as_array().map(Vec::len), Some(2));
-    assert_eq!(changes["probes"][0]["name"], json!("status.edcs.app"));
+    assert_eq!(changes["probes"][0]["name"], json!("status.example.com"));
 
     // It came back refused, and the edit is discarded.
     shown.view.finished(
@@ -879,6 +913,27 @@ fn a_check_is_removed_and_discard_puts_it_back() {
     }
     shown.form().invoke_save_checks();
     assert_eq!(shown.asked(), []);
+}
+
+#[test]
+fn empty_checks_tab_renders_turnkey_empty_state() {
+    use slint::Model;
+
+    let (ui, surface) = surface::open(SettingsWindow::new).expect("the layout can be made");
+    ui.global::<Theme>().set_dark(true);
+    ui.global::<Form>().set_tab(CHECKS);
+    surface.resize(420, 520, 1.0);
+    let view = View::new(ui, status("localhost", 4500), Settings::default(), |_| {});
+    let mut frame = Frame::default();
+    surface::tick();
+    surface.paint(&mut frame);
+    save_preview(&frame, "settings-checks-empty");
+    assert_eq!((frame.width, frame.height), (420, 520));
+    assert_eq!(view.ui().global::<Form>().get_checks().row_count(), 0);
+    assert_eq!(
+        frame.pixels[(16 * frame.width + 200) as usize].rgb(),
+        [0x18, 0x18, 0x1e]
+    );
 }
 
 #[test]
@@ -918,15 +973,29 @@ fn thresholds_and_alerts_can_be_saved_and_tested() {
 
     let form = shown.form();
     form.set_alerts_webhook_url("https://ntfy.sh/vigil-test".into());
+    form.set_alerts_webhook_auth("Bearer tk_preview_123".into());
+    form.set_rule_swap(false);
+    form.set_rule_probe_tls(false);
+    form.set_alerts_rules_open(true);
     form.set_alerts_edits(form.get_alerts_edits() + 1);
-    form.invoke_test_alert();
+    shown.paint();
+
+    shown.form().invoke_test_alert();
     let asked = shown.asked();
     assert_eq!(asked.len(), 1);
     let Request::Job(job) = &asked[0] else {
         panic!("expected a test job");
     };
     assert_eq!(job.section, Section::Alerts);
-    assert!(matches!(job.work, Work::TestAlert(_)));
+    match &job.work {
+        Work::TestAlert(req) => {
+            assert_eq!(
+                req.webhook_authorization.as_deref(),
+                Some("Bearer tk_preview_123")
+            );
+        }
+        other => panic!("expected TestAlert, got {other:?}"),
+    }
 
     shown.view.finished(
         Section::Alerts,
@@ -939,6 +1008,57 @@ fn thresholds_and_alerts_can_be_saved_and_tested() {
         shown.form().get_alerts_note().text,
         "Test alert sent to webhook."
     );
+
+    // Save emits minimal alerts.rules diff + webhook_authorization.
+    shown.form().invoke_save_alerts();
+    let asked = shown.asked();
+    assert_eq!(asked.len(), 1);
+    let Request::Job(job) = &asked[0] else {
+        panic!("expected a save alerts job");
+    };
+    assert_eq!(job.section, Section::Alerts);
+    let Work::Change(changes) = &job.work else {
+        panic!("expected Change work");
+    };
+    assert_eq!(
+        changes["alerts"]["webhook_authorization"],
+        json!("Bearer tk_preview_123")
+    );
+    assert_eq!(
+        changes["alerts"]["rules"],
+        json!({ "swap": false, "probe_tls": false })
+    );
+
+    // "All on" re-enables all 15 alert rules and updates the dirty diff.
+    let form = shown.form();
+    form.invoke_enable_all_alert_rules();
+    assert!(form.get_rule_swap());
+    assert!(form.get_rule_probe_tls());
+    let verdict = form.invoke_alerts_verdict(form.get_alerts_edits(), 0);
+    assert!(verdict.dirty && verdict.problem.is_empty());
+
+    // Tall 420 px and narrow 360 px previews render Alerts with expanded rules cleanly.
+    let mut expanded = Shown::new(420, 1180, 1.0, true, ALERTS);
+    let ef = expanded.form();
+    ef.set_alerts_webhook_url("https://ntfy.sh/vigil-test".into());
+    ef.set_alerts_webhook_auth("Bearer tk_preview_123".into());
+    ef.set_rule_swap(false);
+    ef.set_rule_probe_tls(false);
+    ef.set_alerts_rules_open(true);
+    ef.set_alerts_edits(ef.get_alerts_edits() + 1);
+    expanded.paint();
+    expanded.save("settings-alerts-rules");
+
+    let mut narrow = Shown::new(360, 1180, 1.0, true, ALERTS);
+    let nf = narrow.form();
+    nf.set_alerts_webhook_url("https://ntfy.sh/vigil-test".into());
+    nf.set_alerts_webhook_auth("Bearer tk_narrow".into());
+    nf.set_rule_swap(false);
+    nf.set_alerts_rules_open(true);
+    nf.set_alerts_edits(nf.get_alerts_edits() + 1);
+    narrow.paint();
+    narrow.save("settings-alerts-rules-narrow");
+    assert_eq!((narrow.frame.width, narrow.frame.height), (360, 1180));
 }
 
 #[test]

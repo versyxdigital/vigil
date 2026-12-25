@@ -68,4 +68,65 @@ describe("CompactServices", () => {
     expect(restored.find(".head-button").attributes("aria-expanded")).toBe("true");
     restored.unmount();
   });
+
+  it("surfaces expected-status mismatches with critical code pills and HTTP fallbacks", async () => {
+    stubFetch({
+      probes: [
+        {
+          name: "Site",
+          url: "https://example.com",
+          ok: true,
+          status_code: 200,
+          latency_ms: 24,
+          error: null,
+        },
+        {
+          name: "Health API",
+          url: "https://api.example.com/health",
+          ok: false,
+          status_code: 302,
+          expected_status: "200",
+          latency_ms: 40,
+          error: "expected 200",
+        },
+        {
+          name: "Gateway",
+          url: "https://gw.example.com",
+          ok: false,
+          status_code: 503,
+          latency_ms: 60,
+          error: null,
+        },
+        {
+          name: "Loop",
+          url: "https://loop.example.com",
+          ok: false,
+          status_code: 302,
+          expected_status: "302",
+          latency_ms: 90,
+          error: "too many redirects",
+        },
+      ],
+    });
+    const pinia = createPinia();
+    setActivePinia(pinia);
+
+    const wrapper = mount(CompactServices, {
+      global: { plugins: [pinia], stubs: ["FontAwesomeIcon"] },
+    });
+    await flushPromises();
+
+    // Collapsed view auto-surfaces the offline rows while hiding the healthy row.
+    const rows = wrapper.findAll(".service-row");
+    expect(rows).toHaveLength(3);
+    expect(rows[0].find(".code").classes()).toContain("is-mismatch");
+    expect(rows[0].find(".code").attributes("title")).toBe("HTTP 302 (expected 200)");
+    expect(rows[0].find(".latency.error").text()).toBe("expected 200");
+    expect(rows[1].find(".code").classes()).toContain("is-mismatch");
+    expect(rows[1].find(".latency.error").text()).toBe("HTTP 503");
+    expect(rows[2].find(".code").attributes("title")).toBe("HTTP 302 (too many redirects)");
+    expect(rows[2].find(".latency.error").text()).toBe("too many redirects");
+
+    wrapper.unmount();
+  });
 });

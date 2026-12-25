@@ -8,6 +8,7 @@ import type { UsageThresholds, WarningThresholds } from "@/utilities/usage";
 export interface Probe {
   name: string;
   url: string;
+  expected_status?: string;
 }
 
 export interface TempThresholds {
@@ -16,6 +17,25 @@ export interface TempThresholds {
   disk: WarningThresholds;
 }
 
+export type AlertRuleKey =
+  | "cpu"
+  | "cpu_temp"
+  | "gpu"
+  | "gpu_temp"
+  | "memory"
+  | "swap"
+  | "disk"
+  | "disk_temp"
+  | "disk_growth"
+  | "battery"
+  | "pressure"
+  | "net_errors"
+  | "probe"
+  | "probe_slow"
+  | "probe_tls";
+
+export type AlertRules = Record<AlertRuleKey, boolean>;
+
 export interface AlertSettings {
   enabled: boolean;
   desktop_notifications: boolean;
@@ -23,12 +43,15 @@ export interface AlertSettings {
   cooldown_seconds: number;
   webhook_url: string;
   webhook_format: string;
+  webhook_authorization?: string;
+  rules?: Partial<AlertRules>;
 }
 
 export interface TestAlertRequest {
   desktop_notifications?: boolean;
   webhook_url?: string;
   webhook_format?: string;
+  webhook_authorization?: string;
 }
 
 /** The settings file, key for key. */

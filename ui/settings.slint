@@ -30,6 +30,7 @@ export struct LogRow {
 export struct Check {
     name: string,
     url: string,
+    expected-status: string,
 }
 
 // What the program makes of a form as it stands: whether it differs from
@@ -189,6 +190,7 @@ export global Form {
     in property <bool> checks-busy;
     in property <Note> checks-note;
     pure callback checks-verdict(/* timeout */ string, /* edits */ int, /* revision */ int) -> Verdict;
+    pure callback is-tcp-probe(/* url */ string) -> bool;
     callback add-check();
     callback remove-check(int);
     callback save-checks();
@@ -224,6 +226,24 @@ export global Form {
     in-out property <string> alerts-cooldown;
     in-out property <string> alerts-webhook-url;
     in-out property <string> alerts-webhook-format;
+    in-out property <string> alerts-webhook-auth;
+    in-out property <bool> alerts-webhook-auth-reveal;
+    in-out property <bool> alerts-rules-open;
+    in-out property <bool> rule-cpu: true;
+    in-out property <bool> rule-cpu-temp: true;
+    in-out property <bool> rule-gpu: true;
+    in-out property <bool> rule-gpu-temp: true;
+    in-out property <bool> rule-memory: true;
+    in-out property <bool> rule-swap: true;
+    in-out property <bool> rule-disk: true;
+    in-out property <bool> rule-disk-temp: true;
+    in-out property <bool> rule-disk-growth: true;
+    in-out property <bool> rule-battery: true;
+    in-out property <bool> rule-pressure: true;
+    in-out property <bool> rule-net-errors: true;
+    in-out property <bool> rule-probe: true;
+    in-out property <bool> rule-probe-slow: true;
+    in-out property <bool> rule-probe-tls: true;
     in-out property <int> alerts-edits;
     in property <bool> alerts-busy;
     in property <Note> alerts-note;
@@ -232,6 +252,7 @@ export global Form {
     pure callback alerts-verdict(/* edits */ int, /* revision */ int) -> Verdict;
     callback save-alerts();
     callback reset-alerts();
+    callback enable-all-alert-rules();
     callback test-alert();
     callback snooze-alerts(int);
 
@@ -439,6 +460,7 @@ component Field inherits Rectangle {
     in property <string> placeholder;
     in property <bool> mono;
     in property <bool> invalid;
+    in property <bool> read-only;
     in property <InputType> input-type <=> input.input-type;
     callback edited(string);
     callback accepted();
@@ -447,14 +469,17 @@ component Field inherits Rectangle {
     border-radius: 6px;
     background: Theme.field;
     border-width: 1px;
-    border-color: root.invalid ? Theme.crit : input.has-focus ? Theme.accent
-        : hot.has-hover ? Theme.muted : Theme.field-border;
+    border-color: root.invalid ? Theme.crit : input.has-focus && !root.read-only ? Theme.accent
+        : hot.has-hover && !root.read-only ? Theme.muted : Theme.field-border;
+    opacity: root.read-only ? 0.55 : 1.0;
     forward-focus: input;
 
+    property <bool> wants-text-cursor: hot.has-hover && !root.read-only;
+    changed wants-text-cursor => {
+        Pointer.over-text = max(0, Pointer.over-text + (self.wants-text-cursor ? 1 : -1));
+    }
+
     hot := TouchArea {
-        changed has-hover => {
-            Pointer.over-text = max(0, Pointer.over-text + (self.has-hover ? 1 : -1));
-        }
         Rectangle {
             x: 7px;
             width: parent.width - 14px;
@@ -470,6 +495,7 @@ component Field inherits Rectangle {
                 overflow: clip;
             }
             input := TextInput {
+                read-only: root.read-only;
                 // How far the text is slid to the left to keep the cursor
                 // inside the box.
                 property <length> slid;
@@ -1853,42 +1879,84 @@ component ChecksPanel inherits Panel {
     glyph: Icons.heart-pulse;
 
     if Form.checks.length == 0: Help {
-        text: "No checks. The Services line on the dashboard stays hidden.";
+        text: "No service checks configured yet. Add an http://, https:// or tcp://host:port target below to monitor uptime, latency and TLS expiry.";
     }
     if Form.checks.length > 0: VerticalLayout {
-        spacing: 4px;
-        for check[index] in Form.checks: HorizontalLayout {
-            spacing: 4px;
-            Field {
-                width: (root.width - 22px) * 32%;
-                text: check.name;
-                placeholder: "Name";
-                edited(text) => {
-                    check.name = text;
-                    Form.checks-edits += 1;
+        spacing: 6px;
+        for check[index] in Form.checks: Rectangle {
+            border-radius: 6px;
+            border-width: 1px;
+            border-color: Theme.hair;
+            VerticalLayout {
+                padding: 6px;
+                spacing: 4px;
+                HorizontalLayout {
+                    spacing: 4px;
+                    Field {
+                        width: (root.width - 34px) * 32%;
+                        text: check.name;
+                        placeholder: "Name";
+                        edited(text) => {
+                            check.name = text;
+                            Form.checks-edits += 1;
+                        }
+                        accepted => {
+                            root.save();
+                        }
+                    }
+                    Field {
+                        horizontal-stretch: 1;
+                        text: check.url;
+                        mono: true;
+                        placeholder: "https://... or tcp://host:port";
+                        edited(text) => {
+                            check.url = text;
+                            Form.checks-edits += 1;
+                        }
+                        accepted => {
+                            root.save();
+                        }
+                    }
+                    Button {
+                        glyph: Icons.xmark;
+                        kind: 3;
+                        clicked => {
+                            Form.remove-check(index);
+                        }
+                    }
                 }
-                accepted => {
-                    root.save();
-                }
-            }
-            Field {
-                horizontal-stretch: 1;
-                text: check.url;
-                mono: true;
-                placeholder: "https://... or tcp://host:port";
-                edited(text) => {
-                    check.url = text;
-                    Form.checks-edits += 1;
-                }
-                accepted => {
-                    root.save();
-                }
-            }
-            Button {
-                glyph: Icons.xmark;
-                kind: 3;
-                clicked => {
-                    Form.remove-check(index);
+                HorizontalLayout {
+                    property <bool> tcp: Form.is-tcp-probe(check.url);
+                    spacing: 6px;
+                    Text {
+                        text: "Expect";
+                        font-size: 10px;
+                        font-weight: 500;
+                        color: Theme.muted;
+                        vertical-alignment: center;
+                    }
+                    Field {
+                        width: 112px;
+                        text: check.expected-status;
+                        mono: true;
+                        read-only: tcp && check.expected-status == "";
+                        placeholder: tcp ? "HTTP/HTTPS only" : "2xx–3xx";
+                        edited(text) => {
+                            check.expected-status = text;
+                            Form.checks-edits += 1;
+                        }
+                        accepted => {
+                            root.save();
+                        }
+                    }
+                    Text {
+                        horizontal-stretch: 1;
+                        text: tcp ? "TCP checks test socket connectivity" : "HTTP codes, ranges or classes";
+                        font-size: 9.5px;
+                        color: Theme.dim;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
                 }
             }
         }
@@ -1949,7 +2017,7 @@ component ChecksPanel inherits Panel {
         NoteLine {
             horizontal-stretch: 1;
             note: Form.checks-note;
-            hint: root.verdict.dirty ? root.verdict.problem : "";
+            hint: root.verdict.problem != "" ? root.verdict.problem : "";
             hint-is-problem: true;
         }
     }
@@ -2196,8 +2264,46 @@ component ThresholdsPanel inherits Panel {
     }
 }
 
+component RuleCell inherits Rectangle {
+    in property <string> label;
+    in property <bool> on;
+    in property <bool> enabled: true;
+    callback toggled();
+
+    horizontal-stretch: 1;
+    preferred-width: 0px;
+    height: 16px;
+
+    Toggle {
+        x: 0;
+        y: 0;
+        label: root.label;
+        on: root.on;
+        enabled: root.enabled;
+        toggled => {
+            root.toggled();
+        }
+    }
+}
+
 component AlertsPanel inherits Panel {
     property <Verdict> verdict: Form.alerts-verdict(Form.alerts-edits, Form.revision);
+    property <int> enabled-rules:
+        (Form.rule-cpu ? 1 : 0)
+        + (Form.rule-cpu-temp ? 1 : 0)
+        + (Form.rule-gpu ? 1 : 0)
+        + (Form.rule-gpu-temp ? 1 : 0)
+        + (Form.rule-memory ? 1 : 0)
+        + (Form.rule-swap ? 1 : 0)
+        + (Form.rule-disk ? 1 : 0)
+        + (Form.rule-disk-temp ? 1 : 0)
+        + (Form.rule-disk-growth ? 1 : 0)
+        + (Form.rule-battery ? 1 : 0)
+        + (Form.rule-pressure ? 1 : 0)
+        + (Form.rule-net-errors ? 1 : 0)
+        + (Form.rule-probe ? 1 : 0)
+        + (Form.rule-probe-slow ? 1 : 0)
+        + (Form.rule-probe-tls ? 1 : 0);
     function save() {
         if self.verdict.dirty && self.verdict.problem == "" && !Form.alerts-busy {
             Form.save-alerts();
@@ -2316,6 +2422,293 @@ component AlertsPanel inherits Panel {
                 picked(fmt) => {
                     Form.alerts-webhook-format = fmt;
                     Form.alerts-edits += 1;
+                }
+            }
+        }
+    }
+    VerticalLayout {
+        spacing: 4px;
+        Label {
+            text: "WEBHOOK AUTHORIZATION";
+        }
+        HorizontalLayout {
+            spacing: 6px;
+            Field {
+                horizontal-stretch: 1;
+                text <=> Form.alerts-webhook-auth;
+                mono: true;
+                input-type: Form.alerts-webhook-auth-reveal ? InputType.text : InputType.password;
+                placeholder: "Bearer <token> (optional)";
+                edited(_) => { Form.alerts-edits += 1; }
+                accepted => { root.save(); }
+            }
+            Button {
+                text: Form.alerts-webhook-auth-reveal ? "Hide" : "Show";
+                kind: 3;
+                clicked => {
+                    Form.alerts-webhook-auth-reveal = !Form.alerts-webhook-auth-reveal;
+                }
+            }
+        }
+        Help {
+            text: "Sent as the HTTP Authorization header on webhook requests (for example, private ntfy topics).";
+        }
+    }
+    Rule { }
+    VerticalLayout {
+        spacing: 6px;
+        HorizontalLayout {
+            spacing: 6px;
+            rules-toggle := Rectangle {
+                horizontal-stretch: 1;
+                height: 22px;
+                border-radius: 5px;
+                background: rules-area.has-hover ? Theme.hover : transparent;
+                rules-area := TouchArea {
+                    clicked => {
+                        Form.alerts-rules-open = !Form.alerts-rules-open;
+                    }
+                }
+                HorizontalLayout {
+                    padding-left: 4px;
+                    padding-right: 4px;
+                    spacing: 6px;
+                    VerticalLayout {
+                        alignment: center;
+                        Path {
+                            width: 8px;
+                            height: 8px;
+                            viewbox-width: 8;
+                            viewbox-height: 8;
+                            commands: Form.alerts-rules-open ? "M1 2.5L4 5.5L7 2.5" : "M2.5 1L5.5 4L2.5 7";
+                            stroke: Theme.muted;
+                            stroke-width: 1.4px;
+                        }
+                    }
+                    Label {
+                        text: "ALERT RULES";
+                    }
+                    Text {
+                        text: root.enabled-rules + "/15 enabled";
+                        font-family: Type.mono;
+                        font-size: 9.5px;
+                        color: root.enabled-rules < 15 ? Theme.accent : Theme.muted;
+                        vertical-alignment: center;
+                    }
+                    Rectangle {
+                        horizontal-stretch: 1;
+                    }
+                }
+            }
+            if root.enabled-rules < 15: VerticalLayout {
+                alignment: center;
+                Button {
+                    text: "All on";
+                    small: true;
+                    kind: 3;
+                    enabled: !Form.alerts-busy;
+                    clicked => {
+                        Form.enable-all-alert-rules();
+                    }
+                }
+            }
+        }
+        if Form.alerts-rules-open: Rectangle {
+            border-radius: 6px;
+            background: Theme.field;
+            border-width: 1px;
+            border-color: Theme.hair;
+            VerticalLayout {
+                padding: 8px;
+                spacing: 6px;
+                Label {
+                    text: "UTILISATION";
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    RuleCell {
+                        label: "CPU usage";
+                        on: Form.rule-cpu;
+                        enabled: !Form.alerts-busy;
+                        toggled => {
+                            Form.rule-cpu = !Form.rule-cpu;
+                            Form.alerts-edits += 1;
+                        }
+                    }
+                    RuleCell {
+                        label: "GPU usage";
+                        on: Form.rule-gpu;
+                        enabled: !Form.alerts-busy;
+                        toggled => {
+                            Form.rule-gpu = !Form.rule-gpu;
+                            Form.alerts-edits += 1;
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    RuleCell {
+                        label: "Memory";
+                        on: Form.rule-memory;
+                        enabled: !Form.alerts-busy;
+                        toggled => {
+                            Form.rule-memory = !Form.rule-memory;
+                            Form.alerts-edits += 1;
+                        }
+                    }
+                    RuleCell {
+                        label: "Disk space";
+                        on: Form.rule-disk;
+                        enabled: !Form.alerts-busy;
+                        toggled => {
+                            Form.rule-disk = !Form.rule-disk;
+                            Form.alerts-edits += 1;
+                        }
+                    }
+                }
+                Rule { }
+                Label {
+                    text: "TEMPERATURES";
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    RuleCell {
+                        label: "CPU temp";
+                        on: Form.rule-cpu-temp;
+                        enabled: !Form.alerts-busy;
+                        toggled => {
+                            Form.rule-cpu-temp = !Form.rule-cpu-temp;
+                            Form.alerts-edits += 1;
+                        }
+                    }
+                    RuleCell {
+                        label: "GPU temp";
+                        on: Form.rule-gpu-temp;
+                        enabled: !Form.alerts-busy;
+                        toggled => {
+                            Form.rule-gpu-temp = !Form.rule-gpu-temp;
+                            Form.alerts-edits += 1;
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    RuleCell {
+                        label: "Drive temp";
+                        on: Form.rule-disk-temp;
+                        enabled: !Form.alerts-busy;
+                        toggled => {
+                            Form.rule-disk-temp = !Form.rule-disk-temp;
+                            Form.alerts-edits += 1;
+                        }
+                    }
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        preferred-width: 0px;
+                    }
+                }
+                Rule { }
+                Label {
+                    text: "SYSTEM & NETWORK";
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    RuleCell {
+                        label: "Swap usage";
+                        on: Form.rule-swap;
+                        enabled: !Form.alerts-busy;
+                        toggled => {
+                            Form.rule-swap = !Form.rule-swap;
+                            Form.alerts-edits += 1;
+                        }
+                    }
+                    RuleCell {
+                        label: "Low battery";
+                        on: Form.rule-battery;
+                        enabled: !Form.alerts-busy;
+                        toggled => {
+                            Form.rule-battery = !Form.rule-battery;
+                            Form.alerts-edits += 1;
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    RuleCell {
+                        label: "Stall pressure";
+                        on: Form.rule-pressure;
+                        enabled: !Form.alerts-busy;
+                        toggled => {
+                            Form.rule-pressure = !Form.rule-pressure;
+                            Form.alerts-edits += 1;
+                        }
+                    }
+                    RuleCell {
+                        label: "Net errors";
+                        on: Form.rule-net-errors;
+                        enabled: !Form.alerts-busy;
+                        toggled => {
+                            Form.rule-net-errors = !Form.rule-net-errors;
+                            Form.alerts-edits += 1;
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    RuleCell {
+                        label: "Disk growth";
+                        on: Form.rule-disk-growth;
+                        enabled: !Form.alerts-busy;
+                        toggled => {
+                            Form.rule-disk-growth = !Form.rule-disk-growth;
+                            Form.alerts-edits += 1;
+                        }
+                    }
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        preferred-width: 0px;
+                    }
+                }
+                Rule { }
+                Label {
+                    text: "SERVICE CHECKS";
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    RuleCell {
+                        label: "Outages";
+                        on: Form.rule-probe;
+                        enabled: !Form.alerts-busy;
+                        toggled => {
+                            Form.rule-probe = !Form.rule-probe;
+                            Form.alerts-edits += 1;
+                        }
+                    }
+                    RuleCell {
+                        label: "Slow checks";
+                        on: Form.rule-probe-slow;
+                        enabled: !Form.alerts-busy;
+                        toggled => {
+                            Form.rule-probe-slow = !Form.rule-probe-slow;
+                            Form.alerts-edits += 1;
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    RuleCell {
+                        label: "TLS expiry";
+                        on: Form.rule-probe-tls;
+                        enabled: !Form.alerts-busy;
+                        toggled => {
+                            Form.rule-probe-tls = !Form.rule-probe-tls;
+                            Form.alerts-edits += 1;
+                        }
+                    }
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        preferred-width: 0px;
+                    }
                 }
             }
         }
@@ -2904,7 +3297,7 @@ component DiagnosticsPanel inherits Panel {
     glyph: Icons.clipboard;
 
     Help {
-        text: "Copy a privacy-safe Markdown summary of system metrics, service probes and recent incidents. API tokens and webhook URLs are omitted.";
+        text: "Copy a privacy-safe Markdown summary of system metrics, service probes and recent incidents. API tokens, webhook URLs and authorisation headers are omitted.";
     }
     HorizontalLayout {
         spacing: 8px;
