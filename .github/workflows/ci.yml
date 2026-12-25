@@ -6,8 +6,8 @@ on:
   pull_request:
 
 jobs:
-  # The Vue dashboard in web/: type check and unit tests. The Rust jobs
-  # below build it again (via build.rs) to embed it.
+  # The Vue dashboard in web/: type check, unit tests, build, and Playwright
+  # E2E smoke tests. The Rust jobs below build it again (via build.rs) to embed it.
   dashboard:
     name: dashboard
     runs-on: ubuntu-latest
@@ -27,6 +27,40 @@ jobs:
       - run: npm run type-check
       - run: npx vitest run --environment jsdom --root src/
       - run: npm run build-only
+
+      - name: Resolve Playwright version
+        id: playwright-version
+        run: |
+          version=$(node -p "require('./node_modules/@playwright/test/package.json').version")
+          [ -n "$version" ]
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Playwright browsers
+        id: playwright-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ runner.arch }}-chromium-headless-shell-${{ steps.playwright-version.outputs.version }}
+
+      - name: Install Playwright Chromium
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
+        run: npx playwright install --only-shell chromium
+
+      - name: Install Playwright OS dependencies
+        run: npx playwright install-deps chromium-headless-shell
+
+      - name: Run Playwright E2E smoke tests
+        id: e2e
+        run: npm run test:e2e
+
+      - name: Upload Playwright test results
+        if: failure() && steps.e2e.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-test-results
+          path: web/test-results/
+          if-no-files-found: ignore
+          retention-days: 7
 
   build:
     name: ${{ matrix.os }}

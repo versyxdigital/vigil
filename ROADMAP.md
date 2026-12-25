@@ -2,7 +2,7 @@
 
 This document tracks prioritised features, compact desktop ergonomics, HUD strip
 upgrades, telemetry parity, and platform improvements for **Vigil** (current
-release: **v1.10.0**).
+release: **v1.10.1**).
 
 > **For contributors & AI coding agents:** Consult this roadmap before planning
 > or scoping new feature work, work through prioritised milestones in order
@@ -148,21 +148,21 @@ Vigil ships as one self-contained Rust binary organised across three surfaces:
 
 ---
 
-## 10. Codebase Hygiene & Verification Hardening *(Next Up)*
+## 10. Codebase Hygiene & Verification Hardening *(Shipped in v1.10.1)*
 
-- `[ ]` **Dead-Code Sweep & Dashboard Documentation Sync**
+- `[x]` **Dead-Code Sweep & Dashboard Documentation Sync** *(v1.10.1)*
   - **Target layers:** `web-dashboard`
-  - **Scope:** Audit `web/src/` for any remaining unused components, exports, helpers, or styles, and remove stale references in `docs/the-dashboard.md` to already-removed legacy files (`SortToolbar`, `plugins/websocket.ts`, `injection.ts`, `enums/SystemMetrics`).
-- `[ ]` **Backend Unit-Test Coverage Gaps**
+  - **Scope:** Removed unused `web/src/interfaces/ColorMap.ts`, legacy helpers/types/actions (`mapTextContrast`, `mapSpeedtestColor`, `SystemMetrics`/`SystemMetric`/`SystemMetricTrack`, `useSystemStore::setConnectionType`, `useThemeStore::getActiveTheme`, unused `HttpMaker` verb methods, dead `BarChart`/`PieChart`/`DataTable` props and vertical/nested modes, duplicate `formatAdapterRate`), unused `@fortawesome/free-regular-svg-icons` dependency, 34 unused Font Awesome icon imports, dead SCSS/duplicate dark-theme rules, and stale legacy references/`## Leftovers` in `docs/the-dashboard.md`; added `color-map` and bidirectional `icons` registry unit tests.
+- `[x]` **Backend Unit-Test Coverage Gaps** *(v1.10.1)*
   - **Target layers:** `collector-core`
-  - **Scope:** Add focused unit tests covering the remaining untested modules noted in `docs/ARCHITECTURE.md`: WebSocket upgrade, connection-cap, and push/close paths (`src/server/ws.rs`), single-use worker ID issuance and expiry (`src/server/worker.rs`), `control::guard` exercised as full axum middleware (`src/server/control.rs`), and direct process-collector coverage (`collect_top`, `collect_top_cpu`, `collect_top_gpu`, `detect_pss` in `src/metrics/process.rs`).
-- `[ ]` **Playwright E2E Smoke Suite in CI**
+  - **Scope:** Added unit tests covering WebSocket upgrades, capacity caps (preserving worker IDs on `503`), `POST /worker` end-to-end handshake, live `WsSystemView` push/interval updates, client/abrupt close, `1001` shutdown close, and `1008` auth-epoch close (`src/server/ws.rs`); single-use worker ID generation, claiming, and expiry (`src/server/worker.rs`); `control::guard` exercised end-to-end as axum middleware on `private_router` (`src/server/control.rs`); and direct `collect_top`, `collect_top_cpu`, `collect_top_gpu`, `detect_pss`, `smaps_rollup` PSS parsing, ascending PSS detection, and streaming PSS top-N bound coverage (`src/metrics/process.rs`).
+- `[x]` **Playwright E2E Smoke Suite in CI** *(v1.10.1)*
   - **Target layers:** `web-dashboard`
-  - **Scope:** Wire `npm run test:e2e` (`web/e2e/dashboard.spec.ts`) into `.github/workflows/ci.yml` with cached Chromium setup so full-layout, compact-layout, live/static switching, and reconnect/quiet-feed watchdog flows run automatically on every PR and branch push; update `README.md`, `web/README.md`, and `docs/ARCHITECTURE.md`.
+  - **Scope:** Wired `npm run test:e2e` (`web/e2e/dashboard.spec.ts`) into `.github/workflows/ci.yml`'s `dashboard` job with OS/arch/version-keyed `chromium-headless-shell` caching, failure-only trace artifact upload, interactive live ↔ static navbar toggle coverage, compact-window `pageerror` checks, and deterministic disconnect reconnects; synced `README.md`, `web/README.md`, `docs/the-dashboard.md`, `docs/ARCHITECTURE.md`, and `AGENTS.md`.
 
 ---
 
-## 11. Flexible Alerting, Probes & Turnkey Defaults *(Planned)*
+## 11. Flexible Alerting, Probes & Turnkey Defaults *(Next Up)*
 
 - `[ ]` **Turnkey First-Run Polish with Empty Default Probes**
   - **Target layers:** `collector-core`, `native-desktop`, `web-dashboard`

@@ -9,6 +9,7 @@ Reference details for the `vigil-verify-release` skill.
    - `npm run type-check` (`vue-tsc --noEmit -p tsconfig.vitest.json --composite false`)
    - `npx vitest run --environment jsdom --root src/`
    - `npm run build-only` (`vite build`)
+   - Cached Playwright Chromium setup + `npm run test:e2e` (`web/e2e/dashboard.spec.ts`)
 2. **`build` job (`ubuntu-latest`, `windows-latest`, `macos-latest`, stable Rust + Node 22)**:
    - `cargo fmt --check`
    - `cargo clippy --all-targets -- -D warnings`

@@ -30,12 +30,16 @@ impl WorkerRegistry {
     }
 
     pub fn issue(self: &Arc<Self>) -> String {
+        self.issue_with_expiry(EXPIRY)
+    }
+
+    fn issue_with_expiry(self: &Arc<Self>, expiry: Duration) -> String {
         let id = generate_id();
         self.ids().insert(id.clone());
         let this = Arc::clone(self);
         let expire_id = id.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(EXPIRY).await;
+            tokio::time::sleep(expiry).await;
             // Best-effort cleanup. If the WS handler already claimed the
             // token, this is a no-op. If it hasn't, the token is now
             // dead and any future ``/connect?id=...`` rejects.
@@ -58,4 +62,68 @@ pub fn generate_id() -> String {
     // OS has no entropy source at all, which no supported platform lacks.
     getrandom::fill(&mut buf).expect("OS random number generator unavailable");
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use super::{WorkerRegistry, generate_id};
+
+    #[test]
+    fn generate_id_produces_unique_url_safe_tokens() {
+        let a = generate_id();
+        let b = generate_id();
+        // 32 random bytes base64url-encoded without padding is always 43 chars.
+        assert_eq!(a.len(), 43);
+        assert_eq!(b.len(), 43);
+        assert_ne!(a, b);
+        assert!(
+            a.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_'),
+            "unexpected character in token: {a}"
+        );
+    }
+
+    #[tokio::test]
+    async fn issue_and_claim_are_single_use_and_independent() {
+        let registry = Arc::new(WorkerRegistry::new());
+        let first = registry.issue();
+        let second = registry.issue();
+        assert_ne!(first, second);
+
+        assert!(!registry.claim("unknown-worker-id"));
+        assert!(registry.claim(&first));
+        // Second claim of the same ID fails without disturbing other issued IDs.
+        assert!(!registry.claim(&first));
+        assert!(registry.claim(&second));
+        assert!(!registry.claim(&second));
+    }
+
+    #[tokio::test]
+    async fn unclaimed_worker_id_expires_and_claimed_cleanup_is_harmless() {
+        let registry = Arc::new(WorkerRegistry::new());
+        let claimed = registry.issue_with_expiry(Duration::from_millis(35));
+        let expired = registry.issue_with_expiry(Duration::from_millis(35));
+
+        assert!(registry.claim(&claimed));
+        assert!(registry.ids().contains(&expired));
+
+        // Wait until the expiry task removes the unclaimed token (bounded so
+        // slow CI hosts never flake).
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while registry.ids().contains(&expired) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            !registry.ids().contains(&expired),
+            "unclaimed worker id should have expired"
+        );
+        assert!(!registry.claim(&expired));
+
+        // Issuing a fresh token after earlier expiry tasks have run still works.
+        let fresh = registry.issue_with_expiry(Duration::from_secs(5));
+        assert!(registry.claim(&fresh));
+    }
 }

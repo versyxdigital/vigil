@@ -67,7 +67,7 @@ const probes = {
 const timers = new Set<ReturnType<typeof setInterval>>();
 
 /** Sends a reading now and one a second while the page keeps the socket. */
-function stream(socket: WebSocketRoute) {
+function stream(socket: WebSocketRoute, onClosed?: () => void) {
   let cpu = 10;
   const send = () => {
     try {
@@ -78,7 +78,10 @@ function stream(socket: WebSocketRoute) {
   };
   const timer = setInterval(send, 1000);
   timers.add(timer);
-  socket.onClose(() => clearInterval(timer));
+  socket.onClose(() => {
+    clearInterval(timer);
+    onClosed?.();
+  });
   send();
 }
 
@@ -98,9 +101,10 @@ function fallsQuiet(socket: WebSocketRoute) {
 }
 
 /**
- * Answers the page's calls to the collector: /system, /probes, /worker
- * and the /connect feed, which ``feed`` is handed (with how many sockets
- * came before it). /control answers 404, as on the public server.
+ * Answers the page's calls to the collector: /system, /probes, /events,
+ * /history, /auth/status, /worker and the /connect feed, which ``feed`` is
+ * handed (with how many sockets came before it). /control answers 404, as
+ * on the public server.
  */
 async function collector(page: Page, feed: (socket: WebSocketRoute, before: number) => void) {
   const calls = { system: 0, worker: 0, sockets: 0 };
@@ -238,7 +242,44 @@ test("shows the cards without the live charts in static mode", async ({ page }) 
   expect(seen).toEqual([]);
 });
 
+test("switches cleanly between live and static modes via the navbar toggle", async ({ page }) => {
+  const seen = errors(page);
+  let firstSocketClosed = false;
+  const calls = await collector(page, (socket, before) => {
+    stream(socket, before === 0 ? () => (firstSocketClosed = true) : undefined);
+  });
+
+  await page.goto("/");
+  await expect(chip(page)).toHaveText("LIVE");
+  await expect(page.locator(".header-title", { hasText: "Network Traffic" })).toBeVisible();
+  expect(calls.worker).toBe(1);
+
+  const modeToggle = page.locator(".nav-toggle");
+  await modeToggle.click();
+
+  await expect(chip(page)).toHaveText("STATIC");
+  await expect.poll(() => firstSocketClosed).toBe(true);
+  await expect(page.locator(".metric-row", { hasText: "UPTIME" })).toContainText("4 days");
+  for (const title of liveCharts) {
+    await expect(page.locator(".header-title", { hasText: title })).toHaveCount(0);
+  }
+  const storedStatic = await page.evaluate(() => localStorage.getItem("system"));
+  expect(JSON.parse(storedStatic ?? "{}")).toMatchObject({ connectionType: "http" });
+
+  await modeToggle.click();
+
+  await expect(chip(page)).toHaveText("LIVE");
+  await expect(page.locator(".header-title", { hasText: "Network Traffic" })).toBeVisible();
+  await expect(page.locator(".metric-row", { hasText: "UPTIME" })).toContainText("1 day, 6 hrs");
+  expect(calls.worker).toBe(2);
+  expect(calls.sockets).toBe(2);
+  const storedLive = await page.evaluate(() => localStorage.getItem("system"));
+  expect(JSON.parse(storedLive ?? "{}")).toMatchObject({ connectionType: "websocket" });
+  expect(seen).toEqual([]);
+});
+
 test("uses thresholds from the live reading in the compact window", async ({ page }) => {
+  const seen = errors(page);
   await page.setViewportSize({ width: 420, height: 650 });
   await page.addInitScript(() => Object.assign(window, { ipc: { postMessage() {} } }));
   await collector(page, (socket) => {
@@ -258,19 +299,23 @@ test("uses thresholds from the live reading in the compact window", async ({ pag
   await expect(cpu).toHaveClass(/usage-critical/);
   await expect(cpu.getByTitle("CPU utilisation: critical")).toHaveText("70.0%");
   await expect(cpu.locator(".value-number")).toHaveCSS("color", "rgb(248, 113, 113)");
+  expect(seen).toEqual([]);
 });
 
 test("reconnects on its own when the feed is lost", async ({ page }) => {
   const seen = errors(page);
+  let firstSocket: WebSocketRoute | undefined;
   const calls = await collector(page, (socket, before) => {
     if (before > 0) return stream(socket);
-    // The first one: a reading, then the collector restarts.
+    // The first one: a reading, then closed deterministically once LIVE.
+    firstSocket = socket;
     socket.send(JSON.stringify(reading(10)));
-    setTimeout(() => socket.close({ code: 1001, reason: "server shutting down" }), 1500);
   });
 
   await page.goto("/");
   await expect(chip(page)).toHaveText("LIVE");
+
+  firstSocket!.close({ code: 1001, reason: "server shutting down" });
 
   await expect(chip(page)).toHaveText("RECONNECTING");
   // The cards stay, on /system's answer, while the charts wait for frames.

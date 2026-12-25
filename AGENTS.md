@@ -48,11 +48,12 @@ npm ci
 npm run type-check
 npx vitest run --environment jsdom --root src/
 npm run build-only
+npm run test:e2e
 ```
 
 `npm run test:e2e` is a Playwright smoke test of the dashboard against a
-mocked API. It isn't in CI. Run `npx playwright install chromium` once
-before it.
+mocked API. CI runs it in headless Chromium inside the `dashboard` job;
+locally, run `npx playwright install chromium` once before it.
 
 Things worth knowing:
 

@@ -641,11 +641,4 @@ onUnmounted(() => {
   font-size: 10px;
   letter-spacing: 0.04em;
 }
-
-body[data-theme="dark"] .dio-chart-wrapper :deep(.rt-axis line) {
-  stroke: var(--border-default);
-}
-body[data-theme="dark"] .dio-chart-wrapper :deep(.rt-axis text) {
-  fill: var(--text-muted);
-}
 </style>

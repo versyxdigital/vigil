@@ -69,22 +69,27 @@ Checks (CI runs these):
 npm run type-check                               # vue-tsc
 npx vitest run --environment jsdom --root src/   # unit tests
 npm run build-only                               # what build.rs runs; output in dist/
+npm run test:e2e                                 # Playwright smoke test in Chromium
 ```
 
 The unit tests sit next to the code, in `__tests__` folders under
-`src/components`, `src/composables`, `src/stores` and `src/utilities`.
+`src/components`, `src/composables`, `src/plugins`, `src/stores`,
+`src/utilities` and `src/views`.
 `npm run test:unit` runs them in watch mode.
 
 `npm run test:e2e` is a smoke test in a real browser
 ([e2e/dashboard.spec.ts](e2e/dashboard.spec.ts)): it loads the dashboard
-live and static, and checks that it reconnects after the live feed is
-lost or goes quiet. It answers every call to Vigil itself, so it needs
-no Vigil running. Playwright starts the dev server on port 8888 for it,
-or uses one already running there. Run `npx playwright install chromium`
-once first. CI doesn't run it. Where Playwright's own Chromium won't
-install (seen with very new Node.js versions), run it in an installed
-Google Chrome instead, with a config of your own that extends
-`playwright.config.ts` and sets `use.channel` to `"chrome"`.
+in full and compact layouts, switches between live and static modes, and
+checks that it reconnects after the live feed is lost or goes quiet. It
+answers every call to Vigil itself, so it needs no Vigil running.
+Playwright starts the dev server on port 8888 for it, or uses one
+already running there (stop any local `npm run dev` on 8888 first so
+Playwright uses its own discard proxy). Run `npx playwright install
+chromium` once first locally; CI runs it in headless Chromium with a
+cached browser install in the `dashboard` job. Where Playwright's own
+Chromium won't install (seen with very new Node.js versions), run it in
+an installed Google Chrome instead, with a config of your own that
+extends `playwright.config.ts` and sets `use.channel` to `"chrome"`.
 
 ## Build-time settings
 

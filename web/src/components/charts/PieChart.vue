@@ -8,7 +8,6 @@ type Slice = { name: string; color: string; y: number };
 const props = withDefaults(
   defineProps<{
     id: string;
-    title?: string;
     series: Slice[];
     unit?: string;
   }>(),
@@ -296,26 +295,5 @@ const activeArc = computed(
   font-variant-numeric: tabular-nums;
   font-size: 0.7rem;
   color: var(--text-muted);
-}
-
-body[data-theme="dark"] .donut-track {
-  stroke: var(--bg-elevated);
-}
-body[data-theme="dark"] .donut-center-label,
-body[data-theme="dark"] .donut-center-sub {
-  color: var(--text-muted);
-}
-body[data-theme="dark"] .donut-center-value {
-  color: var(--text-primary);
-}
-body[data-theme="dark"] .legend-name {
-  color: var(--text-secondary);
-}
-body[data-theme="dark"] .legend-pct {
-  color: var(--text-muted);
-}
-body[data-theme="dark"] .legend-item:hover,
-body[data-theme="dark"] .legend-item.active {
-  background: var(--bg-elevated);
 }
 </style>

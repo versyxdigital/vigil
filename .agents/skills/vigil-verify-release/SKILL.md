@@ -2,9 +2,9 @@
 name: vigil-verify-release
 description: >-
   Use this skill before completing a task, opening a PR, or cutting a release
-  to run Vigil's full Rust and Vue CI checks, optional Playwright E2E and
-  headless Slint preview checks, release binary smoke test, and documentation
-  consistency audit.
+  to run Vigil's full Rust and Vue CI checks (including Playwright E2E),
+  optional headless Slint preview checks, release binary smoke test, and
+  documentation consistency audit.
 ---
 
 # Vigil Verification & Release Readiness
@@ -30,8 +30,8 @@ pwsh -File .agents/skills/vigil-verify-release/scripts/verify-all.ps1
 # Rust-only fast check (when web/ was not modified):
 pwsh -File .agents/skills/vigil-verify-release/scripts/verify-all.ps1 -RustOnly
 
-# Full pre-PR / pre-release check (+ Slint previews + release binary smoke test):
-pwsh -File .agents/skills/vigil-verify-release/scripts/verify-all.ps1 -Previews -Smoke
+# Full pre-PR / pre-release check (+ Playwright E2E + Slint previews + release binary smoke test):
+pwsh -File .agents/skills/vigil-verify-release/scripts/verify-all.ps1 -E2e -Previews -Smoke
 ```
 
 Optional extras when relevant:

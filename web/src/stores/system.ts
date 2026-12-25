@@ -712,9 +712,6 @@ export const useSystemStore = defineStore("system", {
         LONG_HISTORY_LENGTH,
       );
     },
-    setConnectionType(type: ConnectionTypes) {
-      this.connectionType = type;
-    },
     formatBarChartDataForSystem(
       series: Array<ProcessInformation>,
       key: ProcessMetric,

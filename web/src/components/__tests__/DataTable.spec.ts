@@ -4,8 +4,6 @@ import DataTable from "../DataTable.vue";
 
 describe("DataTable", () => {
   const testProps = {
-    type: "horizontal",
-    nested: false,
     data: [
       {
         pid: 634,
@@ -91,8 +89,6 @@ describe("DataTable", () => {
   it("picks a consistent first direction on a new column and flips on repeat clicks", async () => {
     const wrapper = mount(DataTable, {
       props: {
-        type: "horizontal",
-        nested: false,
         sortKey: "mem",
         sortOrder: "desc",
         data: [
@@ -124,8 +120,6 @@ describe("DataTable", () => {
   it("keeps cells aligned with headers across rows with optional or reordered keys", () => {
     const wrapper = mount(DataTable, {
       props: {
-        type: "horizontal",
-        nested: false,
         sortKey: "pid",
         sortOrder: "asc",
         data: [
@@ -165,8 +159,6 @@ describe("DataTable", () => {
   it("follows changes to the sortKey prop", async () => {
     const wrapper = mount(DataTable, {
       props: {
-        type: "horizontal",
-        nested: false,
         sortKey: "mem",
         sortOrder: "desc",
         data: [
@@ -187,8 +179,6 @@ describe("DataTable", () => {
   it("falls back cleanly when a manually sorted optional column disappears", async () => {
     const wrapper = mount(DataTable, {
       props: {
-        type: "horizontal",
-        nested: false,
         sortKey: "mem",
         sortOrder: "desc",
         data: [

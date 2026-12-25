@@ -246,11 +246,4 @@ const cores = computed(() => {
 }
 
 body[data-theme="dark"] .core-bar { background: var(--border-default); }
-body[data-theme="dark"] .metric-value { color: var(--text-primary); }
-body[data-theme="dark"] .metric-unit  { color: var(--text-muted); }
-body[data-theme="dark"] .metric-label { color: var(--text-muted); }
-body[data-theme="dark"] .metric-rows  { border-top-color: var(--border-subtle); }
-body[data-theme="dark"] .row-label    { color: var(--text-muted); }
-body[data-theme="dark"] .row-value    { color: var(--text-secondary); }
-body[data-theme="dark"] .row-unit     { color: var(--text-dim); }
 </style>

@@ -30,7 +30,7 @@ import { tempBand, usageBand } from "@/utilities/usage";
 import { formatLinkSpeed as formatSpeed, memoryName } from "@/utilities/hardware";
 import { zipNullableSeries, zipSeries } from "@/utilities/chart-window";
 import { downloadHistoryCsv } from "@/utilities/csv-export";
-import { formatRate } from "@/utilities/format-rate";
+import { rateText } from "@/utilities/format-rate";
 
 useDocumentTitle("Host Overview");
 
@@ -69,10 +69,6 @@ const alertsSnoozed = computed(
   () => alertsSnoozedUntilMs.value !== null && alertsSnoozedUntilMs.value > eventsNow.value,
 );
 const showIncidents = ref(false);
-const formatAdapterRate = (bytes: number) => {
-  const r = formatRate(bytes);
-  return `${r.value} ${r.unit}`;
-};
 const formatLinkSpeed = (mbps?: number) => formatSpeed(mbps) ?? "–";
 
 const bands = computed(() => {
@@ -179,11 +175,6 @@ const processesSubtitle = computed(() => {
   if (processesMetric.value === "cpu") return "Per-process CPU · top 10";
   if (processesMetric.value === "gpu") return "Per-process GPU · top 10";
   return "Per-process memory · top 10";
-});
-const processAxisText = computed(() => {
-  if (processesMetric.value === "cpu") return "CPU Usage";
-  if (processesMetric.value === "gpu") return "GPU Usage";
-  return "Memory Used";
 });
 
 // Scale the memory chart to this host's RAM rather than a fixed 16 GiB.
@@ -670,8 +661,8 @@ onBeforeMount(async () => {
                   <tr v-for="iface in networkInterfaces" :key="iface.name">
                     <td class="iface-name">{{ iface.name }}</td>
                     <td class="num">{{ formatLinkSpeed(iface.speed_mbps) }}</td>
-                    <td class="num rx-col">↓ {{ formatAdapterRate(iface.rx_bytes_per_sec) }}</td>
-                    <td class="num tx-col">↑ {{ formatAdapterRate(iface.tx_bytes_per_sec) }}</td>
+                    <td class="num rx-col">↓ {{ rateText(iface.rx_bytes_per_sec) }}</td>
+                    <td class="num tx-col">↑ {{ rateText(iface.tx_bytes_per_sec) }}</td>
                     <td class="num" :class="{ 'warn-count': iface.dropin + iface.dropout > 0 }">
                       {{ iface.dropin }} / {{ iface.dropout }}
                     </td>
@@ -768,9 +759,7 @@ onBeforeMount(async () => {
                 >
                   <div class="col-sm-12 col-md-6 col-lg-8">
                     <BarChart
-                      metric="system"
                       id="processes"
-                      title=""
                       :series="
                         system.formatBarChartDataForSystem(
                           processesData,
@@ -781,14 +770,11 @@ onBeforeMount(async () => {
                       :unit="processChartUnit"
                       sort-key="data"
                       sort-order="desc"
-                      :y-axis-text="processAxisText"
-                      x-axis-text="System Process"
                     />
                   </div>
                   <div class="col-sm-12 col-md-6 col-lg-4">
                     <PieChart
                       id="system-processes"
-                      title=""
                       :unit="processChartUnit"
                       :series="
                         system.formatPieChartDataForProcesses(
@@ -802,7 +788,6 @@ onBeforeMount(async () => {
                 </div>
                 <DataTable
                   v-else
-                  type="horizontal"
                   :data="processesData"
                   :sort-key="processesMetric"
                   sort-order="desc"
