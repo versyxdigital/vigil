@@ -1,0 +1,41 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = "configure" ]; then
+    if ! getent group vigil >/dev/null 2>&1; then
+        if command -v addgroup >/dev/null 2>&1; then
+            addgroup --system vigil >/dev/null
+        else
+            groupadd --system vigil
+        fi
+    fi
+
+    if ! getent passwd vigil >/dev/null 2>&1; then
+        NOLOGIN="$(command -v nologin 2>/dev/null || true)"
+        if [ -z "$NOLOGIN" ]; then
+            if [ -x /usr/sbin/nologin ]; then
+                NOLOGIN="/usr/sbin/nologin"
+            elif [ -x /sbin/nologin ]; then
+                NOLOGIN="/sbin/nologin"
+            else
+                NOLOGIN="/bin/false"
+            fi
+        fi
+        if command -v adduser >/dev/null 2>&1; then
+            adduser --system --ingroup vigil --home /var/lib/vigil --no-create-home --shell "$NOLOGIN" vigil >/dev/null
+        else
+            useradd --system --gid vigil --home-dir /var/lib/vigil --no-create-home --shell "$NOLOGIN" vigil
+        fi
+    fi
+
+    install -d -m 0750 -o vigil -g vigil /var/lib/vigil
+
+    if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        if systemctl is-active --quiet vigil.service 2>/dev/null; then
+            systemctl restart vigil.service >/dev/null 2>&1 || true
+        fi
+    fi
+fi
+
+exit 0

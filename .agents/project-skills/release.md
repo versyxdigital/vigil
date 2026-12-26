@@ -4,7 +4,7 @@ Loaded on demand by `prepare-release`. `prepare-release` keeps its approval gate
 
 ## Release Branch & Tag Policy
 
-- **Release flow:** Commit verified changes and `ROADMAP.md` release updates on `develop`. Pushing `develop` triggers `.github/workflows/release-pr.yml` (`Prepare Release PR`), which runs `.github/scripts/bump_version.py` against `origin/main..HEAD` to update all 7 version-bearing files on `release/next` and open or update the `Release vX.Y.Z` PR into `main`. Merge `release/next` → `main` using a **merge commit** (never squash-merge, so `develop` stays an ancestor of `main`). Merging into `main` triggers `.github/workflows/release.yml` (`Release`) on `windows-latest`, which builds, smoke-tests, packages, tags, and atomically publishes the GitHub Release. Fast-forward `develop` back to `main` afterwards.
+- **Release flow:** Commit verified changes and `ROADMAP.md` release updates on `develop`. Pushing `develop` triggers `.github/workflows/release-pr.yml` (`Prepare Release PR`), which runs `.github/scripts/bump_version.py` against `origin/main..HEAD` to update all 7 version-bearing files on `release/next` and open or update the `Release vX.Y.Z` PR into `main`. Merge `release/next` → `main` using a **merge commit** (never squash-merge, so `develop` stays an ancestor of `main`). Merging into `main` triggers `.github/workflows/release.yml` (`Release`), which builds `web/dist` once, compiles and smoke-tests native release binaries across Windows x64, Linux `x86_64`/`aarch64` (archives + `.deb` packages), and macOS `arm64`/`x86_64` (archives), generates unified `SHA256SUMS.txt` plus Scoop/Homebrew/WinGet manifests, tags `vX.Y.Z`, and atomically publishes the GitHub Release. Fast-forward `develop` back to `main` afterwards.
 - **Tag format:** `vX.Y.Z` (created automatically by `.github/workflows/release.yml` upon publishing the GitHub Release; duplicate tag/release guard skips republishing when `vX.Y.Z` already exists).
 - **Changelog file:** None checked in (`CHANGELOG.md` is not used); release notes are published in the `release/next` PR body (`.github/scripts/bump_version.py notes`) and the GitHub Release body (Quick Start header plus GitHub `generate-notes`).
 - **Skip-CI / docs-only convention:** `[skip ci]` in commit subjects skips all `on: push` workflows (`CI`, `Prepare Release PR`, and `Release`) for docs-only or agent-tooling commits; fast-forward both `develop` and `main` if keeping them aligned with zero unreleased diff between `origin/main` and `develop`.
@@ -21,16 +21,25 @@ Loaded on demand by `prepare-release`. `prepare-release` keeps its approval gate
   7. `web/README.md` (`VITE_APP_VERSION` default cell)
   - To override automatic SemVer detection without editing version files on `develop`, dispatch `.github/workflows/release-pr.yml` manually (`gh workflow run release-pr.yml --repo versyxdigital/vigil --ref develop -f bump=minor` or `-f version=X.Y.Z`).
 - **Release-prep owned file on `develop`:** `ROADMAP.md` (`current release` header, verified `[x]` items with `vX.Y.Z` annotations, shipped milestone heading, and promoting the next open milestone to `*(Next Up)*`). Confirm `web/public/favicon.ico`, `ui/fonts/OFL.txt`, `ui/fonts/README.md`, and the "Made with Slint" badge in `README.md` remain accurate.
-- **Release artefacts (built & packaged by `.github/workflows/release.yml` on `windows-latest`):**
+- **Release artefacts (built, verified & packaged by `.github/workflows/release.yml` across Windows, Linux, and macOS):**
 
 | Build output | Published asset / package name |
 |---|---|
-| `dist/vigil.exe` (copied from `target/release/vigil.exe`) | `vigil.exe` |
-| `dist/SHA256SUMS.txt` | `SHA256SUMS.txt` (UTF-8 without BOM; verified by `src/updater.rs`) |
+| `release-dist/vigil.exe` (Windows x64 MSVC static CRT) | `vigil.exe` |
+| `release-dist/vigil-vX.Y.Z-linux-x86_64.tar.gz` | `vigil-vX.Y.Z-linux-x86_64.tar.gz` |
+| `release-dist/vigil-vX.Y.Z-linux-aarch64.tar.gz` | `vigil-vX.Y.Z-linux-aarch64.tar.gz` |
+| `release-dist/vigil_X.Y.Z_amd64.deb` (bundles `systemd/vigil.service`) | `vigil_X.Y.Z_amd64.deb` |
+| `release-dist/vigil_X.Y.Z_arm64.deb` (bundles `systemd/vigil.service`) | `vigil_X.Y.Z_arm64.deb` |
+| `release-dist/vigil-vX.Y.Z-macos-arm64.tar.gz` | `vigil-vX.Y.Z-macos-arm64.tar.gz` |
+| `release-dist/vigil-vX.Y.Z-macos-x86_64.tar.gz` | `vigil-vX.Y.Z-macos-x86_64.tar.gz` |
+| `release-dist/SHA256SUMS.txt` | `SHA256SUMS.txt` (UTF-8 without BOM, LF; verified by `src/updater.rs` and `sha256sum -c`) |
+| `release-dist/vigil.json` | `vigil.json` (Scoop manifest) |
+| `release-dist/vigil.rb` | `vigil.rb` (Homebrew formula) |
+| `release-dist/vigil-vX.Y.Z-winget.zip` | `vigil-vX.Y.Z-winget.zip` (WinGet schema `1.9.0` manifest bundle) |
 
 ## Required Release Notes Callouts
 
-- Highlight Windows 10/11 x64 `vigil.exe` quick start and `SHA256SUMS.txt` verification, noting compatibility with Vigil's in-app self-updater (`src/updater.rs` PE + SHA-256 verification).
+- Highlight Windows 10/11 x64 `vigil.exe` quick start, Linux (`x86_64`/`aarch64` `.tar.gz` & `.deb`) and macOS (`arm64`/`x86_64` `.tar.gz`) downloads, Scoop/WinGet/Homebrew packaging assets, and unified `SHA256SUMS.txt` verification, noting compatibility with Vigil's in-app Windows self-updater (`src/updater.rs` PE + SHA-256 verification).
 - Surface any new or changed `settings.json` / `window.json` options, default behaviour changes, HTTP/WebSocket/Prometheus API changes, or backwards-compatibility notes prominently.
 - Note any platform-specific behaviour or Linux/macOS headless parity updates clearly.
 

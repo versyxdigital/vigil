@@ -2,7 +2,7 @@
 
 This document tracks prioritised features, compact desktop ergonomics, HUD strip
 upgrades, telemetry parity, and platform improvements for **Vigil** (current
-release: **v1.12.0**).
+release: **v1.13.0**).
 
 > **For contributors & AI coding agents:** Consult this roadmap before planning
 > or scoping new feature work, work through prioritised milestones in order
@@ -190,11 +190,11 @@ Vigil ships as one self-contained Rust binary organised across three surfaces:
 
 ---
 
-## 13. Multi-Platform Releases & Package Managers *(Next Up · Feature-Complete Target)*
+## 13. Multi-Platform Releases & Package Managers *(Shipped in v1.13.0 · Feature-Complete)*
 
-- `[ ]` **Linux & macOS Release Binaries**
+- `[x]` **Linux & macOS Release Binaries** *(v1.13.0)*
   - **Target layers:** `collector-core`, `native-desktop`, `web-dashboard`
-  - **Scope:** Extend `.github/workflows/release.yml` to build, smoke-test, and publish prebuilt Linux (`x86_64` and `aarch64`) and macOS (`arm64` and `x86_64`) archives alongside Windows `vigil.exe` with unified `SHA256SUMS.txt` verification, keeping the Windows self-updater's `vigil.exe` asset matching and PE/SHA-256 verification (`src/updater.rs`) intact.
-- `[ ]` **Package Manager Distribution (WinGet, Scoop, Homebrew & `.deb`)**
+  - **Scope:** Extended `.github/workflows/release.yml` into a 3-job multi-platform pipeline (`prepare` building `web/dist` once, 5-target native `build` matrix across `windows-latest`, `ubuntu-24.04`, `ubuntu-24.04-arm`, `macos-15`, and `macos-15-intel` smoke-tested via `.github/scripts/smoke_test.py`, and `publish`) publishing reproducible Linux (`x86_64`, `aarch64`) and macOS (`arm64`, `x86_64`) `.tar.gz` archives alongside Windows `vigil.exe` with unified `SHA256SUMS.txt` verification, keeping the Windows self-updater's `vigil.exe` asset matching and PE/SHA-256 verification (`src/updater.rs`) intact.
+- `[x]` **Package Manager Distribution (WinGet, Scoop, Homebrew & `.deb`)** *(v1.13.0)*
   - **Target layers:** `collector-core`, `native-desktop`, `web-dashboard`
-  - **Scope:** Add reproducible packaging templates and release automation for Windows WinGet and Scoop manifests, a macOS Homebrew formula, and Linux `.deb` packages (bundling `systemd/vigil.service`), with installation and upgrade instructions in `README.md` to mark Vigil feature-complete.
+  - **Scope:** Added MIT `LICENSE`, reproducible templates under `packaging/`, `.github/scripts/package_release.py` (with `test_package_release.py` in CI), and release automation generating `xz`-compressed Linux `.deb` packages (`amd64` and `arm64`, adapting `systemd/vigil.service` to `/usr/lib/systemd/system/vigil.service` with `User=vigil`, `Type=notify`, `WatchdogSec=30s`, `/etc/default/vigil`, and dynamic `readelf -V` `libc6` dependencies, verified live via `dpkg -i` / `dpkg --purge`), Scoop (`vigil.json`), Homebrew (`vigil.rb`, syntax-checked via `ruby -c`), and WinGet schema `1.9.0` (`vigil-v<version>-winget.zip`) manifests, plus full installation, upgrade, and checksum verification instructions in `README.md`.

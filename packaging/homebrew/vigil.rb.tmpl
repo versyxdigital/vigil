@@ -1,0 +1,44 @@
+class Vigil < Formula
+  desc "Lightweight system monitor with embedded web dashboard and Prometheus exporter"
+  homepage "https://github.com/versyxdigital/vigil"
+  version "{{VERSION}}"
+  license "MIT"
+
+  on_macos do
+    on_arm do
+      url "https://github.com/versyxdigital/vigil/releases/download/v{{VERSION}}/vigil-v{{VERSION}}-macos-arm64.tar.gz"
+      sha256 "{{SHA256_MACOS_ARM64}}"
+    end
+    on_intel do
+      url "https://github.com/versyxdigital/vigil/releases/download/v{{VERSION}}/vigil-v{{VERSION}}-macos-x86_64.tar.gz"
+      sha256 "{{SHA256_MACOS_X64}}"
+    end
+  end
+
+  on_linux do
+    on_arm do
+      url "https://github.com/versyxdigital/vigil/releases/download/v{{VERSION}}/vigil-v{{VERSION}}-linux-aarch64.tar.gz"
+      sha256 "{{SHA256_LINUX_ARM64}}"
+    end
+    on_intel do
+      url "https://github.com/versyxdigital/vigil/releases/download/v{{VERSION}}/vigil-v{{VERSION}}-linux-x86_64.tar.gz"
+      sha256 "{{SHA256_LINUX_X64}}"
+    end
+  end
+
+  def install
+    bin.install "vigil"
+  end
+
+  service do
+    run [opt_bin/"vigil"]
+    keep_alive true
+    working_dir var
+    log_path var/"log/vigil.log"
+    error_log_path var/"log/vigil.log"
+  end
+
+  test do
+    assert_match version.to_s, shell_output("#{bin}/vigil --version")
+  end
+end

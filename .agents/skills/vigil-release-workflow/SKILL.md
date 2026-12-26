@@ -5,15 +5,16 @@ description: >-
   Vigil release via the automated GitHub Actions pipeline: pushing changes to
   develop, previewing SemVer bumps with bump_version.py, triggering manual
   version overrides, reviewing or merging the release/next PR into main,
-  watching the Windows vigil.exe build and GitHub Release publication, or
+  watching the multi-platform release build and GitHub Release publication, or
   syncing develop back to main afterwards.
 ---
 
 # Vigil Automated Release Workflow
 
 Use this runbook to ship Vigil releases cleanly through the
-`develop` → `release/next` PR → `main` → GitHub Release (`vigil.exe` +
-`SHA256SUMS.txt`) pipeline.
+`develop` → `release/next` PR → `main` → GitHub Release (multi-platform
+binaries, `.deb` packages, unified `SHA256SUMS.txt`, and Scoop/Homebrew/WinGet
+manifests) pipeline.
 
 Read [Release Pipeline Reference](./references/release-pipeline.md) for the
 full workflow architecture, the 7 version-bearing files, GitHub permission
@@ -65,8 +66,10 @@ git push -u origin develop
 
 This triggers two workflows in parallel:
 1. **`CI`** ([.github/workflows/ci.yml](../../../.github/workflows/ci.yml)) —
-   Vue dashboard checks + Rust `fmt`, `clippy`, `test`, `build --release`, and
-   smoke test across `ubuntu-latest`, `windows-latest`, and `macos-latest`.
+   Vue dashboard checks (including Playwright E2E) + Rust `fmt`, `clippy`,
+   `test`, packaging Python `unittest` suite, `build --release`, unified
+   `smoke_test.py`, and Linux `.deb` / manifest verification across
+   `ubuntu-latest`, `windows-latest`, and `macos-latest`.
 2. **`Prepare Release PR`**
    ([.github/workflows/release-pr.yml](../../../.github/workflows/release-pr.yml))
    — updates all 7 version-bearing files on `release/next` and opens or updates
@@ -96,7 +99,7 @@ gh workflow run release-pr.yml --repo versyxdigital/vigil --ref develop -f versi
    remains an ancestor of `main` and future `Prepare Release PR` runs compute
    exact incremental diffs without re-counting older commits.
 
-### 5. Watch the Windows build and verify the GitHub Release
+### 5. Watch the multi-platform release build and verify the GitHub Release
 
 Merging into `main` automatically triggers **`Release`**
 ([.github/workflows/release.yml](../../../.github/workflows/release.yml)):
@@ -107,8 +110,12 @@ $runId = gh run list --repo versyxdigital/vigil --workflow release.yml --limit 1
 gh run watch $runId --repo versyxdigital/vigil --exit-status
 ```
 
-Once finished, verify the live GitHub Release and its assets (`vigil.exe` and
-`SHA256SUMS.txt`):
+Once finished, verify the live GitHub Release and all 11 published assets
+(`vigil.exe`, `vigil-v<version>-linux-x86_64.tar.gz`,
+`vigil-v<version>-linux-aarch64.tar.gz`, `vigil-v<version>-macos-arm64.tar.gz`,
+`vigil-v<version>-macos-x86_64.tar.gz`, `vigil_<version>_amd64.deb`,
+`vigil_<version>_arm64.deb`, `SHA256SUMS.txt`, `vigil.json`, `vigil.rb`, and
+`vigil-v<version>-winget.zip`):
 
 ```powershell
 gh release view "v<version>" --repo versyxdigital/vigil --json tagName,name,isDraft,url,assets
