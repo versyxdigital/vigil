@@ -1666,8 +1666,31 @@ fn theme_picker_renders_dark_light_auto_and_emits_requests() {
     assert!(!light.form().get_system_dark());
 
     // Narrow 360 px minimum width renders the 3-way THEME picker cleanly.
-    let mut narrow = Shown::new(360, 1480, 1.0, true, CONNECTIONS);
+    let mut narrow = Shown::new(360, 1580, 1.0, true, CONNECTIONS);
     narrow.view.show_theme(ThemeMode::Auto, true);
     narrow.paint();
-    assert_eq!((narrow.frame.width, narrow.frame.height), (360, 1480));
+    assert_eq!((narrow.frame.width, narrow.frame.height), (360, 1580));
+}
+
+#[test]
+fn temp_unit_picker_renders_celsius_fahrenheit_and_emits_requests() {
+    use crate::config::TempUnit;
+    use crate::native::ui::TempUnit as UiTempUnit;
+
+    let mut shown = Shown::new(420, 1580, 1.0, true, CONNECTIONS);
+    assert_eq!(shown.form().get_temp_unit(), UiTempUnit::Celsius);
+    shown.view.show_temp_unit(TempUnit::Fahrenheit);
+    shown.paint();
+    shown.save("settings-connections-temp-unit-fahrenheit");
+    assert_eq!(shown.form().get_temp_unit(), UiTempUnit::Fahrenheit);
+
+    shown.form().invoke_set_temp_unit(UiTempUnit::Celsius);
+    shown.form().invoke_set_temp_unit(UiTempUnit::Fahrenheit);
+    assert_eq!(
+        shown.asked(),
+        vec![
+            Request::TempUnit(TempUnit::Celsius),
+            Request::TempUnit(TempUnit::Fahrenheit),
+        ]
+    );
 }

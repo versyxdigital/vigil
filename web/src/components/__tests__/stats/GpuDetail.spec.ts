@@ -77,4 +77,18 @@ describe("GpuDetail", () => {
     expect(spy.mock.results.at(-1)?.value).toBe("var(--status-crit)");
     spy.mockRestore();
   });
+
+  it("displays Fahrenheit when tempUnit is 'f' while evaluating bands in Celsius", () => {
+    const spy = vi.spyOn(colorMap, "mapTemperatureColor");
+    const wrapper = mount(GpuDetail, {
+      props: {
+        detail: { ...detail, temp: 85 },
+        tempUnit: "f",
+      },
+    });
+    expect(wrapper.text()).toContain("TEMP185.0°F");
+    expect(spy).toHaveBeenLastCalledWith(85, "gpu", undefined);
+    expect(spy.mock.results.at(-1)?.value).toBe("var(--status-warn)");
+    spy.mockRestore();
+  });
 });

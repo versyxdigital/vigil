@@ -59,7 +59,8 @@ are 80% and 95% for CPU, memory and disk, and 85% and 95% for GPU.
 Network throughput and disk I/O are rates. Their paired charts use
 distinct violet treatments and direction or series labels. Temperatures
 use green when normal and amber or red inclusively at the configured
-`temp_thresholds` (defaults: CPU 75/90 °C, GPU 80/92 °C, drive 55/65 °C);
+`temp_thresholds` (defaults: CPU 75/90 °C, GPU 80/92 °C, drive 55/65 °C),
+always evaluated in canonical °C before optional `°F` display conversion;
 service checks use their own status colours. In the 36 px horizontal HUD
 strip, CPU, GPU and RAM carry subtle 2 px coloured utilisation underline
 bars beneath their readouts (violet, amber, or red matching their band) for

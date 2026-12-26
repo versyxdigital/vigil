@@ -45,11 +45,12 @@ state machine, layout rules, and canonical palette tokens.
    every async step of `tryLive`/`readStatic`, and preserve `api_token`
    handling across HTTP (`/system`, `/network`, `/history`, `/events`,
    `/probes`, `/worker`) and WebSocket sessions.
-3. **WebView2 IPC contracts**: never rename the `theme` store ID, its
-   `localStorage` persisted keys (`{ theme, active }`), `sessionStorage` key
-   (`vigil:themed`), `WindowAsk` strings, or `vigil:window`/`vigil:theme`
-   events without updating `src/window.rs` in the same change. Keep
-   `theme.set()` IPC-free so native <-> web theme sync never echo-loops.
+3. **WebView2 IPC contracts**: never rename the `theme` or `tempUnit` store IDs,
+   their `localStorage` persisted keys (`{ theme, active }` and `{ unit }`),
+   `sessionStorage` keys (`vigil:themed`, `vigil:temp-unit-seeded`), `WindowAsk`
+   strings, or `vigil:window`/`vigil:theme`/`vigil:temp-unit` events without
+   updating `src/window.rs` in the same change. Keep `theme.set()` and
+   `tempUnit.set()` IPC-free so native <-> web sync never echo-loops.
 4. **Compact mode is WebView2-only**: `useCompactLayout` activates only when
    `framed && window.innerWidth < 900`. Never switch browser users to compact
    mode accidentally. Keep sparkline history in Pinia (`system.history`) so it

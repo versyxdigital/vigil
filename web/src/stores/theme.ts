@@ -51,7 +51,7 @@ export const useThemeStore = defineStore("theme", {
       // first load with nothing in localStorage.
       const mode: ThemeMode = isThemeMode(this.theme) ? this.theme : "dark";
       const frame = useWindowFrame();
-      // Inside WebView2, `start_in_theme` seeds both `theme` and `active`
+      // Inside WebView2, `start_in_prefs` seeds both `theme` and `active`
       // from Windows' `AppsUseLightTheme` before scripts run.
       const seededActive =
         frame.framed.value && mode === "auto" && isActiveTheme(this.active)

@@ -3125,3 +3125,64 @@ fn title_bar_theme_button_cycles_dark_light_auto_and_renders_distinct_icons() {
         vec![ThemeMode::Light, ThemeMode::Auto, ThemeMode::Dark]
     );
 }
+
+#[test]
+fn fahrenheit_display_converts_cards_hud_and_sparklines_while_keeping_celsius_bands() {
+    use crate::config::TempUnit as ConfigTempUnit;
+    use crate::native::ui::{ReadingBand, TempUnit as UiTempUnit};
+
+    fn hot_machine(second: u32) -> Snapshot {
+        let mut s = snapshot(second);
+        // 80 °C CPU -> Warning (>= 75 °C), 176 °F.
+        // 94 °C GPU -> Critical (>= 92 °C), 201 °F.
+        // 58 °C Drive -> Warning (>= 55 °C), 136 °F.
+        s.cpu.temp = 80.0;
+        if let Some(gpu) = s.gpu.as_mut() {
+            gpu.temp = 94.0;
+        }
+        if let Some(first) = s.disks.first_mut() {
+            first.temp = Some(58.0);
+        }
+        s
+    }
+
+    let mut shown = Shown::of(hot_machine, 420, 660, 1.0, true);
+    shown.ui.set_temp_unit(UiTempUnit::Fahrenheit);
+    shown
+        .history
+        .borrow_mut()
+        .set_temp_unit(ConfigTempUnit::Fahrenheit);
+    shown.ui.set_spark_temps(true);
+    let snap = hot_machine(60);
+    view::show(&shown.ui, &snap);
+    view::redraw_sparklines(&shown.ui);
+    shown.paint();
+    shown.save("compact-fahrenheit");
+
+    assert_eq!(shown.ui.get_cpu_temperature().as_str(), "176 °F");
+    assert_eq!(shown.ui.get_cpu_temperature_band(), ReadingBand::Warning);
+    assert_eq!(shown.ui.get_hud_cpu_temp().as_str(), "176°F");
+    assert_eq!(shown.ui.get_gpu_temperature().as_str(), "201 °F");
+    assert_eq!(shown.ui.get_gpu_temperature_band(), ReadingBand::Critical);
+    assert_eq!(shown.ui.get_hud_gpu_temp().as_str(), "201°F");
+    let first_disk = shown.ui.get_disks().row_data(0).expect("primary disk");
+    assert_eq!(first_disk.temp.as_str(), "136 °F");
+    assert_eq!(first_disk.temp_band, ReadingBand::Warning);
+
+    // Sparkline inspection pill formats in °F too.
+    let tip = shown.ui.global::<Charts>().invoke_inspect(6, -1, 0, 1.0);
+    assert!(tip.as_str().contains("176 °F ("), "{tip}");
+
+    // HUD strip in Fahrenheit renders cleanly at its wider default width (644 px for GPU+temps+net+disk).
+    let mut hud = Shown::of(hot_machine, 644, 36, 1.0, true);
+    hud.ui.set_temp_unit(UiTempUnit::Fahrenheit);
+    hud.ui.set_hud(true);
+    hud.ui.set_hud_show_temps(true);
+    hud.ui.set_hud_show_net(true);
+    hud.ui.set_hud_show_disk(true);
+    view::show(&hud.ui, &snap);
+    hud.paint();
+    hud.save("compact-hud-fahrenheit");
+    assert_eq!(hud.ui.get_hud_cpu_temp().as_str(), "176°F");
+    assert_eq!(hud.ui.get_hud_gpu_temp().as_str(), "201°F");
+}

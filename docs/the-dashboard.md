@@ -31,12 +31,12 @@ web/src
 ├── main.ts            boot: Pinia (+ persisted state, store.http), router, icons, Bootstrap, styles
 ├── config.ts          origin-relative URLs, VITE_* values, service-check timings
 ├── version.ts         fallback version for the footer (tracked; rewritten by `npm run build`)
-├── App.vue            shell: navbar, loading overlay, optional AuthGate, page, footer; window classes; theme and page events
+├── App.vue            shell: navbar, loading overlay, optional AuthGate, page, footer; window classes; theme, temp-unit and page events
 ├── router/index.ts    `/`, `/settings`, everything else → `/`
 ├── views/             DashboardView (full and compact), SettingsView
-├── stores/            system, theme, control, auth, loading
+├── stores/            system, theme, tempUnit, control, auth, loading
 ├── composables/       useWindowFrame, useCompactLayout, useProbes, useEvents, useDocumentTitle
-├── components/        SiteNavbar (with diagnostics export & Sign Out), SiteFooter, SiteLogo,
+├── components/        SiteNavbar (with diagnostics export, °C/°F & theme toggles, Sign Out), SiteFooter, SiteLogo,
 │   │                  PageHeader, PageLoading, AuthGate, SectionHeader, ServiceStatus,
 │   │                  IncidentTimeline, DataTable
 │   ├── stats/         StatCard, PlatformDetail, CpuDetail, GpuDetail, UsageDetail, DiskList
@@ -44,7 +44,7 @@ web/src
 │   │                  BarChart, PieChart
 │   └── compact/       CompactDashboard, CompactCard, SparkLine, CompactProcesses, CompactServices
 ├── utilities/         frame-loop, chart-window, csv-export, diagnostics, probe-status,
-│                      hardware, format-size, format-rate, usage, color-map, icons, resize-observer
+│                      hardware, format-size, format-rate, temperature, usage, color-map, icons, resize-observer
 ├── plugins/           http.ts (native fetch GET wrapper the system store uses)
 ├── interfaces/        payload and control API types
 └── assets/            main.scss (light base, window rules), dark.scss, _variables.scss
@@ -61,12 +61,12 @@ router, registers `<font-awesome-icon>` over the icon library in
 and `main.scss`. [index.html](../web/index.html) has
 `<body data-theme="dark">`, so the first paint is dark.
 
-[App.vue](../web/src/App.vue) runs `theme.load()`, adds `html.vigil-window`
+[App.vue](../web/src/App.vue) runs `theme.load()` and `tempUnit.load()`, adds `html.vigil-window`
 in the full dashboard's window (`framed`, see [Native IPC](#native-ipc))
 before anything is drawn, and toggles `html.vigil-compact` from
 `useCompactLayout`. In the window the bar stays put and `.app-body`
 scrolls beneath it, taking keyboard focus on mount so Page Down works
-without a click. On mount App.vue listens for `vigil:theme`, `pagehide`
+without a click. On mount App.vue listens for `vigil:theme`, `vigil:temp-unit`, `pagehide`
 and `pageshow` (see [The data path](#the-data-path)) and calls
 `useControlStore().detect()`. It renders `SiteNavbar`, `PageLoading` (on
 the dashboard route only), the routed view and `SiteFooter`, and scrolls
@@ -82,7 +82,7 @@ talks to whichever listener served it and has no API URL settings.
 |---|---|---|---|
 | `app.name` | `VITE_APP_NAME` | `Vigil` | Navbar eyebrow, the footer's "Powered by" link, the tab title suffix (`Host Overview \| Vigil`) |
 | `app.title` | `VITE_APP_TITLE` | `System Monitor` | Navbar title |
-| `app.version` | `VITE_APP_VERSION` (set by `build.rs` to the crate version), else `APP_VERSION` in `version.ts` | `1.11.0` | Footer pill `v…` |
+| `app.version` | `VITE_APP_VERSION` (set by `build.rs` to the crate version), else `APP_VERSION` in `version.ts` | `1.12.0` | Footer pill `v…` |
 | `app.deployment` | `VITE_DEPLOY_REGION`, `VITE_DEPLOY_INSTANCE` | empty | One navbar chip `REGION · INSTANCE` (upper-cased, hidden in the compact layout), and a footer pill each |
 | `api.connectionType` | `VITE_CONNECTION_TYPE` | `websocket` | The mode of a browser's first visit to that origin only (see [Stores](#stores)) |
 | `api.urls` | origin | — | `http`, `worker` (`/worker`), `websocket` (`ws(s)://…/connect`) |
@@ -91,7 +91,7 @@ talks to whichever listener served it and has no API URL settings.
 
 In the full dashboard's window the navbar's brand is the logo alone
 (`PageHeader` is left out), so neither name nor title appears there.
-Under `npm run dev` the footer shows `1.11.0` unless `VITE_APP_VERSION` is
+Under `npm run dev` the footer shows `1.12.0` unless `VITE_APP_VERSION` is
 set.
 
 ## Routing
@@ -115,6 +115,7 @@ title (`Host Overview | Vigil`, `Settings | Vigil`).
 |---|---|---|
 | `system` ([system.ts](../web/src/stores/system.ts)) | `data` (the last `/system`), `realtime` (the last WebSocket frame), `history`, `longHistory` (non-reactive via `markRaw`), `historySeeded`, `historyHydrated`, `connection`, `connectionType`, `live`, `failed`, `running`, `poll`, `retry` and `retryDelay` (the back-off), `overdue` and `frameGaps` (the watchdog), `attempt`; the getter `status` for the chip | `system`: `{connectionType}` |
 | `theme` ([theme.ts](../web/src/stores/theme.ts)) | `theme`, `active` | `theme`: `{theme, active}` |
+| `tempUnit` ([tempUnit.ts](../web/src/stores/tempUnit.ts)) | `unit` (`"c"` \| `"f"`, defaulting to `"c"`) | `tempUnit`: `{unit}` |
 | `control` ([control.ts](../web/src/stores/control.ts)) | `available`, `status`, `settings`, `update`, `logs`, `newestLog` | nothing |
 | `auth` ([auth.ts](../web/src/stores/auth.ts)) | `required`, `authenticated`, `checked`, `busy`, `error`, and `locked` getter for optional `api_token` sessions (`GET /auth/status`, `POST /auth`, `DELETE /auth`) | nothing (`HttpOnly` cookie `vigil_auth`) |
 | `loading` ([loading.ts](../web/src/stores/loading.ts)) | `loaded`, `error`, `message` for the overlay; `toggle()` clears `error` | nothing |
@@ -127,8 +128,8 @@ has been before. In the full dashboard's window, `localStorage` lives in
 the WebView2 profile (`%LOCALAPPDATA%\Vigil\WebView2`), which is keyed by
 origin; that is why the private listener's port is remembered in
 `window.json`. The window also holds the `HttpOnly` session cookie
-`vigil_session` (set by `/control/session`) and the sessionStorage flag
-`vigil:themed`.
+`vigil_session` (set by `/control/session`) and the sessionStorage flags
+`vigil:themed` and `vigil:temp-unit-seeded`.
 
 ## The data path
 
@@ -312,7 +313,7 @@ four sections. "Live" below means `realtime` when `system.live`, else
 | | System Resources: `GaugeChart` × 3 or 4 | live `cpu.usage`, selected `gpu.usage` (with a card), `mem.percent`, `disk.percent` |
 | `#d3-line-charts`, only while `system.live` | Toolbar: timeframe toggle (`30s`, `1m`, `5m`, `15m`), `Load` / `Temps` mode toggle, `Pause` / `Resume` (`Space`), and `Export CSV` (`csv-export.ts`) + `NetworkTrafficChart` (with expandable `Adapters` table from `network_interfaces[]`), `DiskIoChart` (with saturation/await/queue chips), `RealtimeLineChart` (CPU & Memory, plus 5th GPU live chart when a GPU is present) | Hydrated from `GET /history` into `longHistory` (up to 900 samples, including `cpuTemp`, `gpu`, `gpuTemp`, `memPercent`, `diskReadIops`, `diskWriteIops`), then appended on each live frame; hover crosshair + tooltip + `avg · peak` readout drawn directly in D3 without Vue reactivity |
 | `#processes-and-storage` | Top Processes: `Memory` / `CPU` / `GPU` metric toggle + `BarChart` + `PieChart`, or `DataTable` | `processes`, `processes_by_cpu` and (when non-empty) `processes_by_gpu` (with grouped instance counts), from `realtime` when live and non-empty, else `data` |
-| | Storage: `DiskList` | `disks[]` from `realtime` when live and non-empty, else `data`; every entry, unfiltered: `mountpoint`, `device`, `fstype`, optional drive `temp` (°C), `used`, `total`, `percent` |
+| | Storage: `DiskList` | `disks[]` from `realtime` when live and non-empty, else `data`; every entry, unfiltered: `mountpoint`, `device`, `fstype`, optional drive `temp` (displayed in `°C` or `°F`), `used`, `total`, `percent` |
 
 Without a card the stat cards are `col-lg-3`, four to a row; with one
 they are `col-lg`, five to a row, and Platform takes a row of its own at
@@ -505,7 +506,7 @@ describes the shared web and native palette.
 `"auto"`), defaulting to dark when none is stored. In `"auto"` mode,
 standalone browsers resolve the active palette from
 `window.matchMedia("(prefers-color-scheme: dark)")` and subscribe to live
-change events; inside WebView2, `start_in_theme` and native `vigil:theme`
+change events; inside WebView2, `start_in_prefs` and native `vigil:theme`
 broadcasts from `WM_SETTINGCHANGE` supply the authoritative Windows
 `AppsUseLightTheme` palette. The navbar's 3-stop segmented selector calls
 `theme.choose(mode)` directly, while the `T` keyboard shortcut calls
@@ -514,6 +515,22 @@ and then notify the window with `theme:dark`, `theme:light`, or
 `theme:auto` (a no-op in a browser). `theme.set(mode, activeOverride?)`
 tells no one; the window's `vigil:theme` event calls it, so the page and
 the native windows never echo each other.
+
+## Display temperature unit
+
+The `tempUnit` store ([tempUnit.ts](../web/src/stores/tempUnit.ts)) and
+[temperature.ts](../web/src/utilities/temperature.ts) control whether
+temperatures display in `°C` (default) or `°F` across `CpuDetail`,
+`GpuDetail`, `DiskList`, `CompactDashboard`, and Temps-mode
+`RealtimeLineChart` (converting both live points and historical seeds, and
+switching the Y-axis domain between `[0, 105]` and `[30, 225]`). All wire
+payloads, `longHistory` buffers, CSV exports, diagnostics summaries,
+`SettingsView` thresholds, and threshold colour-band evaluations stay
+canonical in `°C`. The navbar's `°C`/`°F` segmented pill (and the toggle in
+`SettingsView`'s Thresholds header) call `tempUnit.choose(unit)`, persisting
+to `localStorage.tempUnit` and posting `temp-unit:c` / `temp-unit:f` in
+WebView2; `tempUnit.set(unit)` applies native `vigil:temp-unit` updates
+without echoing back.
 
 ## Native IPC
 
@@ -533,12 +550,14 @@ browser. The other side is [window.rs](../src/window.rs).
 | `settings` | The gear | Opens the native Settings window |
 | `updates` | The navbar update chip (when an unskipped release is available, downloading or ready) | Opens the native Settings window straight to About / Updates |
 | `theme:dark`, `theme:light`, `theme:auto` | The theme selector or `T` shortcut | The compact window and Settings follow; the mode is saved in `window.json`, and `theme:auto` reconciles the page with Windows' authoritative `AppsUseLightTheme` |
+| `temp-unit:c`, `temp-unit:f` | The navbar or Settings `°C`/`°F` toggle | The compact window, Settings, and tray hover tooltip follow, and `window.json` saves `temp_unit` |
 
 | Window to page | When | The page |
 |---|---|---|
 | `vigil:window` event, `detail: { maximized }` | In answer to `state`, and whenever the window is resized, restored or maximised | Updates `maximized`: the caption icon and the resize edges |
 | `vigil:theme` event, `detail: { mode, active }` | The compact window or Settings changes theme mode, or Windows broadcasts a live `WM_SETTINGCHANGE` flip while in `Auto` mode | `App.vue` calls `theme.set(mode, active)` without posting back |
-| Initialisation script `start_in_theme` | Before the page's scripts, once per window session (sessionStorage `vigil:themed`) | Writes `localStorage.theme` = `{ theme, active }` from the native windows' saved mode and resolved Windows palette, so the page starts in it and a reload keeps a later choice |
+| `vigil:temp-unit` event, `detail: 'c' \| 'f'` | The compact window or Settings changes the display temperature unit | `App.vue` calls `tempUnit.set(unit)` without posting back |
+| Initialisation script `start_in_prefs` | Before the page's scripts, once per window session (sessionStorage `vigil:themed` and `vigil:temp-unit-seeded`) | Writes `localStorage.theme` = `{ theme, active }` and `localStorage.tempUnit` = `{ unit }` from the native windows' saved choices so the page starts in sync and reloads preserve later edits |
 
 The window opens links that leave the page's origin in the default
 browser and denies new windows (a `target="_blank"` web link opens in the
@@ -640,14 +659,14 @@ answers for an earlier try; auth: status check, `AuthGate` sign-in without
 corrupting `loading.loaded`, `POST`/`DELETE /auth`, error handling; control:
 detect deduplication and retry on transient errors, save, errors, logs, and
 all updater actions + skipped-version suppression;
-theme: default, dark/light/auto cycle, matchMedia Auto listener, IPC, no echo; loading), `useCompactLayout`,
+theme: default, dark/light/auto cycle, matchMedia Auto listener, IPC, no echo; tempUnit: default, toggle, IPC, no echo; loading), `useCompactLayout`,
 `useProbes` (visibility pause/resume, empty-probe idle timer suppression and manual refresh, 401 auth locking, unmount abort),
 `useEvents` (poll cadence, skew alignment, snooze state, auth pause),
 `plugins/http` (query params, network and HTTP error propagation), the
 utilities (`frame-loop` with fake timers, `csv-export` RFC 4180 serialisation,
 `diagnostics` Markdown/JSON export and probe URL sanitisation, `probe-status`
 expected HTTP status normalisation and validation, `hardware`,
-`format-size`, `format-rate`, `usage`, `color-map`, `icons` library
+`format-size`, `format-rate`, `temperature`, `usage`, `color-map`, `icons` library
 completeness, `chart-window` hover/summary helpers), the live
 charts' readout arrows, pause behaviour and unmount/intro lifecycle
 (`NetworkTrafficChart`, `DiskIoChart`, `RealtimeLineChart`, `BarChart`,
@@ -675,7 +694,7 @@ reaching a real collector. Outside CI it uses a dev server already on
 8888 instead, with that server's own proxy. The test answers `/system`,
 `/probes`, `/events`, `/history`, `/auth/status`, `/worker`, `/control`
 (404, as on the public server) and the `/connect` WebSocket itself, in
-the browser. Every test also checks that the page threw nothing. The eight
+the browser. Every test also checks that the page threw nothing. The nine
 tests:
 
 - **Live:** the LIVE chip, the four stat cards, every section header, the
@@ -701,6 +720,9 @@ tests:
 - **Custom expected HTTP status:** verifies an explicitly expected `401`
   renders online (`code-2xx`) while a mismatched `302` expecting `200`
   renders offline (`code-mismatch`) with `expected 200`.
+- **Temperature unit toggle (`°C` / `°F`):** switches the navbar unit pill
+  to `°F`, verifies CPU card and Temps-mode chart convert cleanly, and
+  confirms `localStorage.tempUnit` persists across a page reload.
 
 Run `npx playwright install chromium` once first locally. CI runs
 `npm run test:e2e` automatically in the `dashboard` job with a cached

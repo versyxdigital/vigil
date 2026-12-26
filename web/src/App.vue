@@ -6,6 +6,7 @@ import SiteFooter from "./components/SiteFooter.vue";
 import PageLoading from "@/components/PageLoading.vue";
 import AuthGate from "@/components/AuthGate.vue";
 import { useThemeStore } from "./stores/theme";
+import { useTempUnitStore } from "./stores/tempUnit";
 import { useControlStore } from "./stores/control";
 import { useSystemStore } from "./stores/system";
 import { useAuthStore } from "./stores/auth";
@@ -14,6 +15,8 @@ import { useCompactLayout } from "@/composables/useCompactLayout";
 
 const theme = useThemeStore();
 theme.load();
+const tempUnit = useTempUnitStore();
+tempUnit.load();
 const system = useSystemStore();
 const auth = useAuthStore();
 
@@ -54,6 +57,15 @@ function followTheme(event: Event) {
   }
 }
 
+// The native host changed the display temperature unit: follow without
+// posting back over IPC.
+function followTempUnit(event: Event) {
+  const detail = (event as CustomEvent<unknown>).detail;
+  if (detail === "c" || detail === "f") {
+    tempUnit.set(detail);
+  }
+}
+
 // A page that is left stops the live feed and any try at opening it
 // again. One the browser brings back from its back/forward cache starts
 // again where it was.
@@ -70,6 +82,7 @@ function pageShown(event: PageTransitionEvent) {
 
 onMounted(() => {
   window.addEventListener("vigil:theme", followTheme);
+  window.addEventListener("vigil:temp-unit", followTempUnit);
   window.addEventListener("pagehide", pageHidden);
   window.addEventListener("pageshow", pageShown);
   // Shows the Settings button where there is a control API to change
@@ -84,6 +97,7 @@ onMounted(() => {
 });
 onBeforeUnmount(() => {
   window.removeEventListener("vigil:theme", followTheme);
+  window.removeEventListener("vigil:temp-unit", followTempUnit);
   window.removeEventListener("pagehide", pageHidden);
   window.removeEventListener("pageshow", pageShown);
 });

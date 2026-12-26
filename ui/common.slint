@@ -20,6 +20,8 @@ import { Logo } from "logo.slint";
 
 export enum ThemeMode { dark, light, auto }
 
+export enum TempUnit { celsius, fahrenheit }
+
 export global Theme {
     in property <bool> dark: true;
     out property <color> page: dark ? #101014 : #f2f2f4;

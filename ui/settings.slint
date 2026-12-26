@@ -8,7 +8,7 @@
 // and does what its buttons ask.
 
 import { Glyph, Icons } from "icons.slint";
-import { Theme, ThemeMode, Type, Icon, Meter, Tile, PanelTitle, WindowButton, BarBack } from "common.slint";
+import { Theme, ThemeMode, TempUnit, Type, Icon, Meter, Tile, PanelTitle, WindowButton, BarBack } from "common.slint";
 
 // ─── What the window shows and asks for ───────────────────────────────
 
@@ -100,6 +100,9 @@ export global Form {
     in property <ThemeMode> theme-mode: ThemeMode.dark;
     in property <bool> system-dark: true;
     callback set-theme-mode(ThemeMode);
+    // Display temperature unit (°C or °F; persisted in window.json).
+    in property <TempUnit> temp-unit: TempUnit.celsius;
+    callback set-temp-unit(TempUnit);
     // Horizontal HUD strip options (persisted in window.json).
     in property <bool> hud-click-through;
     in property <bool> hud-hide-taskbar;
@@ -1526,6 +1529,52 @@ component LivePanel inherits Panel {
                     : "Choose Dark, Light, or Auto to follow Windows' colour mode across Vigil windows.";
             }
         }
+        Rule { }
+        VerticalLayout {
+            spacing: 5px;
+            Label {
+                text: "TEMPERATURE UNIT";
+            }
+            HorizontalLayout {
+                alignment: start;
+                spacing: 4px;
+                for opt in [
+                    { label: "°C Celsius", unit: TempUnit.celsius },
+                    { label: "°F Fahrenheit", unit: TempUnit.fahrenheit },
+                ]: unit-pill := Rectangle {
+                    property <bool> active: Form.temp-unit == opt.unit;
+                    height: 22px;
+                    border-radius: 5px;
+                    background: self.active ? Theme.accent-muted
+                        : unit-area.has-hover ? Theme.hover : transparent;
+                    border-width: 1px;
+                    border-color: self.active ? Theme.accent.with-alpha(0.45) : Theme.border;
+                    accessible-role: button;
+                    accessible-label: opt.label;
+                    unit-area := TouchArea {
+                        enabled: !unit-pill.active;
+                        clicked => {
+                            Form.set-temp-unit(opt.unit);
+                        }
+                    }
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        Text {
+                            text: opt.label;
+                            font-family: Type.mono;
+                            font-weight: 700;
+                            font-size: 9.5px;
+                            color: unit-pill.active ? Theme.accent : Theme.muted;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+            Help {
+                text: "Display temperatures in Celsius or Fahrenheit across all Vigil windows and the tray tooltip. Alert thresholds stay in °C.";
+            }
+        }
     }
 }
 
@@ -2227,6 +2276,9 @@ component ThresholdsPanel inherits Panel {
             crit <=> Form.t-disk-c;
             edited => { Form.thresholds-edits += 1; }
             accepted => { root.save(); }
+        }
+        Help {
+            text: "Always configured and evaluated in °C regardless of the display unit.";
         }
     }
     HorizontalLayout {

@@ -2,7 +2,7 @@
 
 This document tracks prioritised features, compact desktop ergonomics, HUD strip
 upgrades, telemetry parity, and platform improvements for **Vigil** (current
-release: **v1.11.0**).
+release: **v1.12.0**).
 
 > **For contributors & AI coding agents:** Consult this roadmap before planning
 > or scoping new feature work, work through prioritised milestones in order
@@ -176,21 +176,21 @@ Vigil ships as one self-contained Rust binary organised across three surfaces:
 
 ---
 
-## 12. Cross-Platform Telemetry Parity & Temperature Units *(Next Up)*
+## 12. Cross-Platform Telemetry Parity & Temperature Units *(Shipped in v1.12.0)*
 
-- `[ ]` **Linux Intel GPU & Per-Process GPU Telemetry**
+- `[x]` **Linux Intel GPU & Per-Process GPU Telemetry** *(v1.12.0)*
   - **Target layers:** `collector-core`
-  - **Scope:** Extend Linux GPU collection (`src/metrics/gpu_linux.rs`, `src/metrics/gpu_nvidia_linux.rs`) to read Intel GPUs (`i915` / `xe` DRM sysfs and `hwmon`, respecting runtime-PM suspend status) alongside AMD and NVIDIA, and collect Linux per-process GPU utilisation (`fdinfo` for AMD/Intel and NVML for NVIDIA) to populate `processes_by_gpu` and `Process.gpu` on Linux while preserving dormant scan throttling.
-- `[ ]` **macOS Disk I/O, Network Counters & Apple Silicon GPU Telemetry**
+  - **Scope:** Extended Linux GPU collection (`src/metrics/gpu_linux.rs`, `src/metrics/gpu_nvidia_linux.rs`) to read Intel GPUs (`i915` RC6 and `xe` `gtidle` idle-residency utilisation, `lmem` / `tile*` VRAM, and `hwmon` temperature, power/`energy1_input`, and fan RPM while respecting runtime-PM suspend status) alongside AMD and NVIDIA, and added Linux per-process GPU utilisation via DRM `fdinfo` (AMD/Intel) merged with NVML `nvmlDeviceGetProcessUtilization` (NVIDIA) to populate `processes_by_gpu` and `Process.gpu` on the slow scan cadence while preserving dormant scan throttling.
+- `[x]` **macOS Disk I/O, Network Counters & Apple Silicon GPU Telemetry** *(v1.12.0)*
   - **Target layers:** `collector-core`
-  - **Scope:** Close the remaining macOS collector gaps (`src/metrics/disk.rs`, `src/metrics/net.rs`, `src/metrics/gpu.rs`) without requiring elevated privileges: disk read/write throughput and IOPS via `IOKit` (`IOBlockStorageDriver`), network link speed and packet drop/error counters, and Apple Silicon GPU utilisation and temperature via `IOKit` / `IOReport` (falling back gracefully on unsupported hardware).
-- `[ ]` **Display Temperature Unit Toggle (`°C` / `°F`)**
+  - **Scope:** Closed the remaining macOS collector gaps without elevated privileges across `src/metrics/disk.rs`, `src/metrics/net.rs`, and `src/metrics/gpu_macos.rs`: unprivileged `IOKit` `IOBlockStorageDriver` disk throughput, IOPS, and `avg_await_ms` (resolving APFS containers to their backing physical drives via `statfs(2)`), `sysctl` `NET_RT_IFLIST2` 64-bit active link speed and input/output drop counters, and `IOAccelerator` GPU utilisation and VRAM (`AGXAccelerator` unified memory on Apple Silicon, AMD/Intel on Intel Macs) with optional dynamic `libIOReport` power/residency and `IOHID` GPU die temperature.
+- `[x]` **Display Temperature Unit Toggle (`°C` / `°F`)** *(v1.12.0)*
   - **Target layers:** `collector-core`, `native-desktop`, `web-dashboard`
-  - **Scope:** Add a persisted temperature display unit preference (`°C` default or `°F`) across Compact (cards, tooltips, and Temps-mode sparkline inspection), the 36 px HUD strip, Settings, and the web dashboard (stat cards, disk list, and Temps-mode live charts), keeping wire JSON payloads, Prometheus `GET /metrics`, and `settings.json` thresholds canonical in `°C` and converting cleanly at presentation boundaries.
+  - **Scope:** Added a persisted display temperature unit preference (`TempUnit` / `temp_unit` in `window.json`, `tempUnit` Pinia store in `localStorage`, defaulting to `°C`) synced live without echo loops across the native compact monitor (cards, drawers, 36 px HUD strip with automatic width resizing for three-digit `°F`, and Temps-mode sparklines), Settings, tray hover tooltip, and the web dashboard (navbar `°C`/`°F` selector, stat cards, Disk List, compact view, and nullable/clamped Temps-mode live charts), while keeping wire JSON, Prometheus `GET /metrics`, alerts, diagnostics, CSV exports, and `settings.json` thresholds canonical in `°C`.
 
 ---
 
-## 13. Multi-Platform Releases & Package Managers *(Planned · Feature-Complete Target)*
+## 13. Multi-Platform Releases & Package Managers *(Next Up · Feature-Complete Target)*
 
 - `[ ]` **Linux & macOS Release Binaries**
   - **Target layers:** `collector-core`, `native-desktop`, `web-dashboard`

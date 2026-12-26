@@ -4,11 +4,13 @@ import { usageBand, type TempThresholds, type UsageThresholds } from "@/utilitie
 import type { DiskUsageInformation } from "@/interfaces/SystemInformation";
 import { formatSize } from "@/utilities/format-size";
 import { mapDriveTemperatureColor } from "@/utilities/color-map";
+import { formatTemp, type TempUnit } from "@/utilities/temperature";
 
 const props = defineProps<{
   disks: DiskUsageInformation[];
   thresholds?: UsageThresholds;
   tempThresholds?: TempThresholds;
+  tempUnit?: TempUnit;
 }>();
 
 const rows = computed(() =>
@@ -49,7 +51,7 @@ const size = (gib: number) => formatSize(gib, "GiB", 1);
               class="disk-temp"
               :style="{ color: mapDriveTemperatureColor(disk.temp, tempThresholds) }"
               title="Drive temperature"
-            >{{ disk.temp.toFixed(0) }} °C</span>
+            >{{ formatTemp(disk.temp, tempUnit, 0) }}</span>
             <span
               v-if="ioBadge"
               class="disk-io-badge"

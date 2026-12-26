@@ -43,15 +43,16 @@ What Vigil watches:
   Linux and macOS) load average.
 - **GPU**: every readable graphics card's model, usage, temperature, video
   memory, board power draw and fan speed where reported (any card on Windows;
-  AMD `amdgpu` and NVIDIA NVML cards on Linux; see [GPU](#gpu)).
+  AMD `amdgpu`, Intel `i915`/`xe`, and NVIDIA NVML cards on Linux; Apple
+  Silicon and Intel/AMD `IOAccelerator` cards on macOS; see [GPU](#gpu)).
 - **Memory**: RAM (cgroup v2 container-cap aware on Linux) and swap/pagefile
   usage, plus the kind, maker, configured speed (MT/s) and populated/total
   DIMM slots from firmware.
 - **Disks**: usage of every mounted partition (every fixed or removable
   drive on Windows), with reserved-block accounting that matches `df`,
-  drive temperatures where reported, and (on Linux and Windows) reads,
-  writes, IOPS, utilisation saturation (`busy_percent`), mean latency
-  (`avg_await_ms`), and queue depth for the whole machine and for each
+  drive temperatures where reported, and reads, writes, IOPS, mean latency
+  (`avg_await_ms`), plus (on Linux and Windows) utilisation saturation
+  (`busy_percent`) and queue depth for the whole machine and for each
   partition.
 - **Network**: aggregate and per-adapter receive/send throughput, negotiated
   link speeds, and drop/error counters.
@@ -87,8 +88,8 @@ What Vigil watches:
   notifications and badge status, plus optional async webhooks (ntfy, Discord,
   Slack, or generic JSON POST) with an optional redacted `Authorization` header.
 - **Top 10 processes**, grouped by name (with instance counts), sortable by
-  CPU, GPU (on Windows) or memory. Memory is PSS when Vigil can read it
-  (Linux, as root), else RSS or the working set, and the payload says which.
+  CPU, GPU (on Windows and Linux) or memory. Memory is PSS when Vigil can read
+  it (Linux, as root), else RSS or the working set, and the payload says which.
 
 How you see it:
 
@@ -223,9 +224,9 @@ cargo build --release
 ./target/release/vigil
 ```
 
-macOS is built and smoke-tested in CI but hasn't been tried on a real Mac
-yet. It reports less than Linux and Windows (no disk I/O; see
-[Platform notes](#platform-notes)).
+macOS is built and smoke-tested in CI without elevated privileges. It
+reports disk I/O, network drop counters and link speeds, and Apple Silicon
+or Intel/AMD GPU metrics via IOKit (see [Platform notes](#platform-notes)).
 
 ### Static and cross-compiled builds
 
@@ -456,13 +457,16 @@ segments, taskbar/`Alt+Tab` hiding, click-through mode, opacity (`60%–100%`)
 and hover-to-brighten, **Compact cards** toggles individual cards,
 secondary-drive grouping (**Collapse extra drives**), and **Auto-fit window
 height**, **Theme** picks **Dark**, **Light**, or **Auto** (following Windows'
-colour mode live via `AppsUseLightTheme` / `WM_SETTINGCHANGE`), and
+colour mode live via `AppsUseLightTheme` / `WM_SETTINGCHANGE`), **Temperature
+unit** chooses **°C Celsius** or **°F Fahrenheit** across all Vigil windows
+and the tray hover tooltip (keeping alert thresholds, API payloads,
+Prometheus gauges, and diagnostics canonical in °C), and
 **Desktop & Tray** configures **Start with Windows**, the **Tray meter icon**,
 **Single-click tray toggle**, **Anchored tray flyout** (with **Dismiss on
 focus loss**), and the **Show / hide** and **Toggle click-through
 HUD** global hotkeys. The theme button beside the gear (or key `T`) cycles
 between **Dark**, **Light**, and **Auto**, while the chrome context menu offers
-direct selection under **Theme**. Closing the window leaves
+direct selection under **Theme** and **Temperature unit**. Closing the window leaves
 Vigil running in the tray. It reopens where it was last closed (or anchored to
 the notification area when flyout mode is enabled), at the size and
 mode it was, in the theme mode it was.
@@ -521,7 +525,7 @@ Everything in it except the local desktop controls (live/static switch,
 Start with Windows, tray meter icon, and global hotkey) is saved to the
 [settings file](#configuration) and takes effect without a restart. Local
 window and tray preferences — including each window's remembered place (and
-HUD strip place), theme, always-on-top pin, HUD mode, tray meter, and global
+HUD strip place), theme, display temperature unit, always-on-top pin, HUD mode, tray meter, and global
 hotkey — are kept in `window.json` beside it, while **Start with Windows**
 manages `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Vigil`. The text fields are ordinary ones: Tab
 moves between them, Enter saves, and Ctrl+A, C, X, V and Z do what they do
@@ -756,7 +760,8 @@ Example:
   and Settings as it opens use the defaults while the file is missing or
   doesn't parse, and log each problem with it once, not on every read.
 - `window.json`, on Windows only, remembers where each of Vigil's windows
-  (including the HUD strip) was left, the Vigil window's theme, live/static
+  (including the HUD strip) was left, the Vigil window's theme, display
+  temperature unit (`temp_unit`), live/static
   choice, always-on-top pin, HUD mode, HUD overlay options (click-through,
   taskbar/`Alt+Tab` hiding, opacity, hover-to-brighten and segment toggles),
   expanded drawer states (CPU cores, multi-GPU adapters, Disk I/O mountpoints,
@@ -850,9 +855,9 @@ frames leave out `user` and `platform`, and carry `uptime` (the same string as
 | `gpu` | object / null | Primary graphics card (most dedicated memory), or `null` where there is none Vigil can read (see [GPU](#gpu)) |
 | `gpus[]` | array | Every graphics card Vigil can read, primary first (omitted when empty) |
 | `gpu.name` | string | Its model, e.g. `"NVIDIA GeForce RTX 3070"` |
-| `gpu.usage` | number | Utilisation, %: on Windows its busiest engine (the figure Task Manager shows), on Linux the driver's `gpu_busy_percent` or NVML utilisation |
+| `gpu.usage` | number | Utilisation, %: on Windows its busiest engine (the figure Task Manager shows), on Linux `amdgpu`'s `gpu_busy_percent`, Intel `i915`/`xe` GT idle-residency utilisation, or NVML utilisation, and on macOS `IOAccelerator` `PerformanceStatistics` (with `libIOReport` P-state residency fallback) |
 | `gpu.temp` | number | Temperature, °C (the integer `0` if the driver doesn't report one, or while a laptop's idle discrete card is left asleep) |
-| `gpu.power_watts` | number | Board power draw in watts when reported by the driver (Linux DRM `hwmon` / NVML; omitted when unavailable) |
+| `gpu.power_watts` | number | Board / package power draw in watts when reported by the driver (Linux DRM `hwmon` / NVML, macOS Apple Silicon `libIOReport`; omitted when unavailable) |
 | `gpu.fan_rpm` | number | Cooling fan speed in RPM when reported by the driver (Windows WDDM / Linux DRM `hwmon`; omitted when unavailable or stopped) |
 | `gpu.mem.total` / `used` / `free` / `percent` | number | Video memory, GiB and % |
 | `mem.total` / `used` / `free` | number | RAM, GiB (reflects container cgroup v2 memory cap and working-set usage when running inside a memory-limited Linux container). `free` is memory available to programs (reclaimable cache included) and `used` is the rest. Each is rounded on its own, so `used + free` can differ from `total` by 0.01 |
@@ -864,7 +869,7 @@ frames leave out `user` and `platform`, and carry `uptime` (the same string as
 | `mem.swap_total` / `swap_used` / `swap_percent` | number | Swap / pagefile capacity and usage in GiB and % (`0` when disabled) |
 | `disk.total` / `used` / `free` | number | Primary partition (root or system drive), GiB |
 | `disk.percent` | number | Primary partition utilisation, % |
-| `disks[]` | array | Every mounted filesystem, one entry per mount point, the primary one first: `device` (the drive root on Windows), `mountpoint`, `label` (the volume's name on Windows, `""` elsewhere), `fstype`, plus the same usage fields. Pseudo, temporary and network filesystems are left out. The list is re-read every 60 ticks, so a drive plugged in or removed shows within about a minute at the default interval |
+| `disks[]` | array | Every mounted filesystem, one entry per mount point, the primary one first: `device` (the drive root on Windows, BSD mount source via `statfs` on macOS), `mountpoint`, `label` (the volume's name on Windows and macOS, `""` on Linux), `fstype`, plus the same usage fields. Pseudo, temporary and network filesystems are left out. The list is re-read every 60 ticks, so a drive plugged in or removed shows within about a minute at the default interval |
 | `disks[].io` | object | That partition's own reads, writes, IOPS, saturation, latency and queue depth, with the same fields as `disk_io`. Left out where its counters can't be read (see [Platform notes](#platform-notes)) |
 | `disks[].temp` | number | Drive temperature in °C when the storage controller reports it (refreshed every 30 ticks; omitted when unavailable) |
 | `disk_io.read_bytes_per_sec` / `write_bytes_per_sec` | number | Whole-machine disk throughput, bytes/sec |
@@ -880,7 +885,7 @@ frames leave out `user` and `platform`, and carry `uptime` (the same string as
 | `processes[]` | array | Top 10 by memory, grouped by process name. Each has `pid` (the group's lowest), `name`, `username` (the group's owners, comma-separated; `""` if unknown), `count` (number of processes in the group, omitted when 1), `mem` (MiB, by `processes_metric`), `cpu` (percent of one core, so it can pass 100) and, where Vigil knows it, `gpu` (see [GPU](#gpu)) |
 | `processes_metric` | string | `"pss"` or `"rss"` - the accounting behind every `mem` figure in the process lists (`"rss"` = working set on Windows). Vigil's own dashboards don't read it; it is there for your own clients |
 | `processes_by_cpu[]` | array | Top 10 by CPU, grouped by process name, with the same fields. Here `pid` is the group's busiest member |
-| `processes_by_gpu[]` | array | Top 10 by `gpu`, grouped by process name, with the same fields; after those using the card come the busiest on the CPU. Left out wherever per-process GPU use isn't known: everywhere but Windows, and on Windows for the first few seconds after start (see [GPU](#gpu)) |
+| `processes_by_gpu[]` | array | Top 10 by `gpu`, grouped by process name, with the same fields; after those using the card come the busiest on the CPU. Left out wherever per-process GPU use isn't known: on macOS, on hosts without readable GPU counters or DRM `fdinfo` / NVML process telemetry, and for the first few seconds after start (see [GPU](#gpu)) |
 | `platform.distro` / `kernel` / `uptime` | string | OS name (os-release's `PRETTY_NAME` on Linux, the product name such as `"Windows 11 Home"` on Windows), kernel release (the build number, such as `"26100"`, on Windows) and the machine's uptime (not Vigil's), e.g. `"2 days, 3 hrs, 14 mins"` |
 | `user` | string | The account Vigil runs as (`"SYSTEM"` for a `SYSTEM` task) |
 
@@ -912,7 +917,7 @@ Per-interface counters under `statistics.<iface>`:
 | `mb_sent` / `mb_received` | number | Bytes sent / received on this interface as the OS counts them (since boot, or since the interface appeared), divided by 1024², not rounded |
 | `pk_sent` / `pk_received` | number | Packet counts |
 | `error_in` / `error_out` | number | Error counts |
-| `dropin` / `dropout` | number | Dropped / discarded packet counts (Linux `/proc/net/dev`, Windows `GetIfTable2`; `0` on macOS) |
+| `dropin` / `dropout` | number | Dropped / discarded packet counts (Linux `/proc/net/dev`, Windows `GetIfTable2`, macOS `sysctl` `NET_RT_IFLIST2`) |
 | `rx_bytes_per_sec` / `tx_bytes_per_sec` | number | Live per-interface receive / send throughput, bytes/sec |
 | `speed_mbps` | number | Negotiated link speed in Mbps when reported by the OS (omitted when unknown) |
 
@@ -1059,7 +1064,7 @@ ws.onmessage = (event) => {
   const snapshot = JSON.parse(event.data);
   // { cpu, gpu, gpus, mem, disk, disks, disk_io, network, network_interfaces,
   //   pressure (Linux), battery (laptops/UPS), uptime, processes, processes_metric,
-  //   processes_by_cpu, processes_by_gpu (Windows) }
+  //   processes_by_cpu, processes_by_gpu (Windows & Linux) }
 };
 ```
 
@@ -1081,19 +1086,19 @@ seconds, then closes it and reconnects.
 | Metric | Linux | Windows | macOS |
 |---|---|---|---|
 | Disk usage | `statvfs`, `df`-exact | `GetDiskFreeSpaceExW` | `statvfs` |
-| Disk I/O + IOPS | `/proc/diskstats` | `IOCTL_DISK_PERFORMANCE` per physical drive | not reported (`0`) |
-| Disk I/O per partition | `/proc/diskstats`, the partition's own row | `IOCTL_DISK_PERFORMANCE` per drive letter; not for a volume mounted in a folder | not reported |
+| Disk I/O + IOPS | `/proc/diskstats` | `IOCTL_DISK_PERFORMANCE` per physical drive | IOKit `IOBlockStorageDriver` (bytes, IOPS & `avg_await_ms`) |
+| Disk I/O per partition | `/proc/diskstats`, the partition's own row | `IOCTL_DISK_PERFORMANCE` per drive letter; not for a volume mounted in a folder | backing physical `IOBlockStorageDriver` (resolving APFS containers) |
 | Drive temperature | `/sys/block/<dev>/device/hwmon` (NVMe & `drivetemp`) | `IOCTL_STORAGE_QUERY_PROPERTY` (`StorageDeviceTemperatureProperty`, admin-free on NVMe) | not reported |
 | CPU temperature | hwmon / thermal zones (see below) | from a monitoring app or a live ACPI thermal zone, else `0` (see below) | sysinfo's sensors (SMC on Intel Macs, IOHID on Apple silicon) |
-| GPU | AMD (`amdgpu` DRM sysfs) & NVIDIA (`dlopen` `libnvidia-ml.so.1`), multi-GPU | any card, from Windows' own counters, multi-GPU | `null` |
-| GPU use per process | not reported | yes | not reported |
+| GPU | AMD (`amdgpu`), Intel (`i915`/`xe` DRM sysfs) & NVIDIA (`dlopen` `libnvidia-ml.so.1`), multi-GPU | any card, from Windows' own counters, multi-GPU | IOKit `IOAccelerator` (`AGXAccelerator` / AMD / Intel) + optional `libIOReport` & `IOHID` |
+| GPU use per process | yes (DRM `fdinfo` + NVML) | yes | not reported |
 | Memory type and maker | as root only, else `""` | yes | `""` |
 | Swap / pagefile | yes | yes | yes |
 | Pressure Stall (PSI) | `/proc/pressure/{cpu,memory,io}` | omitted | omitted |
 | Battery / AC power | `/sys/class/power_supply` (omitted on desktops) | `GetSystemPowerStatus` (omitted on desktops) | IOKit power sources (omitted on desktops) |
 | Load average | yes | `null` | yes |
 | Process memory | PSS when Vigil runs as root, else RSS | working set | RSS |
-| Dropped packets & link speed | `/proc/net/dev` & `/sys/class/net/*/speed` | `GetIfTable2` (`InDiscards`/`OutDiscards`, link speed) | `0` / omitted |
+| Dropped packets & link speed | `/proc/net/dev` & `/sys/class/net/*/speed` | `GetIfTable2` (`InDiscards`/`OutDiscards`, link speed) | `sysctl` `NET_RT_IFLIST2` (`ifi_iqdrops`, `ifm_snd_drops`, 64-bit link speed) |
 
 Nothing needs admin/root to run on any platform. Running as root on
 Linux adds two things: process memory as PSS (run as any other user,
@@ -1153,18 +1158,32 @@ counters can't be opened at all, `gpu` stays `null` and the per-process
 figures never appear.
 
 On **Linux**, Vigil reads every `/sys/class/drm/card*` device exposing
-`gpu_busy_percent` (AMD cards on `amdgpu`) and, on hosts with an NVIDIA
-display controller (PCI vendor `0x10de`, display class `0x03xxxx`), loads
+`gpu_busy_percent` (AMD cards on `amdgpu`) or Intel `i915`/`xe` GT idle
+residency counters (`gt/gt*/rc6_residency_ms`, `power/rc6_residency_ms`, or
+`device/tile*/gt*/gtidle/idle_residency_ms`, plus `hwmon` temperature, power
+or `energy1_input` deltas, and fan RPM), and on hosts with an NVIDIA display
+controller (PCI vendor `0x10de`, display class `0x03xxxx`), loads
 `libnvidia-ml.so.1` dynamically on a dedicated background thread (`gpu-nvml`,
 with zero compile-time CUDA dependency). Both readers check each card's
 kernel runtime-PM status (`power/runtime_status == "suspended"`) before
 querying it — and NVML initialisation itself is deferred while every NVIDIA
-GPU is suspended — so sleeping laptop dGPUs are never woken. All readable
-cards are returned in `gpus[]` sorted by video memory descending (lowest card
-number on ties), with `gpu` carrying the primary card. Intel's Linux drivers
-do not currently publish a utilisation percentage under `/sys/class/drm`;
-on machines with no readable card (and on macOS), `gpu` is `null` and `gpus`
-is omitted.
+GPU is suspended — so sleeping laptop dGPUs are never woken. Per-process GPU
+utilisation (`Process.gpu` and `processes_by_gpu`) combines DRM `fdinfo`
+(`amdgpu`, `i915`, `xe`, scanned only on the slow process-scan cadence while
+an awake DRM card exists) with NVML `nvmlDeviceGetProcessUtilization`. All
+readable cards are returned in `gpus[]` sorted by video memory descending
+(lowest card number on ties), with `gpu` carrying the primary card; on
+machines with no readable card, `gpu` is `null` and `gpus` is omitted.
+
+On **macOS**, Vigil enumerates unprivileged IOKit `IOAccelerator` entries
+(`AGXAccelerator` on Apple Silicon; AMD/Intel accelerators on Intel Macs)
+for model name, utilisation, temperature (where reported directly), and
+discrete VRAM or Apple Silicon unified memory (against `hw.memsize`). On
+Apple Silicon it lazily loads `/usr/lib/libIOReport.dylib` via `dlopen` (no
+private link-time dependency) for GPU power draw (`Energy Model`) and
+P-state active-residency fallback (`GPU Stats`), and reads Apple Silicon GPU
+die temperature sensors via `IOHIDEventSystemClient`. Virtualised or
+unsupported hosts without GPU telemetry degrade cleanly to `gpu: null`.
 
 ### Memory type and manufacturer
 
@@ -1420,8 +1439,8 @@ needs a fresh window every tick:
 
 - CPU usage % (from `/proc/stat` global counters; PDH counters on Windows)
 - Disk I/O bytes/sec and IOPS, for the machine and for each listed
-  partition (from `/proc/diskstats` deltas; `IOCTL_DISK_PERFORMANCE` on
-  Windows)
+  partition (from `/proc/diskstats` deltas on Linux, `IOCTL_DISK_PERFORMANCE`
+  on Windows, and IOKit `IOBlockStorageDriver` counters on macOS)
 - Network rx/tx bytes/sec (each interface's change in sysinfo's running
   totals since the last tick, added up over the interfaces in both
   readings)

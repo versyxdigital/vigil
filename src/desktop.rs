@@ -8,6 +8,7 @@
 use std::path::Path;
 
 use crate::alerts::AlertLevel;
+use crate::config::TempUnit;
 use crate::snapshot::Snapshot;
 
 // Win32 ``RegisterHotKey`` modifier flags (winuser.h), mirrored here so the
@@ -163,6 +164,7 @@ pub fn live_tooltip(
     url: Option<&str>,
     metrics: Option<&TrayMetrics>,
     active_alerts: usize,
+    temp_unit: TempUnit,
 ) -> String {
     let header = match metrics {
         Some(m) => {
@@ -170,14 +172,16 @@ pub fn live_tooltip(
             let mem = clamp_pct(m.mem_pct);
             let mut line = format!("Vigil \u{b7} CPU {cpu:.0}%");
             if m.cpu_temp.is_finite() && m.cpu_temp > 0.0 {
-                line.push_str(&format!(" {:.0}\u{b0}C", m.cpu_temp));
+                line.push(' ');
+                line.push_str(&temp_unit.format_compact(m.cpu_temp));
             }
             line.push_str(&format!(" \u{b7} RAM {mem:.0}%"));
             if let Some(gpu_pct) = m.gpu_pct {
                 let gpu = clamp_pct(gpu_pct);
                 line.push_str(&format!(" \u{b7} GPU {gpu:.0}%"));
                 if let Some(gpu_temp) = m.gpu_temp.filter(|t| t.is_finite() && *t > 0.0) {
-                    line.push_str(&format!(" {gpu_temp:.0}\u{b0}C"));
+                    line.push(' ');
+                    line.push_str(&temp_unit.format_compact(gpu_temp));
                 }
             }
             line
@@ -649,6 +653,7 @@ mod tests {
         parse_hotkey,
     };
     use crate::alerts::AlertLevel;
+    use crate::config::TempUnit;
 
     #[test]
     fn parses_valid_hotkeys_and_canonicalises_order() {
@@ -731,11 +736,11 @@ mod tests {
     #[test]
     fn live_tooltip_stays_concise_and_handles_all_states() {
         assert_eq!(
-            live_tooltip(Some("http://127.0.0.1:4500"), None, 0),
+            live_tooltip(Some("http://127.0.0.1:4500"), None, 0, TempUnit::Celsius),
             "Vigil\nhttp://127.0.0.1:4500"
         );
         assert_eq!(
-            live_tooltip(None, None, 2),
+            live_tooltip(None, None, 2, TempUnit::Celsius),
             "Vigil\nStopped\n2 active alerts"
         );
 
@@ -746,12 +751,29 @@ mod tests {
             gpu_pct: Some(22.8),
             gpu_temp: Some(54.0),
         };
-        let tip = live_tooltip(Some("http://127.0.0.1:4500"), Some(&metrics), 1);
+        let tip = live_tooltip(
+            Some("http://127.0.0.1:4500"),
+            Some(&metrics),
+            1,
+            TempUnit::Celsius,
+        );
         assert_eq!(
             tip,
             "Vigil \u{b7} CPU 14% 47\u{b0}C \u{b7} RAM 45% \u{b7} GPU 23% 54\u{b0}C\nhttp://127.0.0.1:4500\n1 active alert"
         );
         assert!(tip.encode_utf16().count() < 127);
+
+        let tip_f = live_tooltip(
+            Some("http://127.0.0.1:4500"),
+            Some(&metrics),
+            1,
+            TempUnit::Fahrenheit,
+        );
+        assert_eq!(
+            tip_f,
+            "Vigil \u{b7} CPU 14% 117\u{b0}F \u{b7} RAM 45% \u{b7} GPU 23% 129\u{b0}F\nhttp://127.0.0.1:4500\n1 active alert"
+        );
+        assert!(tip_f.encode_utf16().count() < 127);
 
         let non_finite = TrayMetrics {
             cpu_pct: f64::NAN,
@@ -761,7 +783,12 @@ mod tests {
             gpu_temp: Some(f64::NAN),
         };
         assert_eq!(
-            live_tooltip(Some("http://localhost:4500"), Some(&non_finite), 0),
+            live_tooltip(
+                Some("http://localhost:4500"),
+                Some(&non_finite),
+                0,
+                TempUnit::Celsius
+            ),
             "Vigil \u{b7} CPU 0% \u{b7} RAM 0% \u{b7} GPU 0%\nhttp://localhost:4500"
         );
 
@@ -773,7 +800,12 @@ mod tests {
             gpu_temp: None,
         };
         assert_eq!(
-            live_tooltip(Some("http://localhost:4500"), Some(&no_gpu), 0),
+            live_tooltip(
+                Some("http://localhost:4500"),
+                Some(&no_gpu),
+                0,
+                TempUnit::Celsius
+            ),
             "Vigil \u{b7} CPU 100% \u{b7} RAM 50%\nhttp://localhost:4500"
         );
     }

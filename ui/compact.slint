@@ -8,7 +8,7 @@
 
 import { Glyph, Icons } from "icons.slint";
 import { Logo } from "logo.slint";
-import { Theme, ThemeMode, Type, Icon, Meter, Tile, PanelTitle, WindowButton, BarBack } from "common.slint";
+import { Theme, ThemeMode, TempUnit, Type, Icon, Meter, Tile, PanelTitle, WindowButton, BarBack } from "common.slint";
 
 // ─── What the window asks of the program ──────────────────────────────
 
@@ -549,6 +549,7 @@ component TrendBar inherits Rectangle {
     in-out property <SparkSpan> span: SparkSpan.one-minute;
     in-out property <bool> temps;
     in property <bool> has-temps;
+    in property <TempUnit> temp-unit: TempUnit.celsius;
     callback span-changed(SparkSpan);
     callback temps-changed(bool);
     changed has-temps => {
@@ -572,7 +573,7 @@ component TrendBar inherits Rectangle {
             vertical-alignment: center;
         }
         if root.has-temps && root.temps: Text {
-            text: "· °C";
+            text: root.temp-unit == TempUnit.fahrenheit ? "· °F" : "· °C";
             font-family: Type.mono-semibold;
             font-size: 9.5px;
             color: Theme.accent;
@@ -2312,6 +2313,7 @@ component HudBar inherits Rectangle {
     in property <bool> pinned;
     in property <bool> click-through;
     in property <bool> show-temps: true;
+    in property <TempUnit> temp-unit: TempUnit.celsius;
     in property <bool> allow-vram: false;
     in property <bool> allow-net: true;
     in property <bool> allow-disk: false;
@@ -2364,10 +2366,11 @@ component HudBar inherits Rectangle {
         && root.battery-value != "–";
     // Minimum strip width where CPU (+ optional GPU, temps, VRAM & alert pill)
     // + RAM leave room for optional trailing segments without mid-label clipping.
+    property <length> temp-slot-width: root.temp-unit == TempUnit.fahrenheit ? 36px : 28px;
     property <length> core-width: 266px
         + (root.gpu-shown ? 74px : 0px)
-        + (root.cpu-temp-shown ? 28px : 0px)
-        + (root.gpu-temp-shown ? 28px : 0px)
+        + (root.cpu-temp-shown ? root.temp-slot-width : 0px)
+        + (root.gpu-temp-shown ? root.temp-slot-width : 0px)
         + (root.gpu-vram-shown ? 78px : 0px)
         + (root.alert-level > 0 ? 24px : 0px);
     property <bool> show-net: root.net-wanted
@@ -2811,6 +2814,7 @@ export component CompactWindow inherits Window {
     in-out property <ProcessSort> process-sort: ProcessSort.cpu;
     in-out property <SparkSpan> spark-span: SparkSpan.one-minute;
     in-out property <bool> spark-temps;
+    in-out property <TempUnit> temp-unit: TempUnit.celsius;
     in property <bool> has-temp-history;
     in property <bool> cpu-has-temp-series;
     in property <bool> gpu-has-temp-series;
@@ -3021,6 +3025,7 @@ export component CompactWindow inherits Window {
         pinned: root.pinned;
         click-through: root.hud-click-through && !root.hud-click-through-bypass;
         show-temps: root.hud-show-temps;
+        temp-unit: root.temp-unit;
         allow-vram: root.hud-show-vram;
         allow-net: root.hud-show-net;
         allow-disk: root.hud-show-disk;
@@ -3184,6 +3189,7 @@ export component CompactWindow inherits Window {
                         span <=> root.spark-span;
                         temps <=> root.spark-temps;
                         has-temps: root.visible-temp-history;
+                        temp-unit: root.temp-unit;
                         span-changed(s) => {
                             Host.set-spark-span(s);
                         }

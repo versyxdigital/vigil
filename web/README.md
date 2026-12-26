@@ -102,7 +102,7 @@ page, for `npm run dev` as well as for a build:
 |---|---|---|
 | `VITE_APP_NAME` | `Vigil` | The small heading above the title in the navbar, the "Powered by" link in the footer, and the end of the tab title (`Host Overview \| Vigil`) |
 | `VITE_APP_TITLE` | `System Monitor` | Navbar title |
-| `VITE_APP_VERSION` | `APP_VERSION` in `src/version.ts` (`1.11.0`) | The version in the footer. `cargo build` sets it to Vigil's own version, so the default shows only under `npm run dev` or a build you run yourself. `npm run build` rewrites `src/version.ts` from `package.json` first |
+| `VITE_APP_VERSION` | `APP_VERSION` in `src/version.ts` (`1.12.0`) | The version in the footer. `cargo build` sets it to Vigil's own version, so the default shows only under `npm run dev` or a build you run yourself. `npm run build` rewrites `src/version.ts` from `package.json` first |
 | `VITE_DEPLOY_REGION`, `VITE_DEPLOY_INSTANCE` | empty | Labels for the machine: together as one chip in the navbar (`REGION · INSTANCE`), and each as its own pill in the footer |
 | `VITE_CONNECTION_TYPE` | `websocket` | The mode a browser starts in: `websocket` for live data, `http` for a snapshot read again every 30 s. Only a browser's first visit uses it; after that the page keeps the mode it is in (see below) |
 
@@ -130,7 +130,8 @@ the row of live charts, and the compact layout's sparklines don't move.
 The switch is the bolt/pause toggle on the right of the navbar (inside the
 menu in a narrow browser window). It isn't on the Settings page. The page
 keeps the mode in the browser's `localStorage`, per origin, under the key
-`system`, next to the theme under `theme`. Clear the `system` key to see a
+`system`, next to the theme under `theme` and display temperature unit under
+`tempUnit`. Clear the `system` key to see a
 new `VITE_CONNECTION_TYPE` take effect. This switch is the page's own: the
 live switch in Vigil's Settings window changes only the compact window
 that Vigil draws itself.

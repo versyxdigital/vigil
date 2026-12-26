@@ -20,11 +20,12 @@ use super::log::Log;
 use crate::alerts::TestAlertRequest;
 use crate::config::{
     self, AlertRules, CompactCardPrefs, FlyoutPrefs, HudPrefs, MAX_PROBES, Settings,
-    TempThresholds, ThemeMode as ConfigThemeMode, UsageThresholds,
+    TempThresholds, TempUnit as ConfigTempUnit, ThemeMode as ConfigThemeMode, UsageThresholds,
 };
 use crate::log::Line;
 use crate::native::ui::{
-    Check, Form, LogRow, Note, ServerVerdict, SettingsWindow, ThemeMode as UiThemeMode, Verdict,
+    Check, Form, LogRow, Note, ServerVerdict, SettingsWindow, TempUnit as UiTempUnit,
+    ThemeMode as UiThemeMode, Verdict,
 };
 use crate::server::control::{Changed, OpenTarget, ServerAction, StatusBody};
 use crate::updater::{
@@ -83,6 +84,8 @@ pub enum Request {
     Live(bool),
     /// Change Vigil's theme mode (``Dark``, ``Light``, or ``Auto``).
     ThemeMode(ConfigThemeMode),
+    /// Change Vigil's display temperature unit (``Celsius`` or ``Fahrenheit``).
+    TempUnit(ConfigTempUnit),
     /// Persist updated HUD overlay and segment preferences.
     HudPrefs(HudPrefs),
     /// Live-preview a new HUD opacity while the slider is dragged (not persisted).
@@ -381,6 +384,13 @@ impl View {
         let form = self.ui.global::<Form>();
         form.set_theme_mode(config_to_ui_theme_mode(mode));
         form.set_system_dark(system_dark);
+    }
+
+    /// Shows the active display temperature unit (``°C`` or ``°F``).
+    pub fn show_temp_unit(&self, unit: ConfigTempUnit) {
+        self.ui
+            .global::<Form>()
+            .set_temp_unit(config_to_ui_temp_unit(unit));
     }
 
     /// Shows the horizontal HUD strip display, overlay, and opacity preferences.
@@ -950,6 +960,20 @@ pub(super) fn ui_to_config_theme_mode(mode: UiThemeMode) -> ConfigThemeMode {
     }
 }
 
+pub(super) fn config_to_ui_temp_unit(unit: ConfigTempUnit) -> UiTempUnit {
+    match unit {
+        ConfigTempUnit::Celsius => UiTempUnit::Celsius,
+        ConfigTempUnit::Fahrenheit => UiTempUnit::Fahrenheit,
+    }
+}
+
+pub(super) fn ui_to_config_temp_unit(unit: UiTempUnit) -> ConfigTempUnit {
+    match unit {
+        UiTempUnit::Celsius => ConfigTempUnit::Celsius,
+        UiTempUnit::Fahrenheit => ConfigTempUnit::Fahrenheit,
+    }
+}
+
 /// Connects the layout's callbacks.
 fn listen(ui: &SettingsWindow, inner: &Rc<Inner>) {
     let form = ui.global::<Form>();
@@ -1178,6 +1202,15 @@ fn listen(ui: &SettingsWindow, inner: &Rc<Inner>) {
             if let Some(ui) = ui.upgrade() {
                 ui.global::<Form>().set_theme_mode(mode);
                 (inner.send)(Request::ThemeMode(ui_to_config_theme_mode(mode)));
+            }
+        }
+    });
+    form.on_set_temp_unit({
+        let (ui, inner) = (ui.as_weak(), inner.clone());
+        move |unit| {
+            if let Some(ui) = ui.upgrade() {
+                ui.global::<Form>().set_temp_unit(unit);
+                (inner.send)(Request::TempUnit(ui_to_config_temp_unit(unit)));
             }
         }
     });

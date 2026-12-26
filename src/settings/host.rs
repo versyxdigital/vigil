@@ -25,7 +25,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::view::{Job, Outcome, Request, Section, View, Work, ui_to_config_theme_mode};
-use crate::config::{self, ThemeMode, WindowKind, WindowLook, WindowPlace};
+use crate::config::{self, TempUnit, ThemeMode, WindowKind, WindowLook, WindowPlace};
 use crate::desktop;
 use crate::frame;
 use crate::native::shell::{self, FIRST_OWN_TIMER, Make, Shell};
@@ -204,6 +204,7 @@ fn raise(
     });
     view.show_live(look.live);
     view.show_theme(look.theme, system_dark);
+    view.show_temp_unit(look.temp_unit);
     view.show_hud_prefs(look.hud_prefs());
     view.show_card_prefs(look.card_prefs());
     view.show_flyout_prefs(look.flyout_prefs());
@@ -278,6 +279,15 @@ pub fn system_theme_changed(system_dark: bool) {
     }
 }
 
+/// The compact window or full dashboard changed the display temperature unit:
+/// mirror it immediately in Settings.
+pub fn temp_unit_changed(unit: TempUnit) {
+    if let Some(open) = open() {
+        open.view.show_temp_unit(unit);
+        open.shell.keep_time();
+    }
+}
+
 /// The compact window switched following the readings live on or off.
 pub fn live_changed(live: bool) {
     if let Some(open) = open() {
@@ -344,6 +354,7 @@ impl Open {
         let resolved_dark = look.resolved_dark(system_dark);
         self.view.show_live(look.live);
         self.view.show_theme(look.theme, system_dark);
+        self.view.show_temp_unit(look.temp_unit);
         if self.view.ui().global::<Theme>().get_dark() != resolved_dark {
             self.view.ui().global::<Theme>().set_dark(resolved_dark);
             frame::apply_chrome(self.shell.hwnd, resolved_dark);
@@ -370,6 +381,7 @@ impl Open {
             }
             Request::Live(live) => crate::compact::set_live(live),
             Request::ThemeMode(mode) => crate::compact::set_theme_mode(mode),
+            Request::TempUnit(unit) => crate::compact::set_temp_unit(unit),
             Request::HudPrefs(prefs) => {
                 self.opacity_previewing.set(false);
                 crate::compact::set_hud_prefs(prefs);

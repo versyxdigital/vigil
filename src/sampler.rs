@@ -380,10 +380,22 @@ impl SamplerState {
             metrics::process::refresh_kind(),
         );
         // Which process is using the graphics card, where that is
-        // known: as it was at the card's newest reading.
-        #[cfg(windows)]
-        let gpu = self.gpu.by_process();
-        #[cfg(not(windows))]
+        // known: as it was at the card's newest reading (Windows) or from
+        // DRM ``fdinfo`` / NVML on this slow process-scan tick (Linux).
+        #[cfg(any(windows, target_os = "linux"))]
+        let gpu = {
+            #[cfg(target_os = "linux")]
+            let pids: Vec<u32> = self
+                .sys
+                .processes()
+                .iter()
+                .filter_map(|(pid, proc_)| proc_.thread_kind().is_none().then_some(pid.as_u32()))
+                .collect();
+            #[cfg(windows)]
+            let pids: [u32; 0] = [];
+            self.gpu.by_process(&pids)
+        };
+        #[cfg(not(any(windows, target_os = "linux")))]
         let gpu = None;
         self.cached_processes = metrics::process::collect_top(&self.sys, &self.users, &gpu);
         self.cached_processes_metric =

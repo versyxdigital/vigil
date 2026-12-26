@@ -50,7 +50,7 @@ struct SamplerState {
     disks: Disks,                             // mount list + sysinfo's stored usage
     networks: Networks,                       // per-interface counters
     sensors: Sensors,                         // CPU temperature & source (cpu-temp thread on Windows)
-    gpu: metrics::gpu::Reader,                // graphics card (gpu thread on Windows, sysfs/NVML on Linux)
+    gpu: metrics::gpu::Reader,                // graphics card (Windows PDH/D3DKMT, Linux sysfs/NVML, macOS IOKit/IOReport)
     users: Users,                             // uid/SID -> name lookup
     cores: u32,                               // logical CPUs, read when built
     physical_cores: Option<u32>,              // physical CPU cores when reported separately
@@ -67,7 +67,7 @@ struct SamplerState {
     cached_processes: Vec<Process>,           // top 10 by memory (5-tick active / 30-tick dormant)
     cached_processes_metric: String,          // "pss" or "rss"
     cached_processes_by_cpu: Vec<ProcessCpu>, // top 10 by CPU (5-tick active / 30-tick dormant)
-    cached_processes_by_gpu: Vec<Process>,    // top 10 by GPU (5-tick active / 30-tick dormant, Windows)
+    cached_processes_by_gpu: Vec<Process>,    // top 10 by GPU (5-tick active / 30-tick dormant, Windows & Linux)
     cached_pressure: Option<Pressure>,        // Linux PSI (5-tick slow tier)
     cached_battery: Option<Battery>,          // battery / AC status (15-tick slow tier)
     cached_disk_temps: HashMap<String, f64>,  // drive temperatures by mount (30-tick slow tier)
@@ -107,8 +107,8 @@ between ~11 ms/tick and ~3 ms/tick at idle:
 
 | Cadence | What runs | Why |
 |---|---|---|
-| Every tick | CPU usage + per-core breakdown, memory + swap/pagefile (zero extra syscalls), the network interface list and counters (`networks.refresh(true)`), sysinfo's temperature sensors (Unix only); then every collector: CPU, multi-GPU readings, memory, usage for the primary disk, usage and I/O for every listed mount (attaching cached drive temps), machine-wide disk I/O, Windows `GetIfTable2` (NDIS filters + discards + link speeds in one call), aggregate & per-interface network rates, uptime, interface names and statistics | Rates need a steady window; the rest are cheap point reads (the per-mount usage walk is about 30 µs in all) |
-| Every 5 ticks (`PROCESS_SCAN_EVERY`, stretched to `DORMANT_PROCESS_SCAN_EVERY` = 30 when idle) | CPU frequency, Linux PSI (`/proc/pressure`), Linux NIC link speeds (`/sys/class/net/*/speed`), and — when active — the user list, full process scan, Windows per-process GPU share, and top-10 lists. While dormant (no WebSocket viewer, no visible non-HUD compact window, no HTTP API read in the last 30 s, and no metric nearing alert thresholds; `GET /healthz` does not wake it), full process scans stretch to every 30 ticks while updating Vigil's own PID for `Footprint`, waking on the very next tick if a viewer arrives or load rises | Rankings and pressure/link metadata are stable second to second; dormant throttling eliminates idle `/proc` and Win32 process walks |
+| Every tick | CPU usage + per-core breakdown, memory + swap/pagefile (zero extra syscalls), the network interface list and counters (`networks.refresh(true)`), sysinfo's temperature sensors (Unix only); then every collector: CPU, multi-GPU readings, memory, usage for the primary disk, usage and I/O for every listed mount (attaching cached drive temps), machine-wide disk I/O, Windows `GetIfTable2` (NDIS filters + discards + link speeds in one call) or macOS `sysctl` `NET_RT_IFLIST2` (input/output drops + 64-bit link speeds), aggregate & per-interface network rates, uptime, interface names and statistics | Rates need a steady window; the rest are cheap point reads (the per-mount usage walk is about 30 µs in all) |
+| Every 5 ticks (`PROCESS_SCAN_EVERY`, stretched to `DORMANT_PROCESS_SCAN_EVERY` = 30 when idle) | CPU frequency, Linux PSI (`/proc/pressure`), Linux NIC link speeds (`/sys/class/net/*/speed`), and — when active — the user list, full process scan, Windows/Linux per-process GPU share (Windows PDH counters; Linux DRM `fdinfo` + NVML), and top-10 lists. While dormant (no WebSocket viewer, no visible non-HUD compact window, no HTTP API read in the last 30 s, and no metric nearing alert thresholds; `GET /healthz` does not wake it), full process scans stretch to every 30 ticks while updating Vigil's own PID for `Footprint`, waking on the very next tick if a viewer arrives or load rises | Rankings and pressure/link metadata are stable second to second; dormant throttling eliminates idle `/proc` and Win32 process walks |
 | Every 15 ticks (`BATTERY_REFRESH_EVERY`) | Battery charge and AC power status (Windows `GetSystemPowerStatus`, Linux `/sys/class/power_supply`, macOS IOKit) | Battery percentages move slowly; desktops return `None` cheaply |
 | Every 30 ticks (`DISK_TEMP_REFRESH_EVERY`) | Drive/NVMe temperatures (Linux `hwmon`, Windows `IOCTL_STORAGE_QUERY_PROPERTY` admin-free on NVMe) | Storage temperatures change slowly; avoids per-second storage IOCTLs |
 | Every 60 ticks (`DISK_LIST_REFRESH_EVERY`) | Disk list re-scan and Windows active `PhysicalDriveN` slot probe (`PhysicalDrives`) | Mounts and physical disks change rarely; avoids probing 32 empty drive slots every tick |
@@ -257,9 +257,14 @@ though:
 - On Windows, `cpu.temp` reads 0 unless the `cpu-temp` thread, started a
   moment earlier, has already finished its first poll (its value starts as
   NaN). `gpu` is `null` until the `gpu` thread has its second counter
-  sample, about a second later. The per-process `gpu` fields and
-  `processes_by_gpu` stay missing until the first scan after that (tick 5
-  at the default interval).
+  sample, about a second later. On Linux, Intel `i915`/`xe` GT idle-residency
+  utilisation reads `0` on the seed tick while establishing its baseline, and
+  NVIDIA cards appear once the `gpu-nvml` thread finishes its first poll. On
+  macOS, `libIOReport` GPU package power (`gpu.power_watts`) and P-state
+  active-residency fallback require a second tick to establish their delta
+  baseline. On both Windows and Linux, per-process `gpu` fields and
+  `processes_by_gpu` stay missing until the first scan after a baseline
+  exists (tick 5 at the default interval).
 
 The same holds for the first snapshot from the new `SamplerState` built
 after a failed tick.
@@ -453,20 +458,40 @@ where known, and gives a `percent` of 0 where unknown.
   usage).
 - **Linux** ([gpu_linux.rs](../src/metrics/gpu_linux.rs),
   [gpu_nvidia_linux.rs](../src/metrics/gpu_nvidia_linux.rs)): reads every
-  `/sys/class/drm/card<N>/device` exposing `gpu_busy_percent` (e.g. `amdgpu`),
-  including `hwmon` board power (`power1_average`/`power1_input`) and fan speed
-  (`fan1_input`), skipping reads on runtime-suspended cards
-  (`power/runtime_status == "suspended"`). When an NVIDIA PCI vendor (`0x10de`)
-  is present, a dedicated `gpu-nvml` thread dynamically loads
-  `libnvidia-ml.so.1` via `dlopen` (zero compile-time CUDA dependency), reads
-  utilisation, temperature, VRAM and board power (`nvmlDeviceGetPowerUsage`),
-  and checks each card's sysfs `runtime_status` before querying NVML so
-  sleeping laptop dGPUs stay asleep. DRM and NVML cards are merged and sorted
-  by total VRAM descending.
+  `/sys/class/drm/card<N>/device` exposing `gpu_busy_percent` (`amdgpu`) or
+  Intel `i915` / `xe` GT idle-residency counters (`gt/gt*/rc6_residency_ms`,
+  legacy `power/rc6_residency_ms`, or `device/tile*/gt*/gtidle/idle_residency_ms`,
+  plus fallback telemetry when RC6 is disabled), reading discrete VRAM
+  (`mem_info_vram_*` / `lmem_*_bytes` / `tile*/physical_vram_size_bytes`) and `hwmon` temperature (`temp*_input`),
+  board power (`power1_average`/`power1_input` or `energy1_input` microjoule
+  deltas) and fan speed (`fan1_input`), skipping reads and clearing deltas on
+  runtime-suspended cards (`power/runtime_status == "suspended"`). When an
+  NVIDIA PCI vendor (`0x10de`) is present, a dedicated `gpu-nvml` thread
+  dynamically loads `libnvidia-ml.so.1` via `dlopen` (zero compile-time CUDA
+  dependency), reads utilisation, temperature, VRAM, board power
+  (`nvmlDeviceGetPowerUsage`), and per-process utilisation
+  (`nvmlDeviceGetProcessUtilization`), checking each card's sysfs
+  `runtime_status` before querying NVML so sleeping laptop dGPUs stay asleep.
+  DRM and NVML cards are merged and sorted by total VRAM descending.
+- **macOS** ([gpu_macos.rs](../src/metrics/gpu_macos.rs)): enumerates
+  unprivileged IOKit `IOAccelerator` entries (`AGXAccelerator` on Apple
+  Silicon; AMD/Intel accelerators on Intel Macs) for model name,
+  `PerformanceStatistics` utilisation, temperature (`Temperature(C)` on
+  AMD/Intel), and discrete VRAM or Apple Silicon unified memory (`In use
+  system memory` / `Alloc system memory` against `hw.memsize`). On Apple
+  Silicon, lazily resolves `/usr/lib/libIOReport.dylib` via `dlopen` (zero
+  private link-time dependency) for GPU package power (`Energy Model` / `GPU
+  Energy`) and P-state active-residency fallback (`GPU Stats` / `GPUPH`), and
+  queries `IOHIDEventSystemClient` via `dlsym(RTLD_DEFAULT, ...)` for GPU die
+  temperature sensors (`GPU MTR Temp Sensor*` with `PMU tdie` fallback).
+  Virtualised/unsupported hosts without telemetry degrade cleanly to `null`.
 - **Elsewhere** there is no reader, `gpu` is `null`, and `gpus` is omitted.
 
-The same Windows sample also gives usage by pid, which the sampler hands
-to the process collector on its slow tick (see Process below).
+On Windows and Linux the GPU reader also supplies per-process usage by pid
+for the sampler's slow process scan (see Process below): Windows reads its
+"GPU Engine" counters, while Linux merges DRM `fdinfo` (`amdgpu`, `i915`,
+`xe`, scanned only on process-scan ticks while an awake DRM card exists)
+with NVML `nvmlDeviceGetProcessUtilization`.
 
 ### Memory ([metrics/mem.rs](../src/metrics/mem.rs) & [metrics/cgroup.rs](../src/metrics/cgroup.rs))
 
@@ -521,8 +546,10 @@ fields are empty strings.
   fixed and removable volumes, one entry for each mount path, drive
   letters and folder mounts alike; `device` is the mount point (`C:\`),
   as psutil reports it, because sysinfo's `name()` there is the volume
-  label, which is sent as `label`. The primary partition is put first, and
-  the rest keep sysinfo's order.
+  label, which is sent as `label`. On macOS, `device` is read from `statfs(2)`
+  (`f_mntfromname`, such as `/dev/disk3s1s1` or an APFS snapshot mount) while
+  sysinfo's Finder volume name is sent as `label`. The primary partition is put
+  first, and the rest keep sysinfo's order.
 - Each listed partition also gets its own reads and writes (`io`), as a
   delta of that partition's counters between ticks
   ([`VolumeIoPrev`](../src/metrics/disk.rs) holds the last ones). On
@@ -531,10 +558,13 @@ fields are empty strings.
   (`/dev/mapper/vg-root` is `dm-0`). On Windows they come from
   `IOCTL_DISK_PERFORMANCE` on the volume (`\\.\C:`), opened afresh each
   tick with no access rights, so nothing is held open that would get in
-  the way of ejecting a drive. A volume seen for the first time gets `io`
-  with four zeros. A volume mounted in a folder rather than at a drive
-  letter has no `io`, nor does one whose counters can't be read, nor
-  anything on macOS.
+  the way of ejecting a drive. On macOS they come from the backing
+  physical `IOBlockStorageDriver` service via IOKit (following APFS
+  synthesised containers such as `disk3` up the `IOService` tree to their
+  physical drive and caching that mapping in `VolumeIoPrev`). A volume
+  seen for the first time gets `io` with four zeros. A volume mounted in
+  a folder rather than at a drive letter has no `io`, nor does one whose
+  counters can't be read.
 - Usage per mount: `statvfs` on Unix, with `df` arithmetic:
   `used = (f_blocks - f_bfree) × f_frsize` and `free = f_bavail × f_frsize`,
   so root-reserved blocks count as neither used nor free and drop out of
@@ -554,8 +584,13 @@ fields are empty strings.
   `IOCTL_DISK_PERFORMANCE` (`ReadTime`, `WriteTime`, `IdleTime`, `QueueDepth`)
   on active `\\.\PhysicalDriveN` slots cached in `PhysicalDrives` (re-probed
   every 60 ticks alongside the mount list rather than probing all 32 slots on
-  every tick), which works without admin. Zeros (and omitted optional
-  saturation/latency fields) where nothing answers, and on macOS.
+  every tick), which works without admin. On macOS from unprivileged IOKit
+  `IOBlockStorageDriver` `"Statistics"` dictionaries keyed by
+  `IORegistryEntryGetRegistryEntryID` (avoiding APFS container/snapshot
+  double-counting), yielding bytes/sec, IOPS, and `avg_await_ms` from
+  nanosecond read/write totals while omitting `busy_percent` and
+  `queue_depth`. Zeros (and omitted optional saturation/latency fields)
+  where nothing answers.
 
 Every rate is the counters' increase over the measured time since the last
 reading, rounded to whole numbers; counters that went backwards count as
@@ -576,16 +611,21 @@ re-scan.
   `GetIfTable2` call per tick collects both NDIS filter interfaces to hide
   (`FilterInterface` flag) and each real adapter's `InDiscards`,
   `OutDiscards`, and active link speed (`TransmitLinkSpeed`/`ReceiveLinkSpeed`
-  when `OperStatus == IfOperStatusUp`) at zero extra syscall cost.
+  when `OperStatus == IfOperStatusUp`) at zero extra syscall cost. On macOS,
+  one unprivileged `sysctl` `NET_RT_IFLIST2` pass reads `if_msghdr2` /
+  `if_data64` entries for input/output queue drops (`ifi_iqdrops`,
+  `ifm_snd_drops`) and active 64-bit link speeds (`ifi_baudrate` when
+  `IFF_UP | IFF_RUNNING`).
 - [`collect_rates`](../src/metrics/net.rs) — computes both the aggregate
   non-loopback throughput (`network`) and each adapter's own live `rx/tx`
   bytes/sec in one pass over `Networks`. New or reconnecting adapters count
   from their second reading so reconnects never spike.
 - [`statistics_and_live`](../src/metrics/net.rs) — builds both `/network`'s
   `statistics` map (including loopback, with live rates, link speeds, and
-  Linux `/proc/net/dev` or Windows `GetIfTable2` drops) and the non-loopback
-  `network_interfaces[]` summary for `/system` and WebSocket frames. Linux
-  NIC link speeds are cached every 5 ticks via `read_linux_speeds`.
+  Linux `/proc/net/dev`, Windows `GetIfTable2` or macOS `NET_RT_IFLIST2` drops)
+  and the non-loopback `network_interfaces[]` summary for `/system` and
+  WebSocket frames. Linux NIC link speeds are cached every 5 ticks via
+  `read_linux_speeds`.
 - [`interface_names`](../src/metrics/net.rs) — sorted name list for the
   `/network` payload, loopback included, in the same order as `statistics`.
 
@@ -687,19 +727,21 @@ and GPU lists, which is stable from scan to scan, and the busiest member
 for the CPU list, which follows the load. Ties there go to the lower pid,
 so an idle group doesn't flip between members.
 
-Where the GPU reader can tell usage apart by process (Windows), every
-entry of all three lists gets a `gpu` field: the sum of its members'
+Where the GPU reader can tell usage apart by process (Windows and Linux),
+every entry of all three lists gets a `gpu` field: the sum of its members'
 figures, each a process's busiest engine on any card (integrated graphics
 included), held to 100 and rounded to 2 decimals. A member the counters
-don't list counts 0, so the field reads 0 rather than going missing. The
-figures are the GPU thread's newest sample at the time of the scan.
-Elsewhere the field is left out of the payload altogether, so the
-dashboards know not to show the column. On Windows it is also missing
-until the GPU thread's first by-process reading (see
-[The first readings](#the-first-readings)), and for as long as the GPU
-Engine counter can't be opened.
+don't list counts 0, so the field reads 0 rather than going missing. On
+Windows the figures are the GPU thread's newest sample at the time of the
+scan; on Linux they combine DRM `fdinfo` deltas (for `amdgpu`, `i915` and
+`xe`, scanned only on the slow process-scan cadence while an awake DRM card
+is present) with the `gpu-nvml` thread's latest `nvmlDeviceGetProcessUtilization`
+readings. Elsewhere the field is left out of the payload altogether, so the
+dashboards know not to show the column. It is also missing until the reader's
+first by-process reading (see [The first readings](#the-first-readings)), and
+whenever no per-process GPU source is available.
 
-On Windows the scan also makes a third list, `processes_by_gpu`: the ten
+On Windows and Linux the scan also makes a third list, `processes_by_gpu`: the ten
 groups using the card most (`collect_top_gpu`). Few programs use the card
 at all, so ties, which are mostly at zero, go to the busiest on the
 processor and then by name, and the list is ten long wherever there are at
@@ -786,16 +828,17 @@ pin the temperature and `null`-or-left-out rules above.
 
 | File | Tests | What they check |
 |---|---|---|
-| [sampler.rs](../src/sampler.rs) | 14 | `tick_interval`'s range; `Clock` period changes and shutdown; `set_interval`; `SamplerDemand` dormant/active wake-up rules; lazy `CachedJson` on-demand serialisation and generation reuse; `SamplerStats` EMA, self-footprint and `is_healthy` staleness window; threshold updates; live sampler retiming |
+| [sampler.rs](../src/sampler.rs) | 15 | `tick_interval`'s range; `Clock` period changes and shutdown; `set_interval`; `SamplerDemand` dormant/active wake-up rules; lazy `CachedJson` on-demand serialisation and generation reuse; `SamplerStats` EMA, self-footprint and `is_healthy` staleness window; threshold updates; live sampler retiming |
 | [snapshot.rs](../src/snapshot.rs) | 8 | `temp` as integer 0 or float; `gpu` `null` and in both views; `disks` with/without `io` and `temp`; `processes_by_gpu` and per-process `gpu`; optional hardware fields (`gpus`, `per_core`, `swap_*`, `pressure`, `battery`, `network_interfaces`) |
-| [metrics/disk.rs](../src/metrics/disk.rs) | 11 | the `df` denominator, empty filesystem, primary mount, `/proc/diskstats` parsing, rates, saturation/await/queue-depth computation, drive root to `\\.\C:`, Linux block device stripping & hwmon temp parser; on Windows, volume write counters and `STORAGE_TEMPERATURE_DATA_DESCRIPTOR` byte-offset parser |
+| [metrics/disk.rs](../src/metrics/disk.rs) | 12 | the `df` denominator, empty filesystem, primary mount, `/proc/diskstats` parsing, rates, saturation/await/queue-depth computation, macOS BSD disk names & `IOBlockStorageDriver` await-without-busy counters, drive root to `\\.\C:`, Linux block device stripping & hwmon temp parser; on Windows, volume write counters and `STORAGE_TEMPERATURE_DATA_DESCRIPTOR` byte-offset parser |
 | [metrics/cgroup.rs](../src/metrics/cgroup.rs) | 2 | Linux cgroup v2 `memory.max` cap filtering, `inactive_file` parsing, and working-set available calculation |
 | [metrics/gpu_counters.rs](../src/metrics/gpu_counters.rs) | 8 | instance names, busiest engine, cap at 100, per-process figures, multi-GPU ordering & primary choice, own or shared memory, unreadable memory |
-| [metrics/gpu_linux.rs](../src/metrics/gpu_linux.rs) | 11 | made-up `/sys/class/drm`: single and multi-GPU `read_all` ordering, tie breaking, sleeping card, missing temperature, hwmon power/fan, `first_plausible`, names from `pci.ids`; Linux only |
-| [metrics/gpu_nvidia_linux.rs](../src/metrics/gpu_nvidia_linux.rs) | 3 | PCI display-controller filter, NVML PCI bus ID normalisation, temperature plausibility |
+| [metrics/gpu_linux.rs](../src/metrics/gpu_linux.rs) | 22 (+1 Unix) | made-up `/sys/class/drm`: single and multi-GPU `read_all` ordering, tie breaking, AMD `amdgpu` & Intel `i915`/`xe` idle-residency / `tile*` VRAM / `IntelFallback`, sleeping cards & wake re-seeding, awake `/dev/dri/*` node allow-listing, missing temperature, `hwmon` temp/power/`energy1_input`/fan, `first_plausible`, `pci.ids` naming & deduplication, DRM `fdinfo` parsing/deltas/merge/non-flicker wake-up, plus Unix `/proc/<pid>/fd` symlink scan |
+| [metrics/gpu_macos.rs](../src/metrics/gpu_macos.rs) | 4 | Apple Silicon unified-memory & discrete AMD/Intel `IOAccelerator` mapping, virtual-card omission, `CFData` & model tidying, `IOHID` GPU temperature sensor ranking, `IOReport` energy-to-watts & P-state active residency |
+| [metrics/gpu_nvidia_linux.rs](../src/metrics/gpu_nvidia_linux.rs) | 5 | PCI display-controller filter, NVML PCI bus ID normalisation, temperature & power plausibility, NVML per-process sample aggregation & sentinel filtering |
 | [metrics/gpu_windows.rs](../src/metrics/gpu_windows.rs) | 3 | smoke test listing real cards and reading twice, memory counter retry, driver-reset counter recovery (`EngineHealth`); Windows only |
 | [metrics/temp_windows.rs](../src/metrics/temp_windows.rs) | 2 | WMI namespace naming and empty-namespace fallback/backoff; Windows only |
-| [metrics/net.rs](../src/metrics/net.rs) | 6 | aggregate & per-interface rates (including loopback separation), reconnecting/departing/resetting adapters, Windows & Linux link speed parsing |
+| [metrics/net.rs](../src/metrics/net.rs) | 6 | aggregate & per-interface rates (including loopback separation), reconnecting/departing/resetting adapters, Windows, Linux & macOS link speed and drop flag parsing |
 | [metrics/mem.rs](../src/metrics/mem.rs) | 1 | swap/pagefile GiB conversion and percentage clamping |
 | [metrics/pressure.rs](../src/metrics/pressure.rs) | 2 | Linux `/proc/pressure/{cpu,memory,io}` parsing and missing-file fallback |
 | [metrics/battery.rs](../src/metrics/battery.rs) | 2 | Windows `SYSTEM_POWER_STATUS` mapping (including desktop omission & unknown AC) and Linux sysfs batteries, UPS, signed currents & peripheral filtering |
@@ -807,10 +850,10 @@ pin the temperature and `null`-or-left-out rules above.
 | [metrics/platform.rs](../src/metrics/platform.rs) | 1 | `format_uptime` |
 | [metrics/process.rs](../src/metrics/process.rs) | 8 | member-PID selection, deterministic tie-breaking for memory/CPU/GPU lists, `smaps_rollup` PSS parsing, ascending PSS detection (`detect_pss_with`), streaming PSS top-N bound (`rank_top_pss`), empty-system handling, and direct `collect_top` / `collect_top_cpu` / `collect_top_gpu` / `detect_pss` collection on the live host |
 
-`gpu_counters.rs`, `gpu_nvidia_linux.rs` and `temp_parse.rs` are compiled
-under `cfg(test)` on every platform, as are the pure parsers in `disk.rs`,
-`battery.rs`, `pressure.rs`, `net.rs` and `process.rs`, so their tests run
-anywhere. `pdh.rs` has no unit tests.
+`gpu_counters.rs`, `gpu_linux.rs`, `gpu_macos.rs`, `gpu_nvidia_linux.rs` and
+`temp_parse.rs` are compiled under `cfg(test)` on every platform, as are the
+pure parsers in `disk.rs`, `battery.rs`, `pressure.rs`, `net.rs` and
+`process.rs`, so their tests run anywhere. `pdh.rs` has no unit tests.
 
 ## Performance budget
 

@@ -93,4 +93,29 @@ describe("DiskList", () => {
     expect(spy.mock.results.at(-1)?.value).toBe("var(--status-warn)");
     spy.mockRestore();
   });
+
+  it("displays Fahrenheit drive temperatures while keeping Celsius thresholds", () => {
+    const spy = vi.spyOn(colorMap, "mapDriveTemperatureColor");
+    const wrapper = mount(DiskList, {
+      props: {
+        disks: [
+          {
+            device: "C:\\",
+            mountpoint: "C:\\",
+            fstype: "NTFS",
+            total: 500,
+            used: 200,
+            free: 300,
+            percent: 40,
+            temp: 58,
+          },
+        ],
+        tempUnit: "f",
+      },
+    });
+    expect(wrapper.find(".disk-temp").text()).toBe("136 °F");
+    expect(spy).toHaveBeenLastCalledWith(58, undefined);
+    expect(spy.mock.results.at(-1)?.value).toBe("var(--status-warn)");
+    spy.mockRestore();
+  });
 });

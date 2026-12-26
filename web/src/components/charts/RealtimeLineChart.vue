@@ -21,7 +21,7 @@ import type { UsageBand } from "@/utilities/usage";
 
 const props = withDefaults(
   defineProps<{
-    dataPoint: number;
+    dataPoint: number | null;
     yAxisRange: number[];
     band?: UsageBand;
     unit?: string;
@@ -47,8 +47,10 @@ const TREND = "var(--accent-ink)";
 const svgRef = ref<SVGSVGElement | null>(null);
 const { resizeRef, resizeState } = useResizeObserver();
 
-const liveValue = ref(0);
-const formattedLive = computed(() => liveValue.value.toFixed(props.decimals));
+const liveValue = ref<number | null>(null);
+const formattedLive = computed(() =>
+  liveValue.value === null ? "n/a" : liveValue.value.toFixed(props.decimals),
+);
 const statsText = ref("");
 
 const uid = `rt-${Math.random().toString(36).slice(2, 9)}`;
@@ -130,7 +132,8 @@ const draw = () => {
   const valueScale = d3
     .scaleLinear()
     .domain(props.yAxisRange)
-    .range([height, 0]);
+    .range([height, 0])
+    .clamp(true);
 
   const line = d3
     .line<RealtimeDataPoint>()
@@ -293,8 +296,15 @@ const draw = () => {
     if (props.paused) return;
     const now = Date.now();
     const cutoff = now - (windowMs + sampleMs * 4);
-    pushOrUpdateSample(data, now, props.dataPoint, cutoff);
-    liveValue.value = props.dataPoint;
+    const point = props.dataPoint;
+    if (point !== null && Number.isFinite(point)) {
+      pushOrUpdateSample(data, now, point, cutoff);
+      liveValue.value = point;
+    } else {
+      // Prune expired points even while the current sensor reading is absent.
+      while (data.length > 0 && data[0].time < cutoff) data.shift();
+      liveValue.value = null;
+    }
     updateSummary(now);
     dirty = true;
   };
@@ -307,8 +317,14 @@ const draw = () => {
 
     // Temporarily push a synthetic point at "now" so the line reaches the
     // right edge between samples without copying the whole array each frame.
-    const appended = !props.paused && data.length > 0 && data[data.length - 1].time < now - 8;
-    if (appended) data.push({ time: now, value: props.dataPoint });
+    const livePoint = props.dataPoint;
+    const hasLivePoint = livePoint !== null && Number.isFinite(livePoint);
+    const appended =
+      !props.paused &&
+      hasLivePoint &&
+      data.length > 0 &&
+      data[data.length - 1].time < now - 8;
+    if (appended) data.push({ time: now, value: livePoint });
 
     if (data.length >= 2) {
       const plotted = decimatePoints(data, maxVertices);
@@ -318,8 +334,18 @@ const draw = () => {
       const last = plotted[plotted.length - 1];
       const lx = timeScale(last.time);
       const ly = valueScale(last.value);
-      head.style("display", null).attr("cx", lx).attr("cy", ly);
-      headHalo.style("display", null).attr("cx", lx).attr("cy", ly);
+      if (lx >= 0 && lx <= width) {
+        head.style("display", null).attr("cx", lx).attr("cy", ly);
+        headHalo.style("display", null).attr("cx", lx).attr("cy", ly);
+      } else {
+        head.style("display", "none");
+        headHalo.style("display", "none");
+      }
+    } else {
+      linePath.attr("d", null);
+      areaPath.attr("d", null);
+      head.style("display", "none");
+      headHalo.style("display", "none");
     }
 
     if (appended) data.pop();
@@ -364,7 +390,9 @@ const draw = () => {
     });
 
   if (props.paused) {
-    liveValue.value = data.length > 0 ? data[data.length - 1].value : props.dataPoint;
+    const fallback =
+      props.dataPoint !== null && Number.isFinite(props.dataPoint) ? props.dataPoint : null;
+    liveValue.value = data.length > 0 ? data[data.length - 1].value : fallback;
     updateSummary(anchorNow);
     renderFrame(anchorNow, true);
   } else {
@@ -429,7 +457,7 @@ onUnmounted(() => {
       >
         <span class="rt-pulse"></span>
         <span class="rt-value">{{ formattedLive }}</span>
-        <span class="rt-unit">{{ unit }}</span>
+        <span v-if="liveValue !== null" class="rt-unit">{{ unit }}</span>
       </div>
     </div>
     <div class="chart-canvas" ref="resizeRef">

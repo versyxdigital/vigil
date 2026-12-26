@@ -13,3 +13,5 @@ pub fn close() {}
 pub fn set_theme(_mode: crate::config::ThemeMode, _resolved_dark: bool) {}
 
 pub fn system_theme_changed(_system_dark: bool) {}
+
+pub fn set_temp_unit(_unit: crate::config::TempUnit) {}

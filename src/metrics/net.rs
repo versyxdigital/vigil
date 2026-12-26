@@ -41,7 +41,8 @@ fn is_loopback(name: &OsStr, data: &sysinfo::NetworkData) -> bool {
 }
 
 /// Per-adapter counters and link speed harvested from Windows'
-/// ``GetIfTable2`` pass without extra syscalls.
+/// ``GetIfTable2`` pass or macOS's ``NET_RT_IFLIST2`` ``sysctl`` pass without
+/// extra syscalls.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct IfaceExtra {
     #[cfg_attr(target_os = "linux", allow(dead_code))]
@@ -153,7 +154,151 @@ pub fn inspect_interfaces() -> InterfaceTable {
     InterfaceTable { hidden, extra }
 }
 
-#[cfg(not(windows))]
+/// Converts macOS ``if_data64.ifi_baudrate`` (bits/sec, with ``0`` or
+/// ``u64::MAX`` meaning unknown) into Mbps.
+#[cfg(any(target_os = "macos", test))]
+fn mac_speed_mbps(baudrate: u64) -> Option<u64> {
+    if baudrate == 0 || baudrate == u64::MAX {
+        return None;
+    }
+    let mbps = baudrate / 1_000_000;
+    (mbps > 0).then_some(mbps)
+}
+
+/// Converts a macOS ``if_msghdr2`` entry's flags, 64-bit baudrate, input queue
+/// drops, and send-queue drops into ``IfaceExtra``.
+#[cfg(any(target_os = "macos", test))]
+fn mac_iface_extra(
+    flags: i32,
+    up_flag: i32,
+    running_flag: i32,
+    baudrate: u64,
+    iqdrops: u64,
+    snd_drops: i32,
+) -> IfaceExtra {
+    let active = (flags & (up_flag | running_flag)) == (up_flag | running_flag);
+    IfaceExtra {
+        dropin: iqdrops,
+        dropout: u64::try_from(snd_drops).unwrap_or(0),
+        speed_mbps: if active {
+            mac_speed_mbps(baudrate)
+        } else {
+            None
+        },
+    }
+}
+
+/// Walks a raw BSD routing-message buffer (such as macOS ``NET_RT_IFLIST2``),
+/// invoking ``on_msg`` for each complete message matching ``expected_type``
+/// whose length is at least ``min_len``. Stops immediately on malformed
+/// ``msglen < 4`` or truncated trailing frames.
+#[cfg(any(target_os = "macos", test))]
+fn iter_routing_messages<'a>(
+    buf: &'a [u8],
+    expected_type: u8,
+    min_len: usize,
+    mut on_msg: impl FnMut(&'a [u8]),
+) {
+    let mut offset = 0usize;
+    // Every BSD routing message starts with ``(msglen: u16, version: u8, type: u8)``.
+    while offset + 4 <= buf.len() {
+        let msglen = u16::from_ne_bytes([buf[offset], buf[offset + 1]]) as usize;
+        if msglen < 4 || offset + msglen > buf.len() {
+            break;
+        }
+        let msg_type = buf[offset + 3];
+        if msg_type == expected_type && msglen >= min_len {
+            on_msg(&buf[offset..offset + msglen]);
+        }
+        offset += msglen;
+    }
+}
+
+/// Queries macOS 64-bit interface statistics via unprivileged ``sysctl``
+/// ``NET_RT_IFLIST2`` (``if_msghdr2`` / ``if_data64``), capturing input/output
+/// queue drops and active link speeds (including 10 GbE+ links beyond 32-bit
+/// ``if_data``) in one pass.
+#[cfg(target_os = "macos")]
+pub fn inspect_interfaces() -> InterfaceTable {
+    let mut mib: [libc::c_int; 6] = [libc::CTL_NET, libc::PF_ROUTE, 0, 0, libc::NET_RT_IFLIST2, 0];
+    let mut len: usize = 0;
+    // SAFETY: querying required byte length with null output buffer.
+    if unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as libc::c_uint,
+            std::ptr::null_mut(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    } != 0
+        || len == 0
+    {
+        return InterfaceTable::default();
+    }
+
+    // Add headroom in case an interface appears between the size probe and read.
+    let mut buf = vec![0u8; len.saturating_add(4096)];
+    let mut actual_len = buf.len();
+    // SAFETY: ``buf`` has ``actual_len`` writable bytes matching the out-pointer.
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as libc::c_uint,
+            buf.as_mut_ptr().cast::<libc::c_void>(),
+            &mut actual_len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 || actual_len == 0 {
+        return InterfaceTable::default();
+    }
+    let valid_len = actual_len.min(buf.len());
+
+    let mut extra = HashMap::new();
+    let hdr_size = std::mem::size_of::<libc::if_msghdr2>();
+
+    iter_routing_messages(
+        &buf[..valid_len],
+        libc::RTM_IFINFO2 as u8,
+        hdr_size,
+        |msg| {
+            // SAFETY: ``msg.len() >= hdr_size`` is guaranteed by ``iter_routing_messages``
+            // and ``read_unaligned`` tolerates arbitrary routing-message alignment.
+            let ifm = unsafe { std::ptr::read_unaligned(msg.as_ptr().cast::<libc::if_msghdr2>()) };
+            let mut name_buf = [0 as libc::c_char; libc::IFNAMSIZ];
+            // SAFETY: ``name_buf`` has capacity ``IFNAMSIZ`` as required by POSIX.
+            let ptr =
+                unsafe { libc::if_indextoname(u32::from(ifm.ifm_index), name_buf.as_mut_ptr()) };
+            if !ptr.is_null() {
+                name_buf[name_buf.len() - 1] = 0;
+                // SAFETY: ``if_indextoname`` NUL-terminates ``name_buf`` on non-null return.
+                let cstr = unsafe { std::ffi::CStr::from_ptr(name_buf.as_ptr()) };
+                let name = OsString::from(cstr.to_string_lossy().into_owned());
+                extra.insert(
+                    name,
+                    mac_iface_extra(
+                        ifm.ifm_flags,
+                        libc::IFF_UP,
+                        libc::IFF_RUNNING,
+                        ifm.ifm_data.ifi_baudrate,
+                        ifm.ifm_data.ifi_iqdrops,
+                        ifm.ifm_snd_drops,
+                    ),
+                );
+            }
+        },
+    );
+
+    InterfaceTable {
+        hidden: HashSet::new(),
+        extra,
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn inspect_interfaces() -> InterfaceTable {
     InterfaceTable::default()
 }
@@ -371,7 +516,10 @@ mod tests {
     use std::ffi::OsString;
     use std::time::{Duration, Instant};
 
-    use super::{Counters, NetIoPrev, NetRates, link_speed_mbps, parse_linux_speed, rates_from};
+    use super::{
+        Counters, IfaceExtra, NetIoPrev, NetRates, iter_routing_messages, link_speed_mbps,
+        mac_iface_extra, mac_speed_mbps, parse_linux_speed, rates_from,
+    };
 
     /// One reading: each interface's name and its bytes received and sent.
     fn reading(interfaces: &[(&str, u64, u64)]) -> HashMap<OsString, Counters> {
@@ -524,5 +672,59 @@ mod tests {
         assert_eq!(parse_linux_speed("1000\n"), Some(1000));
         assert_eq!(parse_linux_speed("-1\n"), None);
         assert_eq!(parse_linux_speed("0\n"), None);
+
+        assert_eq!(mac_speed_mbps(1_000_000_000), Some(1000));
+        assert_eq!(mac_speed_mbps(10_000_000_000), Some(10_000));
+        assert_eq!(mac_speed_mbps(500_000), None);
+        assert_eq!(mac_speed_mbps(0), None);
+        assert_eq!(mac_speed_mbps(u64::MAX), None);
+
+        // Active macOS link reports speed + drops; down link omits speed and clamps negative drops.
+        const UP: i32 = 0x1;
+        const RUNNING: i32 = 0x40;
+        assert_eq!(
+            mac_iface_extra(UP | RUNNING, UP, RUNNING, 2_500_000_000, 12, 4),
+            IfaceExtra {
+                dropin: 12,
+                dropout: 4,
+                speed_mbps: Some(2500),
+            }
+        );
+        assert_eq!(
+            mac_iface_extra(UP, UP, RUNNING, 1_000_000_000, 3, -5),
+            IfaceExtra {
+                dropin: 3,
+                dropout: 0,
+                speed_mbps: None,
+            }
+        );
+
+        // Routing-message framing skips non-matching types, enforces min_len,
+        // and stops cleanly on malformed lengths (< 4) or truncated tails.
+        let mut buf = Vec::new();
+        // 1) Non-matching message (type 12, len 8) -> skipped.
+        buf.extend_from_slice(&8u16.to_ne_bytes());
+        buf.extend_from_slice(&[5, 12, 0, 0, 0, 0]);
+        // 2) Matching message too short (type 18, len 6 < min_len 8) -> skipped.
+        buf.extend_from_slice(&6u16.to_ne_bytes());
+        buf.extend_from_slice(&[5, 18, 0, 0]);
+        // 3) Valid matching message (type 18, len 10, payload marker 0xAB).
+        buf.extend_from_slice(&10u16.to_ne_bytes());
+        buf.extend_from_slice(&[5, 18, 0xAB, 0, 0, 0, 0, 0]);
+        // 4) Malformed msglen = 2 (< 4) -> stops loop immediately.
+        buf.extend_from_slice(&2u16.to_ne_bytes());
+        buf.extend_from_slice(&[5, 18, 0xCD, 0, 0, 0]);
+
+        let mut seen = Vec::new();
+        iter_routing_messages(&buf, 18, 8, |msg| seen.push((msg.len(), msg[4])));
+        assert_eq!(seen, vec![(10, 0xAB)]);
+
+        // Truncated trailing message stops cleanly without panicking.
+        let mut truncated = Vec::new();
+        truncated.extend_from_slice(&20u16.to_ne_bytes());
+        truncated.extend_from_slice(&[5, 18, 0, 0]);
+        let mut trunc_seen = 0usize;
+        iter_routing_messages(&truncated, 18, 8, |_| trunc_seen += 1);
+        assert_eq!(trunc_seen, 0);
     }
 }

@@ -61,7 +61,7 @@ src/
 │                        temperature thresholds, alert settings (with AlertRules &
 │                        redacted webhook_authorization), optional api_token; MIN_/MAX_PROBE_TIMEOUT;
 │                        window.json (private port, Compact/HUD/Full/Settings places,
-│                        theme, live, always-on-top pin, HUD mode, HudPrefs overlay/opacity/
+│                        theme, temp_unit, live, always-on-top pin, HUD mode, HudPrefs overlay/opacity/
 │                        taskbar/segment toggles, expanded panel states, active GPU adapter
 │                        index, expanded disk mountpoint keys, sparkline span & temps mode,
 │                        process sort order, tray meter, show/hide & click-through hotkeys,
@@ -155,19 +155,24 @@ src/
 │   ├── gpu_windows.rs   Windows: the `gpu` reader thread (PDH counters, D3DKMT multi-GPU,
 │   │                    temp & fan RPM)
 │   ├── gpu_counters.rs  orders adapters and adds counters up (tested on every platform)
-│   ├── gpu_linux.rs     Linux: DRM sysfs (amdgpu, hwmon power/fan) combined with NVML cards
+│   ├── gpu_linux.rs     Linux: DRM sysfs (amdgpu, Intel i915/xe idle residency, hwmon
+│   │                    power/energy/fan) + DRM fdinfo per-process GPU, merged with NVML
+│   ├── gpu_macos.rs     macOS: IOKit IOAccelerator (AGXAccelerator / AMD / Intel) plus
+│   │                    optional dynamic libIOReport power/residency & IOHID GPU temp
 │   ├── gpu_nvidia_linux.rs Linux: optional `gpu-nvml` thread via `dlopen("libnvidia-ml.so.1")`
-│   │                    (power draw, temp, VRAM; dormant without NVIDIA hardware; respects PM)
+│   │                    (power draw, temp, VRAM & per-process utilisation; respects PM)
 │   ├── pdh.rs           Windows: one performance counter over all its instances
 │   ├── pressure.rs      Linux Pressure Stall Information (/proc/pressure; 5-tick slow tier)
 │   ├── smbios.rs        memory type, maker, configured speed (MT/s) & DIMM slot counts
 │   ├── mem.rs           total/used/free/percent (cgroup v2 aware on Linux) + swap/pagefile
 │   ├── disk.rs          root + all mounts (statvfs / GetDiskFreeSpaceExW)
-│   │                    + cached Windows PhysicalDrives slots (60-tick) + I/O deltas,
-│   │                    busy saturation, avg await latency & queue depth
+│   │                    + cached Windows PhysicalDrives slots (60-tick) + I/O deltas
+│   │                    (Linux /proc/diskstats, Windows IOCTL_DISK_PERFORMANCE, macOS
+│   │                    IOKit IOBlockStorageDriver), busy saturation, avg await & queue
 │   │                    + drive temperatures (hwmon / IOCTL_STORAGE_QUERY_PROPERTY, 30-tick)
 │   ├── net.rs           aggregate & per-iface live rates (no loopback; Windows NDIS filters,
-│   │                    discards & link speeds via one GetIfTable2 pass; Linux drops & speeds)
+│   │                    discards & link speeds via GetIfTable2; Linux drops & speeds; macOS
+│   │                    NET_RT_IFLIST2 64-bit link speeds & input/output queue drops)
 │   ├── platform.rs      distro, kernel, uptime string, current user
 │   └── process.rs       top-N by memory, by CPU and by GPU share (with instance counts);
 │                        PSS-or-RSS detection
@@ -232,12 +237,12 @@ payload (`skip_serializing_if`):
 | Metric | Linux | Windows | macOS |
 |---|---|---|---|
 | Disk usage | `statvfs` (psutil/df arithmetic) | `GetDiskFreeSpaceExW` | `statvfs` |
-| Disk I/O, IOPS, saturation & latency | `/proc/diskstats` (bytes, IOPS, `busy_percent`, `avg_await_ms`, `queue_depth`), every `/sys/block` device but `loop*` and `ram*` (whole disks, and stacked `dm-N` / `mdN` counted again on top of them) | `IOCTL_DISK_PERFORMANCE` on cached active `\\.\PhysicalDriveN` slots (bytes, IOPS, `busy_percent`, `avg_await_ms`, `queue_depth`) | zeros / left out |
-| Disk I/O per partition (`disks[].io`) | `/proc/diskstats`, the partition's row | `IOCTL_DISK_PERFORMANCE` on `\\.\C:` (drive letters only) | left out |
+| Disk I/O, IOPS, saturation & latency | `/proc/diskstats` (bytes, IOPS, `busy_percent`, `avg_await_ms`, `queue_depth`), every `/sys/block` device but `loop*` and `ram*` (whole disks, and stacked `dm-N` / `mdN` counted again on top of them) | `IOCTL_DISK_PERFORMANCE` on cached active `\\.\PhysicalDriveN` slots (bytes, IOPS, `busy_percent`, `avg_await_ms`, `queue_depth`) | IOKit `IOBlockStorageDriver` (bytes, IOPS, `avg_await_ms`; `busy_percent` & `queue_depth` omitted) |
+| Disk I/O per partition (`disks[].io`) | `/proc/diskstats`, the partition's row | `IOCTL_DISK_PERFORMANCE` on `\\.\C:` (drive letters only) | backing physical `IOBlockStorageDriver` (resolving APFS containers to their physical drive) |
 | Drive temperature (`disks[].temp`) | `/sys/block/<dev>/device/hwmon` (unwrapping `dm-` slaves; 30-tick) | `IOCTL_STORAGE_QUERY_PROPERTY` (`StorageDeviceTemperatureProperty`, admin-free on NVMe; 30-tick) | left out |
 | CPU temperature & source | sysinfo components, then `/sys/class/thermal` | HWiNFO / Afterburner shared memory, LibreHardwareMonitor or OpenHardwareMonitor WMI, live ACPI thermal zone, else `0` | sysinfo components |
-| GPU (`gpu`, `gpus[]`) | `/sys/class/drm` (`amdgpu`, `hwmon` power/fan) + optional `gpu-nvml` thread via `dlopen("libnvidia-ml.so.1")` (power draw), multi-GPU | "GPU Engine" / "GPU Adapter Memory" PDH counters, `D3DKMT` for name, memory size, temperature and fan RPM, multi-GPU | `null` / left out |
-| GPU per process (`gpu`, `processes_by_gpu`) | left out | the same counters, by pid | left out |
+| GPU (`gpu`, `gpus[]`) | `/sys/class/drm` (`amdgpu`, Intel `i915`/`xe` GT idle residency, `hwmon` temp/power/energy/fan) + optional `gpu-nvml` thread via `dlopen("libnvidia-ml.so.1")` (power draw), multi-GPU | "GPU Engine" / "GPU Adapter Memory" PDH counters, `D3DKMT` for name, memory size, temperature and fan RPM, multi-GPU | IOKit `IOAccelerator` (`AGXAccelerator` on Apple Silicon, AMD/Intel on Intel Macs) + optional dynamic `libIOReport` power/residency & `IOHID` GPU die temp |
+| GPU per process (`gpu`, `processes_by_gpu`) | DRM `fdinfo` (`amdgpu`/`i915`/`xe`, slow scan cadence) + NVML `nvmlDeviceGetProcessUtilization` | the same counters, by pid | left out |
 | Memory hardware & container limits | SMBIOS Type 17 (root only: type, maker, speed MT/s, slots); cgroup v2 memory cap & working set when capped | SMBIOS Type 17 (`GetSystemFirmwareTable`: type, maker, speed MT/s, slots) | `""` / left out |
 | Swap / pagefile (`mem.swap_*`) | `sys.total_swap()` / `used_swap()` | `sys.total_swap()` / `used_swap()` | `sys.total_swap()` / `used_swap()` |
 | Service integration | `systemd` `sd_notify(3)` (`READY=1`, `WATCHDOG=1`, `STOPPING=1`) when `NOTIFY_SOCKET` is set | system tray, native Slint windows, WebView2 window, wake-from-sleep guard (`WM_POWERBROADCAST`) | headless (`launchd`) |
@@ -247,7 +252,7 @@ payload (`skip_serializing_if`):
 | Process memory | PSS when readable, else RSS | working set (`"rss"`) | RSS |
 | Network throughput | every interface but loopback (per-adapter rates kept for all) | sysinfo's adapters (connected, with a hardware address), NDIS filter interfaces hidden | every interface but loopback |
 | `/network` interfaces | all, loopback included | the same as throughput | all, loopback included |
-| Net drop counters & link speed | `/proc/net/dev` & `/sys/class/net/*/speed` (5-tick) | `GetIfTable2` (`InDiscards`/`OutDiscards`, active link speed) | `0` / left out |
+| Net drop counters & link speed | `/proc/net/dev` & `/sys/class/net/*/speed` (5-tick) | `GetIfTable2` (`InDiscards`/`OutDiscards`, active link speed) | `sysctl` `NET_RT_IFLIST2` (`if_msghdr2` / `if_data64`: `ifi_iqdrops`, `ifm_snd_drops`, 64-bit active `ifi_baudrate`) |
 | Tray and own windows | none (headless) | tray icon, compact window, Settings, full dashboard's window | none (headless) |
 | Shutdown | Ctrl-C, SIGTERM | Tray copy: Quit (tray menu or Settings), sign-out or shutdown (`WM_ENDSESSION`). `--foreground`: Ctrl-C, Ctrl-Break, console close (sign-out and shutdown end it without a clean stop) | Ctrl-C, SIGTERM |
 
@@ -262,8 +267,9 @@ compile on Windows and, on every platform, into test builds; `frame` and
 `window-on-mingw` feature) and `window_none.rs` in other Windows builds. Inside those,
 `compact/host.rs`, `settings/host.rs` and `native/shell.rs` are
 Windows-only. In `metrics/`, `temp_parse` and `gpu_counters` build on
-Windows and in tests everywhere, `gpu_linux` on Linux only, `gpu_nvidia_linux`
-on Linux and in tests everywhere, and `temp_windows`, `gpu_windows` and `pdh`
+Windows and in tests everywhere, `gpu_linux` and `gpu_nvidia_linux`
+on Linux and in tests everywhere, `gpu_macos` on macOS and in tests
+everywhere, and `temp_windows`, `gpu_windows` and `pdh`
 on Windows only.
 
 ## Data flow
@@ -408,7 +414,7 @@ The OS threads:
 `cpu-temp`, `gpu` (Windows) and `gpu-nvml` (Linux) are owned by `SamplerState`,
 so every process that samples on those platforms has them, tray or `--foreground`
 alike. Each polls, publishes its newest reading for the tick to pick up (an
-`AtomicU64`, a `Mutex<Latest>`, or a `Mutex<Vec<Gpu>>`), and sleeps 1 s,
+`AtomicU64`, a `Mutex<Latest>`, or a `Mutex<NvmlLatest>`), and sleeps 1 s,
 whatever `ws_push_interval` is. Each holds only a `Weak` and returns at the
 top of its next loop once the state has been dropped, so a new `SamplerState`
 (at start, or after a failed tick) brings new threads and the old ones end
@@ -720,8 +726,8 @@ README's Development section). The page's side of all this is in
   public server is stopped, which is what lets "Stop" mean "stop serving
   others" rather than "stop monitoring". Keeping the same port keeps what
   the page stores in the WebView2 profile, which is kept per origin (its
-  live/static choice, say); the theme doesn't depend on it, as
-  `start_in_theme` sets that each time the window opens. If the listener
+  live/static choice, say); the theme and display temperature unit don't
+  depend on it, as `start_in_prefs` sets both each time the window opens. If the listener
   can't be opened, the full dashboard opens in the browser.
 - **Session.** The window is navigated to
   `/control/session?token=...`, which sets the cookie
@@ -786,20 +792,23 @@ What the page and the window say to each other:
 | `settings` | opens the Settings window (`tray::open_settings`) |
 | `updates` | opens the Settings window straight to the About / Updates panel (`tray::open_updates`) |
 | `theme:dark`, `theme:light`, `theme:auto` | `compact::theme_changed`: the compact window and Settings follow, `window.json` keeps the mode, and `theme:auto` reconciles WebView2 with Windows' authoritative `AppsUseLightTheme` |
+| `temp-unit:c`, `temp-unit:f` | `compact::temp_unit_changed`: Compact, Settings, and the tray hover tooltip follow, and `window.json` keeps `temp_unit` |
 
 | Window → page | When |
 |---|---|
 | `window.ipc` exists | always: it is how the page knows it is framed |
-| an initialisation script, `start_in_theme` | before the page's scripts, the first load of each window (sessionStorage `vigil:themed`): writes the compact window's theme into localStorage `theme` as `{theme, active}` |
+| an initialisation script, `start_in_prefs` | before the page's scripts, the first load of each window (sessionStorage `vigil:themed` and `vigil:temp-unit-seeded`): writes the native windows' saved theme into localStorage `theme` as `{theme, active}` and display temperature unit into localStorage `tempUnit` as `{unit}` |
 | `vigil:window` event, `{ maximized }` | on `state`, and on every `WM_SIZE` that is maximised or restored |
 | `vigil:theme` event, `{ mode, active }` | when the theme mode changes in Compact or Settings, or when Windows broadcasts a live `WM_SETTINGCHANGE` (`ImmersiveColorSet`) theme flip while in `Auto` mode; the page applies it without posting back |
+| `vigil:temp-unit` event, `'c'` \| `'f'` | when the display temperature unit changes in Compact or Settings; the page applies it without posting back |
 
-`start_in_theme` writes the theme store's saved entry directly, so it
-depends on that store's id being `theme`, on it being persisted to
-localStorage under its id as JSON, and on the two fields being `theme` and
-`active`. The Rust test checks only the script's text; renaming the store or
-changing its persist options breaks the window's starting theme without a
-failing test.
+`start_in_prefs` writes the `theme` and `tempUnit` stores' saved entries
+directly, so it depends on those stores' ids being `theme` and `tempUnit`,
+on both being persisted to localStorage under their ids as JSON, and on
+their fields being `{theme, active}` and `{unit}` respectively. The Rust
+test checks only the script's text; renaming either store or changing its
+persist options breaks the window's starting preferences without a failing
+test.
 
 | Route | Does |
 |---|---|
@@ -1044,7 +1053,8 @@ renderer, with no WebView2, no GPU and no windowing library.
   on hover* in HUD mode), **HUD segments ▸** (`Temperatures`, `GPU VRAM`,
   `Network`, `Disk I/O`, `Battery`), **Sparklines ▸** (`1 minute`, `5 minutes`,
   `15 minutes`, and `Temperature curves` in compact card mode), **Theme ▸**
-  (`Dark`, `Light`, `Auto (Dark/Light)`), Pause/Resume, Recheck services,
+  (`Dark`, `Light`, `Auto (Dark/Light)`), **Temperature unit ▸**
+  (`Celsius (°C)`, `Fahrenheit (°F)`), Pause/Resume, Recheck services,
   Copy diagnostics
   (reusing `diagnostics::build_markdown`), Full dashboard, Open in browser
   (greyed when not serving), Settings, and Hide to tray. Both popup menus
@@ -1203,8 +1213,16 @@ renderer, with no WebView2, no GPU and no windowing library.
   window notifies Settings (`settings::live_changed`), and toggling **Live
   readings** on Settings' Connections tab updates the compact window
   (`compact::set_live`), keeping both surfaces in sync. Theme, live state,
-  always-on-top pin and HUD mode are kept in `window.json` (`theme`,
-  `light`, `paused`, `always_on_top`, `hud_mode`).
+  always-on-top pin, display temperature unit and HUD mode are kept in
+  `window.json` (`theme`, `light`, `temp_unit`, `paused`, `always_on_top`,
+  `hud_mode`). Changing temperature unit (`TempUnit::Celsius` /
+  `TempUnit::Fahrenheit`) from Compact's **Temperature unit ▸** menu,
+  Settings' **Temperature unit** picker, or the web dashboard's `°C`/`°F`
+  toggle converts CPU, GPU, drive, HUD, tray tooltip, and Temps-mode
+  sparkline/chart displays immediately (widening the HUD strip if needed for
+  three-digit `°F` readings) while keeping snapshots, history rings,
+  Prometheus gauges, alerts, diagnostics, and `temp_thresholds` canonical in
+  `°C`.
 - **Kept in step with the page.** `view.rs` words every figure as
   `web/src/components/compact/` does (units, uptime, the 800 ms "slow"
   threshold, the temperature colours), `spark.rs` draws `SparkLine.vue`'s
@@ -1301,11 +1319,13 @@ jobs; without one the tray opens the settings file instead.
 - **Once a second** the window shows the supervisor's status and the new
   log lines. That is skipped while it is minimised and done at once when it
   is restored.
-- **Theme.** Settings offers a 3-way **Theme** picker (`Dark`, `Light`,
-  `Auto`) under Connections → *Compact window* (reporting the live resolved
-  Windows palette when `Auto` is active), opens in the resolved theme, and
-  follows changes from Compact, the full dashboard (`settings::theme_changed`),
-  and live Windows `WM_SETTINGCHANGE` theme flips
+- **Theme and temperature unit.** Settings offers a 3-way **Theme** picker
+  (`Dark`, `Light`, `Auto`) and a **Temperature unit** picker (`°C` / `°F`)
+  under Connections → *Compact window* (reporting the live resolved Windows
+  palette when `Auto` is active). It opens in the resolved theme and saved
+  unit, and follows changes from Compact, the full dashboard
+  (`settings::theme_changed`, `settings::temp_unit_changed`), and live
+  Windows `WM_SETTINGCHANGE` theme flips
   (`settings::system_theme_changed`).
 - **The log** is drawn a row at a time. `log.rs` folds the kept lines to
   the number of characters that fit (the font is fixed-width) and the
@@ -1341,10 +1361,10 @@ Windows; under systemd, the `HOME` of the unit's `User=`):
 | File | Holds |
 |---|---|
 | `~/.vigil/settings.json` | the settings below |
-| `~/.vigil/window.json` | Windows (and updater prefs on every platform): where the windows (including HUD strip) were, the private listener's port, the compact window's theme (`Dark`, `Light`, or `Auto`), live mode, always-on-top pin, HUD mode, overlay/opacity/taskbar/segment preferences, card visibility, secondary-drive grouping, auto-fit height, anchored tray-flyout and blur-dismiss preferences, expanded panel states, tray meter, single-click tray toggle, global show/hide & click-through hotkey preferences, and updater preferences (`no_update_check`, `skipped_update`) |
+| `~/.vigil/window.json` | Windows (and updater prefs on every platform): where the windows (including HUD strip) were, the private listener's port, the compact window's theme (`Dark`, `Light`, or `Auto`), display temperature unit (`°C` / `°F`), live mode, always-on-top pin, HUD mode, overlay/opacity/taskbar/segment preferences, card visibility, secondary-drive grouping, auto-fit height, anchored tray-flyout and blur-dismiss preferences, expanded panel states, tray meter, single-click tray toggle, global show/hide & click-through hotkey preferences, and updater preferences (`no_update_check`, `skipped_update`) |
 | `~/.vigil/updates/` | Verified staged update downloads (`v<version>/vigil.exe`) and temporary `.part` staging files; pruned automatically on startup once superseded |
 | `~/.vigil-logs/app.log` | the log |
-| `%LOCALAPPDATA%\Vigil\WebView2` | Windows, builds with the full dashboard's window, once it has been opened: that window's WebView2 profile (its cache, and the page's `localStorage`, kept per origin: the theme and the live/static mode) |
+| `%LOCALAPPDATA%\Vigil\WebView2` | Windows, builds with the full dashboard's window, once it has been opened: that window's WebView2 profile (its cache, and the page's `localStorage`, kept per origin: the theme, display temperature unit and the live/static mode) |
 
 ### settings.json
 
@@ -1431,6 +1451,7 @@ can't read counts as empty.
 | `settings` | the Settings window's place |
 | `light` | `true` once the theme is `Light` (written only while true; kept alongside `theme` for backwards compatibility with older versions and legacy migrations) |
 | `theme` | `"light"` or `"auto"` (`Auto` follows Windows' `AppsUseLightTheme` registry preference and live `WM_SETTINGCHANGE` broadcasts; omitted when `"dark"`) |
+| `temp_unit` | `"f"` when temperatures display in Fahrenheit (omitted when Celsius; unknown values fall back to Celsius; snapshots, alerts, Prometheus, diagnostics, and thresholds stay canonical in `°C`) |
 | `paused` | `true` while the compact window is static (written only while true) |
 | `always_on_top` | `true` while the compact/HUD window is pinned above other windows (written only while true) |
 | `hud_mode` | `true` while the compact window is collapsed into the 36 px HUD strip (written only while true) |
@@ -1549,7 +1570,7 @@ the browser and so needs no collector.
 | `server/mod.rs` (`bind_tests` & router tests), `server/auth.rs`, `server/control.rs`, `server/http.rs`, `server/metrics_export.rs`, `server/probes.rs`, `server/worker.rs`, `server/ws.rs` | every platform | `resolve_addr`, `browsable`, the port search, route-layered public auth, unauthenticated `GET /healthz` (200 ok / 503 stale, no dormant demand wake), and `DELETE /auth` cookie clearing; constant-time token matching, multiple `Cookie` headers, conditional `Secure` attribute, `Cache-Control: no-store`; `If-None-Match` / `ETag` `304` handling on `/system`, `/network` and static assets; the `Host` and `Origin` allow-lists, `control::guard` exercised end-to-end as axum middleware (disallowed/missing `Host`, `/control/session` cookie exchange, Bearer & cookie auth, CSRF `Origin` enforcement), `/control/alerts/snooze`, and `/control/update/*` preference/refusal paths; single-use worker ID generation, claiming and automatic expiry; WebSocket `Slot` reservation/demand accounting, `400`/`403`/`503` (worker ID preservation at capacity), live `WsSystemView` push loop, client close, `1001 Going Away` shutdown close, and `1008` auth-epoch rotation close; Prometheus 0.0.4 exposition (`vigil_build_info`, GPU power/fan, disk saturation/await/queue/per-mount rates, net errors/drops/speed, probe uptime, alerts snoozed, label escaping, orphan header prevention, duplicate label deduplication); `ProbeRunner` timeout clamping, single-flight coalescing & leader-cancellation wakeup, custom `expected_status` evaluation (`405` no-fallback & cache keying), `tcp://` & IPv6 probing, and X.509 ASN.1 `Validity.notAfter` DER parsing |
 | `config.rs`, `log.rs` | every platform | `window.json` from older versions (including HUD strip toggles and `process_sort`), partial settings, `validate` (HTTP/HTTPS/TCP/IPv6 addresses, `expected_status` parsing/matching/forgiving deserialisation/TCP rejection, cookie-safe `api_token`, thresholds, per-rule `alerts.rules` and `alerts.webhook_authorization`), `is_web_address`, `is_probe_address`, `is_webhook_auth_valid`, `Debug` secret redaction, `merged` (including nested unknown-key rejection on `alerts.rules`), the BOM, `peek_settings` never writing, each settings problem logged once; the log file written only while logging is on, the log buffer's numbering, the level directive |
 | `snapshot.rs` | every platform | the wire format: temperature 0, `gpu` null, `disks` and `io`, when `processes_by_gpu` and process `gpu` appear, and omission of internal `member_pids` |
-| `metrics/` | every platform, except as noted | `temp_parse` (including corrupt-header overflow bounds), `gpu_counters` (multi-GPU ordering and counter sums), `gpu_nvidia_linux` (PCI display filter, bus ID normalisation, temperature plausibility), `smbios` (type, maker, speed MT/s, DIMM slots), `mem` (swap conversions), `cgroup` (Linux cgroup v2 `memory.max`, `inactive_file` and working-set calculation), `pressure` (`/proc/pressure` parser), `battery` (Windows status mapping and Linux sysfs/UPS/signed-current parsing), `disk` (block device stripping, saturation/await/queue-depth computation, hwmon & Windows temperature descriptor parsing; one volume-counter test on Windows only), CPU brand tidying, per-core sanitisation and Unix temperature plausibility, uptime wording, `without_marks`, GPU memory, process list tie-breaking, instance counts, GPU ordering, direct `collect_top` / `collect_top_cpu` / `collect_top_gpu` / `detect_pss` coverage, `smaps_rollup` PSS parsing and streaming PSS top-N bound, network aggregate + per-adapter rates and link speeds; `gpu_linux` multi-GPU & hwmon power/fan tests over a made-up `/sys/class/drm`, on Linux only; on Windows, `gpu_windows` smoke, TDR recovery and memory-counter retry tests, and `temp_windows` WMI naming and empty-namespace fallback |
+| `metrics/` | every platform, except as noted | `temp_parse` (including corrupt-header overflow bounds), `gpu_counters` (multi-GPU ordering and counter sums), `gpu_linux` (multi-GPU `amdgpu` + Intel `i915`/`xe` idle-residency and `tile*` VRAM, runtime-PM wake re-seeding, awake `/dev/dri/*` node filtering, `hwmon` temp/power/`energy1_input`/fan, DRM `fdinfo` parsing/deltas/merge over a made-up `/sys/class/drm`, plus `#[cfg(unix)]` `/proc/<pid>/fd` scan), `gpu_macos` (Apple Silicon unified memory, discrete AMD & scaled Intel `GPU Core Utilization`, virtual-card omission, `CFData` decoding, `IOHID` GPU die temperature ranking, `IOReport` energy-to-watts & P-state active residency), `gpu_nvidia_linux` (PCI display filter, bus ID normalisation, temperature/power plausibility, NVML per-process sample aggregation), `smbios` (type, maker, speed MT/s, DIMM slots), `mem` (swap conversions), `cgroup` (Linux cgroup v2 `memory.max`, `inactive_file` and working-set calculation), `pressure` (`/proc/pressure` parser), `battery` (Windows status mapping and Linux sysfs/UPS/signed-current parsing), `disk` (block device stripping, macOS BSD disk/snapshot names & `IOBlockStorageDriver` await-without-busy counters, saturation/await/queue-depth computation, hwmon & Windows temperature descriptor parsing; one volume-counter test on Windows only), CPU brand tidying, per-core sanitisation and Unix temperature plausibility, uptime wording, `without_marks`, GPU memory, process list tie-breaking, instance counts, GPU ordering, direct `collect_top` / `collect_top_cpu` / `collect_top_gpu` / `detect_pss` coverage, `smaps_rollup` PSS parsing and streaming PSS top-N bound, network aggregate + per-adapter rates, link speeds and macOS `NET_RT_IFLIST2` framing/drop flags; on Windows, `gpu_windows` smoke, TDR recovery and memory-counter retry tests, and `temp_windows` WMI naming and empty-namespace fallback |
 
 Nothing unit-tests `pdh.rs`.
 

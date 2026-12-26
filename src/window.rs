@@ -48,7 +48,7 @@ use wry::raw_window_handle::{
 };
 use wry::{NewWindowResponse, WebContext, WebView, WebViewBuilder};
 
-use crate::config::{self, ThemeMode, WindowKind, is_web_address};
+use crate::config::{self, TempUnit, ThemeMode, WindowKind, is_web_address};
 use crate::frame;
 use crate::tray::{open_external, wide};
 
@@ -78,8 +78,13 @@ const WM_PAGE_ASKED: u32 = WM_APP + 1;
 /// Posted when the page's theme switch is used, with the encoded ``ThemeMode``
 /// in ``wparam`` (``0`` = dark, ``1`` = light, ``2`` = auto).
 const WM_PAGE_THEME: u32 = WM_APP + 2;
+/// Posted when the page's temperature unit switch is used, with the encoded
+/// ``TempUnit`` in ``wparam`` (``0`` = Celsius, ``1`` = Fahrenheit).
+const WM_PAGE_TEMP_UNIT: u32 = WM_APP + 3;
 /// What the page sends before the theme's name when its switch is used.
 const THEME_PREFIX: &str = "theme:";
+/// What the page sends before the temperature unit token when its switch is used.
+const TEMP_UNIT_PREFIX: &str = "temp-unit:";
 
 /// What the page's title bar can ask of the window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -176,18 +181,50 @@ fn theme_from_wparam(wparam: WPARAM) -> Option<ThemeMode> {
     }
 }
 
+/// The temperature unit the page said it changed to, if that is what it said.
+fn temp_unit_from_page(message: &str) -> Option<TempUnit> {
+    match message.strip_prefix(TEMP_UNIT_PREFIX)? {
+        "c" => Some(TempUnit::Celsius),
+        "f" => Some(TempUnit::Fahrenheit),
+        _ => None,
+    }
+}
+
+fn temp_unit_to_wparam(unit: TempUnit) -> WPARAM {
+    match unit {
+        TempUnit::Celsius => 0,
+        TempUnit::Fahrenheit => 1,
+    }
+}
+
+fn temp_unit_from_wparam(wparam: WPARAM) -> Option<TempUnit> {
+    match wparam {
+        0 => Some(TempUnit::Celsius),
+        1 => Some(TempUnit::Fahrenheit),
+        _ => None,
+    }
+}
+
 /// Run in the page before any of its own scripts: starts it in Vigil's saved
-/// theme mode and resolved palette, by putting that where the page keeps its
-/// choice (web/src/stores/theme.ts). Once per window rather than once per
-/// load, so reloading the page keeps a theme chosen since.
-fn start_in_theme(mode: ThemeMode, resolved_dark: bool) -> String {
+/// theme mode, resolved palette, and display temperature unit, by putting them
+/// where the page keeps its choices (``web/src/stores/theme.ts`` and
+/// ``web/src/stores/tempUnit.ts``). Once per window rather than once per load,
+/// so reloading the page keeps choices made since.
+fn start_in_prefs(mode: ThemeMode, resolved_dark: bool, temp_unit: TempUnit) -> String {
     let mode_word = mode.wire_name();
     let active = active_word(resolved_dark);
+    let unit_word = temp_unit.wire_name();
     format!(
-        "try {{ if (!sessionStorage.getItem('vigil:themed')) {{ \
-         sessionStorage.setItem('vigil:themed', '1'); \
-         localStorage.setItem('theme', JSON.stringify({{ theme: '{mode_word}', active: '{active}' }})); \
-         }} }} catch (e) {{}}"
+        "try {{ \
+         if (!sessionStorage.getItem('vigil:themed')) {{ \
+           sessionStorage.setItem('vigil:themed', '1'); \
+           localStorage.setItem('theme', JSON.stringify({{ theme: '{mode_word}', active: '{active}' }})); \
+         }} \
+         if (!sessionStorage.getItem('vigil:temp-unit-seeded')) {{ \
+           sessionStorage.setItem('vigil:temp-unit-seeded', '1'); \
+           localStorage.setItem('tempUnit', JSON.stringify({{ unit: '{unit_word}' }})); \
+         }} \
+         }} catch (e) {{}}"
     )
 }
 
@@ -247,7 +284,9 @@ pub fn show(origin: &str, token: &str) -> Result<(), String> {
 }
 
 fn create(origin: &str, token: &str) -> Result<(), String> {
-    let mode = config::window_look().theme;
+    let look = config::window_look();
+    let mode = look.theme;
+    let temp_unit = look.temp_unit;
     let dark = mode.resolve(crate::desktop::system_prefers_dark());
     THEME_MODE.set(mode);
     DARK.set(dark);
@@ -292,7 +331,7 @@ fn create(origin: &str, token: &str) -> Result<(), String> {
         (hwnd, frame::set_icons(hwnd), maximized)
     };
 
-    match webview(hwnd, origin, token, mode, dark) {
+    match webview(hwnd, origin, token, mode, dark, temp_unit) {
         Ok(webview) => {
             WINDOW.set(Some(Window {
                 hwnd,
@@ -466,6 +505,23 @@ pub fn system_theme_changed(system_dark: bool) {
     }
 }
 
+/// The display temperature unit was changed in Compact or Settings: have the
+/// open WebView2 page follow immediately without posting back over IPC.
+pub fn set_temp_unit(unit: TempUnit) {
+    let unit_word = unit.wire_name();
+    let script = format!(
+        "window.dispatchEvent(new CustomEvent('vigil:temp-unit', \
+         {{ detail: '{unit_word}' }}))"
+    );
+    WINDOW.with(|window| {
+        if let Ok(window) = window.try_borrow()
+            && let Some(window) = window.as_ref()
+        {
+            let _ = window.webview.evaluate_script(&script);
+        }
+    });
+}
+
 /// Shows or hides the WebView2 control. A minimised window's page still
 /// counts as visible and goes on drawing its charts, up to thirty times a
 /// second, for nobody; hiding the control is what tells the page to stop.
@@ -490,6 +546,7 @@ fn webview(
     token: &str,
     mode: ThemeMode,
     dark: bool,
+    temp_unit: TempUnit,
 ) -> wry::Result<WebView> {
     let url = format!("{origin}/control/session?token={token}");
 
@@ -504,7 +561,7 @@ fn webview(
     let mut context = WebContext::new(Some(data_dir()));
     WebViewBuilder::new_with_web_context(&mut context)
         .with_url(url)
-        .with_initialization_script(start_in_theme(mode, dark))
+        .with_initialization_script(start_in_prefs(mode, dark, temp_unit))
         .with_background_color(if dark { DARK_CANVAS } else { LIGHT_CANVAS })
         .with_devtools(cfg!(debug_assertions))
         // The page's title bar. Only our own pages get this far: the
@@ -521,6 +578,8 @@ fn webview(
                     post(WM_PAGE_ASKED, ask as WPARAM);
                 } else if let Some(mode) = theme_from_page(request.body()) {
                     post(WM_PAGE_THEME, theme_to_wparam(mode));
+                } else if let Some(unit) = temp_unit_from_page(request.body()) {
+                    post(WM_PAGE_TEMP_UNIT, temp_unit_to_wparam(unit));
                 }
             }
         })
@@ -619,6 +678,14 @@ unsafe extern "system" fn window_proc(
                 }
                 0
             }
+            // The compact window, Settings, and tray tooltip keep the same
+            // display temperature unit, now and next time.
+            WM_PAGE_TEMP_UNIT => {
+                if let Some(unit) = temp_unit_from_wparam(wparam) {
+                    crate::compact::temp_unit_changed(unit);
+                }
+                0
+            }
             // Paint the saved theme's canvas colour before WebView2 draws so
             // opening in light mode doesn't flash black.
             WM_ERASEBKGND => {
@@ -662,9 +729,11 @@ mod tests {
     use windows_sys::Win32::UI::WindowsAndMessaging::{MSG, PM_REMOVE, PeekMessageW, WM_QUIT};
 
     use super::{
-        Ask, CreateWindowExW, DestroyWindow, POINT, Parent, PostQuitMessage, ThemeMode, WINDOW,
-        WebContext, WebViewBuilder, canvas_colorref, close, is_web_address, not_made, point_lparam,
-        start_in_theme, theme_from_page, theme_from_wparam, theme_to_wparam, told_to_quit, wide,
+        Ask, CreateWindowExW, DestroyWindow, POINT, Parent, PostQuitMessage, TempUnit, ThemeMode,
+        WINDOW, WebContext, WebViewBuilder, canvas_colorref, close, is_web_address, not_made,
+        point_lparam, start_in_prefs, temp_unit_from_page, temp_unit_from_wparam,
+        temp_unit_to_wparam, theme_from_page, theme_from_wparam, theme_to_wparam, told_to_quit,
+        wide,
     };
 
     #[test]
@@ -695,14 +764,44 @@ mod tests {
         }
         assert_eq!(theme_from_wparam(99), None);
         assert!(
-            start_in_theme(ThemeMode::Light, false).contains("{ theme: 'light', active: 'light' }")
+            start_in_prefs(ThemeMode::Light, false, TempUnit::Celsius)
+                .contains("{ theme: 'light', active: 'light' }")
         );
         assert!(
-            start_in_theme(ThemeMode::Auto, false).contains("{ theme: 'auto', active: 'light' }")
+            start_in_prefs(ThemeMode::Auto, false, TempUnit::Celsius)
+                .contains("{ theme: 'auto', active: 'light' }")
         );
         assert!(
-            start_in_theme(ThemeMode::Auto, true).contains("{ theme: 'auto', active: 'dark' }")
+            start_in_prefs(ThemeMode::Auto, true, TempUnit::Fahrenheit)
+                .contains("{ theme: 'auto', active: 'dark' }")
         );
+        assert!(
+            start_in_prefs(ThemeMode::Dark, true, TempUnit::Fahrenheit)
+                .contains("localStorage.setItem('tempUnit', JSON.stringify({ unit: 'f' }))")
+        );
+        assert!(
+            start_in_prefs(ThemeMode::Dark, true, TempUnit::Celsius)
+                .contains("localStorage.setItem('tempUnit', JSON.stringify({ unit: 'c' }))")
+        );
+    }
+
+    #[test]
+    fn temp_units_go_to_the_page_and_back_by_name() {
+        assert_eq!(temp_unit_from_page("temp-unit:c"), Some(TempUnit::Celsius));
+        assert_eq!(
+            temp_unit_from_page("temp-unit:f"),
+            Some(TempUnit::Fahrenheit)
+        );
+        assert_eq!(temp_unit_from_page("temp-unit:k"), None);
+        assert_eq!(temp_unit_from_page("theme:dark"), None);
+        for unit in [TempUnit::Celsius, TempUnit::Fahrenheit] {
+            assert_eq!(
+                temp_unit_from_page(&format!("temp-unit:{}", unit.wire_name())),
+                Some(unit)
+            );
+            assert_eq!(temp_unit_from_wparam(temp_unit_to_wparam(unit)), Some(unit));
+        }
+        assert_eq!(temp_unit_from_wparam(99), None);
     }
 
     #[test]

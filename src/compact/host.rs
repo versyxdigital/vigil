@@ -57,8 +57,8 @@ use super::view::{self, History};
 use crate::alerts::AlertEngine;
 use crate::config::{
     self, CompactCardPrefs, FlyoutPrefs, HudPrefs, ProcessSort as ConfigProcessSort,
-    SparkSpan as ConfigSparkSpan, ThemeMode as ConfigThemeMode, WindowKind, WindowLook,
-    WindowPlace, is_web_address,
+    SparkSpan as ConfigSparkSpan, TempUnit as ConfigTempUnit, ThemeMode as ConfigThemeMode,
+    WindowKind, WindowLook, WindowPlace, is_web_address,
 };
 use crate::frame;
 use crate::history::{CAPACITY as HISTORY_CAPACITY, HistoryStore};
@@ -88,6 +88,7 @@ const HUD_MIN_SIZE: (i32, i32) = (320, HUD_HEIGHT);
 const HUD_BASE_WIDTH: i32 = 288;
 const HUD_GPU_WIDTH: i32 = 80;
 const HUD_TEMP_WIDTH: i32 = 32;
+const HUD_TEMP_WIDTH_F: i32 = 40;
 const HUD_VRAM_WIDTH: i32 = 88;
 const HUD_NET_WIDTH: i32 = 108;
 const HUD_DISK_WIDTH: i32 = 88;
@@ -348,6 +349,8 @@ enum ChromeMenuCmd {
     ToggleFlyoutDismissOnBlur = 47,
     ThemeLight = 48,
     ThemeAuto = 49,
+    TempCelsius = 50,
+    TempFahrenheit = 51,
 }
 
 impl ChromeMenuCmd {
@@ -402,6 +405,8 @@ impl ChromeMenuCmd {
             ChromeMenuCmd::ToggleFlyoutDismissOnBlur,
             ChromeMenuCmd::ThemeLight,
             ChromeMenuCmd::ThemeAuto,
+            ChromeMenuCmd::TempCelsius,
+            ChromeMenuCmd::TempFahrenheit,
         ]
         .into_iter()
         .find(|cmd| *cmd as u32 == id)
@@ -561,6 +566,8 @@ struct Open {
     suppress_blur_dismiss: Cell<bool>,
     /// Active theme mode (``Dark``, ``Light``, or ``Auto``).
     theme_mode: Cell<ConfigThemeMode>,
+    /// Active display temperature unit (``Celsius`` or ``Fahrenheit``).
+    temp_unit: Cell<ConfigTempUnit>,
     /// Last observed Windows ``AppsUseLightTheme`` preference (``true`` = dark).
     system_dark: Cell<bool>,
     /// Queued explicit theme mode from ``Host.set-theme-mode`` (``None`` when
@@ -831,9 +838,11 @@ fn raise(feed: &Feed, look: WindowLook, place: Option<WindowPlace>) -> Result<Rc
     ui.set_process_sort(config_to_ui_sort(look.process_sort));
     ui.set_spark_span(view::config_to_ui_spark_span(look.spark_span));
     ui.set_spark_temps(look.spark_temps);
+    ui.set_temp_unit(view::config_to_ui_temp_unit(look.temp_unit));
     let mut initial_history = History::default();
     initial_history.set_selected_gpu(usize::from(look.gpu_index));
     initial_history.set_span(look.spark_span);
+    initial_history.set_temp_unit(look.temp_unit);
     let history = Rc::new(RefCell::new(initial_history));
     view::draw_from(&ui, &history);
 
@@ -1019,6 +1028,7 @@ fn raise(feed: &Feed, look: WindowLook, place: Option<WindowPlace>) -> Result<Rc
         flyout_dismiss_on_blur: Cell::new(look.flyout_dismiss_on_blur),
         suppress_blur_dismiss: Cell::new(false),
         theme_mode: Cell::new(look.theme),
+        temp_unit: Cell::new(look.temp_unit),
         system_dark: Cell::new(system_dark),
         pending_theme,
     });
@@ -1125,7 +1135,12 @@ fn hud_default_size(readings: &Snapshot, look: WindowLook) -> (i32, i32) {
         width += HUD_GPU_WIDTH;
     }
     if look.hud_show_temps {
-        width += HUD_TEMP_WIDTH * if gpu { 2 } else { 1 };
+        let temp_w = if look.temp_unit == ConfigTempUnit::Fahrenheit {
+            HUD_TEMP_WIDTH_F
+        } else {
+            HUD_TEMP_WIDTH
+        };
+        width += temp_w * if gpu { 2 } else { 1 };
     }
     if vram {
         width += HUD_VRAM_WIDTH;
@@ -1153,7 +1168,12 @@ fn hud_min_fit_width(readings: &Snapshot, look: WindowLook) -> i32 {
     } else {
         0
     };
-    let core = 266 + if gpu { 74 } else { 0 } + temps * 28 + if vram { 78 } else { 0 };
+    let temp_slot = if look.temp_unit == ConfigTempUnit::Fahrenheit {
+        36
+    } else {
+        28
+    };
+    let core = 266 + if gpu { 74 } else { 0 } + temps * temp_slot + if vram { 78 } else { 0 };
     let needed = if battery {
         core + if look.hud_show_net { 92 } else { 0 } + if look.hud_show_disk { 82 } else { 0 } + 64
     } else if look.hud_show_disk {
@@ -1517,6 +1537,42 @@ pub fn system_theme_changed(system_dark: bool) {
     }
 }
 
+/// The full dashboard changed the display temperature unit: follow it across
+/// Compact, Settings, tray tooltip, and ``window.json`` without echoing back
+/// to WebView2.
+// A MinGW build may have no full dashboard to say so (see window_none.rs).
+#[allow(dead_code)]
+pub fn temp_unit_changed(unit: ConfigTempUnit) {
+    match open() {
+        Some(open) => open.apply_temp_unit(unit, true, false),
+        None => {
+            config::remember_window_look(WindowLook {
+                temp_unit: unit,
+                ..config::window_look()
+            });
+            crate::settings::temp_unit_changed(unit);
+            crate::tray::set_temp_unit(unit);
+        }
+    }
+}
+
+/// Settings changed the display temperature unit: apply across Compact,
+/// Settings, WebView2, tray tooltip, and ``window.json``.
+pub fn set_temp_unit(unit: ConfigTempUnit) {
+    match open() {
+        Some(open) => open.apply_temp_unit(unit, true, true),
+        None => {
+            config::remember_window_look(WindowLook {
+                temp_unit: unit,
+                ..config::window_look()
+            });
+            crate::window::set_temp_unit(unit);
+            crate::settings::temp_unit_changed(unit);
+            crate::tray::set_temp_unit(unit);
+        }
+    }
+}
+
 /// Settings switched following the readings live on or off: do so, here
 /// and next time. Off, the readings are brought up to date now and then
 /// (see ``PAUSED_TIMER``).
@@ -1585,6 +1641,7 @@ impl Open {
     fn current_look(&self) -> WindowLook {
         WindowLook {
             theme: self.theme_mode.get(),
+            temp_unit: self.temp_unit.get(),
             live: self.ui.get_live(),
             always_on_top: self.ui.get_pinned(),
             hud: self.ui.get_hud(),
@@ -2520,6 +2577,40 @@ impl Open {
         crate::settings::theme_changed(mode, dark);
     }
 
+    fn apply_temp_unit(&self, unit: ConfigTempUnit, persist: bool, notify_window: bool) {
+        let old_look = self.current_look();
+        if unit == old_look.temp_unit {
+            return;
+        }
+        self.temp_unit.set(unit);
+        self.ui.set_temp_unit(view::config_to_ui_temp_unit(unit));
+        self.history.borrow_mut().set_temp_unit(unit);
+        let readings = self.feed.readings.borrow().clone();
+        self.show_readings(&readings);
+        let new_look = self.current_look();
+        if self.ui.get_hud() {
+            let old_default = hud_default_size(&readings, old_look).0;
+            let new_default = hud_default_size(&readings, new_look).0;
+            if let Some((current_w, _)) = frame::client_logical_size(self.shell.hwnd)
+                && let Some(target_w) = hud_resized_width(current_w, old_default, new_default)
+            {
+                // SAFETY: ``self.shell.hwnd`` is this thread's live window.
+                unsafe {
+                    frame::resize_hud_width(self.shell.hwnd, target_w, HUD_HEIGHT);
+                }
+                self.fit();
+            }
+        }
+        if persist {
+            self.remember_look();
+        }
+        if notify_window {
+            crate::window::set_temp_unit(unit);
+        }
+        crate::settings::temp_unit_changed(unit);
+        crate::tray::set_temp_unit(unit);
+    }
+
     fn apply_pin(&self, pinned: bool, persist: bool) {
         self.ui.set_pinned(pinned);
         frame::set_topmost(self.shell.hwnd, pinned);
@@ -2740,6 +2831,10 @@ impl Open {
             ChromeMenuCmd::ThemeDark => self.apply_theme_mode(ConfigThemeMode::Dark, true),
             ChromeMenuCmd::ThemeLight => self.apply_theme_mode(ConfigThemeMode::Light, true),
             ChromeMenuCmd::ThemeAuto => self.apply_theme_mode(ConfigThemeMode::Auto, true),
+            ChromeMenuCmd::TempCelsius => self.apply_temp_unit(ConfigTempUnit::Celsius, true, true),
+            ChromeMenuCmd::TempFahrenheit => {
+                self.apply_temp_unit(ConfigTempUnit::Fahrenheit, true, true)
+            }
             ChromeMenuCmd::CopyDiagnostics => self.asked(Ask::CopyDiagnostics),
             ChromeMenuCmd::OpenFull => crate::tray::open_full(),
             ChromeMenuCmd::OpenBrowser => {
@@ -3486,6 +3581,20 @@ unsafe fn popup_chrome_menu(
                 auto_theme_label,
             );
         });
+        add_submenu(menu, "Temperature unit", &|sub| {
+            add(
+                sub,
+                check(look.temp_unit == ConfigTempUnit::Celsius),
+                ChromeMenuCmd::TempCelsius,
+                "Celsius (°C)",
+            );
+            add(
+                sub,
+                check(look.temp_unit == ConfigTempUnit::Fahrenheit),
+                ChromeMenuCmd::TempFahrenheit,
+                "Fahrenheit (°F)",
+            );
+        });
 
         sep(menu);
         add(
@@ -3977,29 +4086,36 @@ mod tests {
                         for net in [false, true] {
                             for disk in [false, true] {
                                 for battery in [false, true] {
-                                    let look = WindowLook {
-                                        hud: true,
-                                        hud_show_temps: temps,
-                                        hud_show_vram: vram,
-                                        hud_show_net: net,
-                                        hud_show_disk: disk,
-                                        hud_show_battery: battery,
-                                        ..WindowLook::default()
-                                    };
-                                    let (default_w, default_h) = hud_default_size(&readings, look);
-                                    let min_fit = hud_min_fit_width(&readings, look);
-                                    assert_eq!(default_h, HUD_HEIGHT);
-                                    assert!(
-                                        default_w >= min_fit,
-                                        "gpu={has_gpu} bat_hw={has_battery} temps={temps} vram={vram} net={net} disk={disk} bat={battery}: default {default_w} < min_fit {min_fit}"
-                                    );
-                                    // Must also fit with the 24 px auto-hiding Alert dot visible.
-                                    assert!(
-                                        default_w >= min_fit + 24
-                                            || min_fit == super::HUD_MIN_SIZE.0,
-                                        "gpu={has_gpu} bat_hw={has_battery} temps={temps} vram={vram} net={net} disk={disk} bat={battery}: default {default_w} < min_fit+alert {}",
-                                        min_fit + 24
-                                    );
+                                    for temp_unit in [
+                                        crate::config::TempUnit::Celsius,
+                                        crate::config::TempUnit::Fahrenheit,
+                                    ] {
+                                        let look = WindowLook {
+                                            hud: true,
+                                            temp_unit,
+                                            hud_show_temps: temps,
+                                            hud_show_vram: vram,
+                                            hud_show_net: net,
+                                            hud_show_disk: disk,
+                                            hud_show_battery: battery,
+                                            ..WindowLook::default()
+                                        };
+                                        let (default_w, default_h) =
+                                            hud_default_size(&readings, look);
+                                        let min_fit = hud_min_fit_width(&readings, look);
+                                        assert_eq!(default_h, HUD_HEIGHT);
+                                        assert!(
+                                            default_w >= min_fit,
+                                            "gpu={has_gpu} bat_hw={has_battery} temps={temps} unit={temp_unit:?} vram={vram} net={net} disk={disk} bat={battery}: default {default_w} < min_fit {min_fit}"
+                                        );
+                                        // Must also fit with the 24 px auto-hiding Alert dot visible.
+                                        assert!(
+                                            default_w >= min_fit + 24
+                                                || min_fit == super::HUD_MIN_SIZE.0,
+                                            "gpu={has_gpu} bat_hw={has_battery} temps={temps} unit={temp_unit:?} vram={vram} net={net} disk={disk} bat={battery}: default {default_w} < min_fit+alert {}",
+                                            min_fit + 24
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -4256,6 +4372,8 @@ mod tests {
             ChromeMenuCmd::ToggleFlyoutDismissOnBlur,
             ChromeMenuCmd::ThemeLight,
             ChromeMenuCmd::ThemeAuto,
+            ChromeMenuCmd::TempCelsius,
+            ChromeMenuCmd::TempFahrenheit,
         ] {
             assert_eq!(ChromeMenuCmd::from_id(cmd as u32), Some(cmd));
         }

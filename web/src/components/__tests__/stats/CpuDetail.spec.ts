@@ -99,4 +99,19 @@ describe("CpuDetail", () => {
     expect(spy.mock.results.at(-1)?.value).toBe("var(--status-warn)");
     spy.mockRestore();
   });
+
+  it("displays Fahrenheit when tempUnit is 'f' while evaluating bands in Celsius", () => {
+    const spy = vi.spyOn(colorMap, "mapTemperatureColor");
+    const wrapper = mount(CpuDetail, {
+      props: {
+        detail: { ...testProps.detail, temp: 80 },
+        tempUnit: "f",
+      },
+      global: { stubs: { "font-awesome-icon": true } },
+    });
+    expect(wrapper.text()).toContain("TEMP176.0°F");
+    expect(spy).toHaveBeenLastCalledWith(80, "cpu", undefined);
+    expect(spy.mock.results.at(-1)?.value).toBe("var(--status-warn)");
+    spy.mockRestore();
+  });
 });

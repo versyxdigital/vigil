@@ -25,7 +25,9 @@ export type WindowAsk =
   | "updates"
   | "theme:dark"
   | "theme:light"
-  | "theme:auto";
+  | "theme:auto"
+  | "temp-unit:c"
+  | "temp-unit:f";
 
 interface Ipc {
   postMessage(message: string): void;
