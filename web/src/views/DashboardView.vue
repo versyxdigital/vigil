@@ -5,6 +5,7 @@ import { useLoadingStore } from "@/stores/loading";
 import { useSystemStore } from "@/stores/system";
 import { useAuthStore } from "@/stores/auth";
 import { useThemeStore } from "@/stores/theme";
+import { useTempUnitStore } from "@/stores/tempUnit";
 import { useDocumentTitle } from "@/composables/useDocumentTitle";
 import SectionHeader from "@/components/SectionHeader.vue";
 import StatCard from "@/components/stats/StatCard.vue";
@@ -31,6 +32,8 @@ import { formatLinkSpeed as formatSpeed, memoryName } from "@/utilities/hardware
 import { zipNullableSeries, zipSeries } from "@/utilities/chart-window";
 import { downloadHistoryCsv } from "@/utilities/csv-export";
 import { rateText } from "@/utilities/format-rate";
+import { convertTemp, tempChartRange, tempUnitSymbol } from "@/utilities/temperature";
+import type { RealtimeDataPoint } from "@/interfaces/ChartRegistry";
 
 useDocumentTitle("Host Overview");
 
@@ -38,6 +41,7 @@ const loader = useLoadingStore();
 const system = useSystemStore();
 const auth = useAuthStore();
 const theme = useThemeStore();
+const tempUnit = useTempUnitStore();
 // The full dashboard's window made narrow gets a layout of its own.
 const { compact } = useCompactLayout();
 const { framed } = useWindowFrame();
@@ -116,21 +120,37 @@ const cpuTempBand = computed(() =>
 const gpuTempBand = computed(() =>
   tempBand(system.realtime.gpu?.temp, "gpu", system.tempThresholds),
 );
+const tempSymbol = computed(() => tempUnitSymbol(tempUnit.unit));
+const tempRange = computed(() => tempChartRange(tempUnit.unit));
+const cpuChartPoint = computed<number | null>(() => {
+  if (activeChartMode.value !== "temps") return system.realtime.cpu.usage;
+  const raw = system.realtime.cpu.temp ?? 0;
+  return Number.isFinite(raw) && raw > 0 ? convertTemp(raw, tempUnit.unit) : null;
+});
+const gpuChartPoint = computed<number | null>(() => {
+  if (activeChartMode.value !== "temps") return system.realtime.gpu?.usage ?? 0;
+  const raw = system.realtime.gpu?.temp ?? 0;
+  return Number.isFinite(raw) && raw > 0 ? convertTemp(raw, tempUnit.unit) : null;
+});
+const convertTempSeries = (points: RealtimeDataPoint[]) =>
+  tempUnit.unit === "f"
+    ? points.map((p) => ({ time: p.time, value: convertTemp(p.value, "f") }))
+    : points;
 
 // Lazy seed getters: read non-reactive ``longHistory`` only when a chart
-// runs ``draw()`` (mount, resize, timeframe switch, or history hydration)
-// rather than allocating new point arrays on every live tick.
+// runs ``draw()`` (mount, resize, timeframe switch, unit switch, or history
+// hydration) rather than allocating new point arrays on every live tick.
 const getNetRxSeed = () => zipSeries(system.longHistory.tsMs, system.longHistory.rx);
 const getNetTxSeed = () => zipSeries(system.longHistory.tsMs, system.longHistory.tx);
 const getDiskReadSeed = () => zipSeries(system.longHistory.tsMs, system.longHistory.diskRead);
 const getDiskWriteSeed = () => zipSeries(system.longHistory.tsMs, system.longHistory.diskWrite);
 const getCpuSeed = () =>
   activeChartMode.value === "temps"
-    ? zipNullableSeries(system.longHistory.tsMs, system.longHistory.cpuTemp)
+    ? convertTempSeries(zipNullableSeries(system.longHistory.tsMs, system.longHistory.cpuTemp))
     : zipSeries(system.longHistory.tsMs, system.longHistory.cpu);
 const getGpuSeed = () =>
   activeChartMode.value === "temps"
-    ? zipNullableSeries(system.longHistory.tsMs, system.longHistory.gpuTemp)
+    ? convertTempSeries(zipNullableSeries(system.longHistory.tsMs, system.longHistory.gpuTemp))
     : zipNullableSeries(system.longHistory.tsMs, system.longHistory.gpu);
 const getMemSeed = () => zipSeries(system.longHistory.tsMs, system.longHistory.memUsed);
 
@@ -270,6 +290,7 @@ onBeforeMount(async () => {
                   :detail="system.live ? system.realtime.cpu : system.data.cpu"
                   :thresholds="system.usageThresholds"
                   :temp-thresholds="system.tempThresholds"
+                  :temp-unit="tempUnit.unit"
                 />
               </template>
             </StatCard>
@@ -281,6 +302,7 @@ onBeforeMount(async () => {
                   :detail="gpu"
                   :band="bands.gpu"
                   :temp-thresholds="system.tempThresholds"
+                  :temp-unit="tempUnit.unit"
                   :gpus="gpus"
                   :selected-index="activeGpuIdx"
                   @select="selectedGpuIdx = $event"
@@ -571,15 +593,15 @@ onBeforeMount(async () => {
             <div class="card panel-card flex-fill d-flex flex-column">
               <SectionHeader
                 :title="activeChartMode === 'temps' ? 'CPU Temp' : 'CPU Usage'"
-                :subtitle="`Last ${chartWindowLabel} · ${activeChartMode === 'temps' ? '°C' : '%'}`"
+                :subtitle="`Last ${chartWindowLabel} · ${activeChartMode === 'temps' ? tempSymbol : '%'}`"
                 :icon="activeChartMode === 'temps' ? 'fa-solid fa-temperature-half' : 'fa-solid fa-wave-square'"
               />
               <div class="panel-body p-0 flex-fill d-flex flex-column">
                 <RealtimeLineChart
-                  :data-point="activeChartMode === 'temps' ? (system.realtime.cpu.temp ?? 0) : system.realtime.cpu.usage"
+                  :data-point="cpuChartPoint"
                   :band="activeChartMode === 'temps' ? cpuTempBand : bands.cpu"
-                  :y-axis-range="activeChartMode === 'temps' ? [0, 105] : [0, 100]"
-                  :unit="activeChartMode === 'temps' ? '°C' : '%'"
+                  :y-axis-range="activeChartMode === 'temps' ? tempRange : [0, 100]"
+                  :unit="activeChartMode === 'temps' ? tempSymbol : '%'"
                   :decimals="0"
                   :window-ms="chartWindowMs"
                   :paused="chartsPaused"
@@ -593,15 +615,15 @@ onBeforeMount(async () => {
             <div class="card panel-card flex-fill d-flex flex-column">
               <SectionHeader
                 :title="activeChartMode === 'temps' ? 'GPU Temp' : 'GPU Usage'"
-                :subtitle="`Last ${chartWindowLabel} · ${activeChartMode === 'temps' ? '°C' : '%'}`"
+                :subtitle="`Last ${chartWindowLabel} · ${activeChartMode === 'temps' ? tempSymbol : '%'}`"
                 :icon="activeChartMode === 'temps' ? 'fa-solid fa-temperature-half' : 'fa-solid fa-gpu-card'"
               />
               <div class="panel-body p-0 flex-fill d-flex flex-column">
                 <RealtimeLineChart
-                  :data-point="activeChartMode === 'temps' ? (system.realtime.gpu?.temp ?? 0) : (system.realtime.gpu?.usage ?? 0)"
+                  :data-point="gpuChartPoint"
                   :band="activeChartMode === 'temps' ? gpuTempBand : bands.gpu"
-                  :y-axis-range="activeChartMode === 'temps' ? [0, 105] : [0, 100]"
-                  :unit="activeChartMode === 'temps' ? '°C' : '%'"
+                  :y-axis-range="activeChartMode === 'temps' ? tempRange : [0, 100]"
+                  :unit="activeChartMode === 'temps' ? tempSymbol : '%'"
                   :decimals="0"
                   :window-ms="chartWindowMs"
                   :paused="chartsPaused"
@@ -806,6 +828,7 @@ onBeforeMount(async () => {
                 <DiskList
                   :thresholds="system.usageThresholds"
                   :temp-thresholds="system.tempThresholds"
+                  :temp-unit="tempUnit.unit"
                   :disks="
                     system.live && system.realtime.disks?.length
                       ? system.realtime.disks

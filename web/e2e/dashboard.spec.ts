@@ -80,7 +80,7 @@ function stream(socket: WebSocketRoute, onClosed?: () => void) {
   timers.add(timer);
   socket.onClose(() => {
     clearInterval(timer);
-    onClosed?.();
+    if (typeof onClosed === "function") onClosed();
   });
   send();
 }
@@ -417,5 +417,47 @@ test("displays custom expected HTTP status mismatches clearly in Service Status"
   await expect(healthRow.locator(".code-badge")).toHaveText("302");
   await expect(healthRow.locator(".code-badge")).toHaveClass(/code-mismatch/);
   await expect(healthRow.locator(".latency-error")).toHaveText("expected 200");
+  expect(seen).toEqual([]);
+});
+
+test("switches temperature display between °C and °F across cards and Temps charts and persists across reload", async ({
+  page,
+}) => {
+  const seen = errors(page);
+  await collector(page, stream);
+
+  await page.goto("/");
+  await expect(chip(page)).toHaveText("LIVE");
+
+  // Default Celsius: live reading reports 57 °C.
+  const tempRow = page.locator(".metric-row", { hasText: "TEMP" });
+  await expect(tempRow).toContainText("57.0");
+  await expect(tempRow).toContainText("°C");
+
+  // Switch live charts to Temps mode.
+  const tempsBtn = page.getByRole("button", { name: "Load" });
+  await tempsBtn.click();
+  await expect(page.locator(".header-title", { hasText: "CPU Temp" })).toBeVisible();
+  await expect(page.locator(".header-sub", { hasText: "°C" })).toBeVisible();
+
+  // Switch navbar display unit to °F: 57 °C = 134.6 °F (135 °F on chart readout).
+  await page.getByRole("radio", { name: "Fahrenheit" }).click();
+  await expect(tempRow).toContainText("134.6");
+  await expect(tempRow).toContainText("°F");
+  await expect(page.locator(".header-sub", { hasText: "°F" })).toBeVisible();
+  await expect(page.locator(".rt-unit", { hasText: "°F" })).toBeVisible();
+
+  const stored = await page.evaluate(() => localStorage.getItem("tempUnit"));
+  expect(JSON.parse(stored ?? "{}")).toMatchObject({ unit: "f" });
+
+  // Reloading preserves Fahrenheit preference.
+  await page.reload();
+  await expect(chip(page)).toHaveText("LIVE");
+  await expect(page.getByRole("radio", { name: "Fahrenheit" })).toHaveAttribute(
+    "aria-checked",
+    "true",
+  );
+  await expect(tempRow).toContainText("134.6");
+  await expect(tempRow).toContainText("°F");
   expect(seen).toEqual([]);
 });

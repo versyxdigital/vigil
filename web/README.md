@@ -130,7 +130,8 @@ the row of live charts, and the compact layout's sparklines don't move.
 The switch is the bolt/pause toggle on the right of the navbar (inside the
 menu in a narrow browser window). It isn't on the Settings page. The page
 keeps the mode in the browser's `localStorage`, per origin, under the key
-`system`, next to the theme under `theme`. Clear the `system` key to see a
+`system`, next to the theme under `theme` and display temperature unit under
+`tempUnit`. Clear the `system` key to see a
 new `VITE_CONNECTION_TYPE` take effect. This switch is the page's own: the
 live switch in Vigil's Settings window changes only the compact window
 that Vigil draws itself.

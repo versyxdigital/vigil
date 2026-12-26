@@ -15,11 +15,12 @@ use slint::{
 
 use super::spark::{self, Scale};
 use crate::alerts::{AlertSeverity, EventsResponse, Incident, IncidentProcess};
-use crate::config::{SparkSpan as ConfigSparkSpan, UsageBand};
+use crate::config::{SparkSpan as ConfigSparkSpan, TempUnit as ConfigTempUnit, UsageBand};
 use crate::history::{CAPACITY as HISTORY_CAPACITY, HistoryPoints};
 use crate::native::ui::{
     Charts, CompactWindow, CpuCoreRow, DiskRow, GpuAdapterRow, IncidentRow, NetInterfaceRow,
     ProcessRow, ReadingBand, SecondaryDiskRow, ServiceRow, SparkCursor, SparkSpan as UiSparkSpan,
+    TempUnit as UiTempUnit,
 };
 use crate::server::probes::ProbeResult;
 use crate::snapshot::{DiskInfo, DiskIo, Gpu, Snapshot};
@@ -74,6 +75,23 @@ pub fn ui_to_config_spark_span(span: UiSparkSpan) -> ConfigSparkSpan {
         UiSparkSpan::OneMinute => ConfigSparkSpan::OneMinute,
         UiSparkSpan::FiveMinutes => ConfigSparkSpan::FiveMinutes,
         UiSparkSpan::FifteenMinutes => ConfigSparkSpan::FifteenMinutes,
+    }
+}
+
+/// Converts a persisted config ``TempUnit`` to the Slint UI enum.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn config_to_ui_temp_unit(unit: ConfigTempUnit) -> UiTempUnit {
+    match unit {
+        ConfigTempUnit::Celsius => UiTempUnit::Celsius,
+        ConfigTempUnit::Fahrenheit => UiTempUnit::Fahrenheit,
+    }
+}
+
+/// Converts a Slint UI ``TempUnit`` back to the config enum.
+pub fn ui_to_config_temp_unit(unit: UiTempUnit) -> ConfigTempUnit {
+    match unit {
+        UiTempUnit::Celsius => ConfigTempUnit::Celsius,
+        UiTempUnit::Fahrenheit => ConfigTempUnit::Fahrenheit,
     }
 }
 
@@ -262,6 +280,9 @@ pub struct History {
     gpu_count: usize,
     selected_gpu: usize,
     span: ConfigSparkSpan,
+    /// Display unit used when formatting sparkline temperature inspection tooltips.
+    /// The underlying history rings remain canonical in degrees Celsius.
+    temp_unit: ConfigTempUnit,
     /// Each shown disk's own reads and writes, by its mount point, in
     /// the order of the Disk cards.
     disks: Vec<(String, Vec<f64>)>,
@@ -280,6 +301,11 @@ impl History {
     /// Selects the active sparkline time span (``1m`` / ``5m`` / ``15m``).
     pub fn set_span(&mut self, span: ConfigSparkSpan) {
         self.span = span;
+    }
+
+    /// Selects the display temperature unit for temperature sparkline tooltips.
+    pub fn set_temp_unit(&mut self, unit: ConfigTempUnit) {
+        self.temp_unit = unit;
     }
 
     /// Number of sample slots displayed in the active sparkline span.
@@ -580,8 +606,12 @@ impl History {
                 hit.value, hit.avg, hit.peak
             ),
             Series::CpuTemp => format!(
-                "CPU {:.0} °C ({age}) · avg {:.0} · peak {:.0} °C",
-                hit.value, hit.avg, hit.peak
+                "CPU {:.0} {} ({age}) · avg {:.0} · peak {:.0} {}",
+                self.temp_unit.convert(hit.value),
+                self.temp_unit.symbol(),
+                self.temp_unit.convert(hit.avg),
+                self.temp_unit.convert(hit.peak),
+                self.temp_unit.symbol()
             ),
             Series::Gpu => format!(
                 "{} {:.1}% ({age}) · avg {:.1}% · peak {:.1}%",
@@ -591,11 +621,13 @@ impl History {
                 hit.peak
             ),
             Series::GpuTemp => format!(
-                "{} {:.0} °C ({age}) · avg {:.0} · peak {:.0} °C",
+                "{} {:.0} {} ({age}) · avg {:.0} · peak {:.0} {}",
                 gpu_label(),
-                hit.value,
-                hit.avg,
-                hit.peak
+                self.temp_unit.convert(hit.value),
+                self.temp_unit.symbol(),
+                self.temp_unit.convert(hit.avg),
+                self.temp_unit.convert(hit.peak),
+                self.temp_unit.symbol()
             ),
             Series::Memory => format!(
                 "RAM {:.1}% ({age}) · avg {:.1}% · peak {:.1}%",
@@ -807,9 +839,10 @@ pub fn show_with_disks(ui: &CompactWindow, snapshot: &Snapshot, expanded_disks: 
         )
         .into(),
     );
+    let temp_unit = ui_to_config_temp_unit(ui.get_temp_unit());
     if snapshot.cpu.temp > 0.0 && snapshot.cpu.temp.is_finite() {
-        ui.set_cpu_temperature(format!("{:.0} °C", snapshot.cpu.temp).into());
-        ui.set_hud_cpu_temp(format!("{:.0}°C", snapshot.cpu.temp).into());
+        ui.set_cpu_temperature(temp_unit.format_whole(snapshot.cpu.temp).into());
+        ui.set_hud_cpu_temp(temp_unit.format_compact(snapshot.cpu.temp).into());
         ui.set_cpu_temperature_band(reading_band(temp_thresholds.cpu.band(snapshot.cpu.temp)));
     } else {
         ui.set_cpu_temperature(SharedString::new());
@@ -964,9 +997,10 @@ pub fn show_gpu(ui: &CompactWindow, snapshot: &Snapshot) {
         ui.set_hud_gpu_vram(vram_label.into());
         let vram_pct = vram_percent(&gpu.mem);
         ui.set_hud_gpu_vram_band(reading_band(thresholds.gpu.band(vram_pct)));
+        let temp_unit = ui_to_config_temp_unit(ui.get_temp_unit());
         if gpu.temp > 0.0 && gpu.temp.is_finite() {
-            ui.set_gpu_temperature(format!("{:.0} °C", gpu.temp).into());
-            ui.set_hud_gpu_temp(format!("{:.0}°C", gpu.temp).into());
+            ui.set_gpu_temperature(temp_unit.format_whole(gpu.temp).into());
+            ui.set_hud_gpu_temp(temp_unit.format_compact(gpu.temp).into());
             ui.set_gpu_temperature_band(reading_band(temp_thresholds.gpu.band(gpu.temp)));
         } else {
             ui.set_gpu_temperature(SharedString::new());
@@ -1000,7 +1034,8 @@ pub fn show_gpu_adapters(ui: &CompactWindow, snapshot: &Snapshot) {
         return;
     }
     let active_idx = clamped_gpu_index(ui.get_gpu_selected().max(0) as usize, gpus.len());
-    let rows = gpu_adapter_rows(&gpus, active_idx, snapshot);
+    let temp_unit = ui_to_config_temp_unit(ui.get_temp_unit());
+    let rows = gpu_adapter_rows(&gpus, active_idx, snapshot, temp_unit);
     let rebuilt = show_rows(&ui.get_gpu_adapters(), rows, |rows| {
         ui.set_gpu_adapters(rows)
     });
@@ -1019,7 +1054,8 @@ pub fn show_disks(ui: &CompactWindow, snapshot: &Snapshot, expanded_disks: &[Str
         return;
     }
     let collapse = ui.get_collapse_secondary_disks();
-    let all_rows = disk_rows(snapshot, expanded_disks);
+    let temp_unit = ui_to_config_temp_unit(ui.get_temp_unit());
+    let all_rows = disk_rows(snapshot, expanded_disks, temp_unit);
     let shown = shown_disks(snapshot);
     let (primary_rows, secondary_slice): (Vec<DiskRow>, &[&DiskInfo]) =
         if collapse && all_rows.len() > 1 && shown.len() > 1 {
@@ -1078,7 +1114,8 @@ pub fn show_secondary_disks(ui: &CompactWindow, snapshot: &Snapshot) {
         }
         return;
     }
-    let rows = secondary_disk_rows(&shown[1..], snapshot);
+    let temp_unit = ui_to_config_temp_unit(ui.get_temp_unit());
+    let rows = secondary_disk_rows(&shown[1..], snapshot, temp_unit);
     let rebuilt = show_rows(&ui.get_secondary_disks(), rows, |rows| {
         ui.set_secondary_disks(rows)
     });
@@ -1131,7 +1168,11 @@ fn secondary_disks_summary(drives: &[&DiskInfo], snapshot: &Snapshot) -> Seconda
     }
 }
 
-fn secondary_disk_rows(drives: &[&DiskInfo], snapshot: &Snapshot) -> Vec<SecondaryDiskRow> {
+fn secondary_disk_rows(
+    drives: &[&DiskInfo],
+    snapshot: &Snapshot,
+    temp_unit: ConfigTempUnit,
+) -> Vec<SecondaryDiskRow> {
     drives
         .iter()
         .map(|disk| {
@@ -1144,7 +1185,7 @@ fn secondary_disk_rows(drives: &[&DiskInfo], snapshot: &Snapshot) -> Vec<Seconda
             }
             let (temp, temp_band) = match disk.temp.filter(|t| t.is_finite() && *t > 0.0) {
                 Some(c) => (
-                    format!("{c:.0} °C"),
+                    temp_unit.format_whole(c),
                     reading_band(snapshot.temp_thresholds.disk.band(c)),
                 ),
                 None => (String::new(), ReadingBand::Normal),
@@ -1162,7 +1203,12 @@ fn secondary_disk_rows(drives: &[&DiskInfo], snapshot: &Snapshot) -> Vec<Seconda
         .collect()
 }
 
-fn gpu_adapter_rows(gpus: &[&Gpu], selected: usize, snapshot: &Snapshot) -> Vec<GpuAdapterRow> {
+fn gpu_adapter_rows(
+    gpus: &[&Gpu],
+    selected: usize,
+    snapshot: &Snapshot,
+    temp_unit: ConfigTempUnit,
+) -> Vec<GpuAdapterRow> {
     let usage_t = &snapshot.usage_thresholds.gpu;
     let temp_t = &snapshot.temp_thresholds.gpu;
     gpus.iter()
@@ -1176,7 +1222,7 @@ fn gpu_adapter_rows(gpus: &[&Gpu], selected: usize, snapshot: &Snapshot) -> Vec<
             };
             let (temp, temp_band) = if gpu.temp > 0.0 && gpu.temp.is_finite() {
                 (
-                    format!("{:.0} °C", gpu.temp),
+                    temp_unit.format_whole(gpu.temp),
                     reading_band(temp_t.band(gpu.temp)),
                 )
             } else {
@@ -1399,7 +1445,11 @@ fn format_await_ms(ms: Option<f64>) -> String {
 /// The Disk cards: one for each shown disk, or one for the primary disk
 /// alone from a collector that lists none. Expanded I/O and filesystem fields
 /// are formatted only for keys present in ``expanded_disks``.
-fn disk_rows(snapshot: &Snapshot, expanded_disks: &[String]) -> Vec<DiskRow> {
+fn disk_rows(
+    snapshot: &Snapshot,
+    expanded_disks: &[String],
+    temp_unit: ConfigTempUnit,
+) -> Vec<DiskRow> {
     struct DiskRowInput<'a> {
         key: &'a str,
         name: String,
@@ -1431,7 +1481,7 @@ fn disk_rows(snapshot: &Snapshot, expanded_disks: &[String]) -> Vec<DiskRow> {
         }
         let (temp_text, temp_band) = match input.temp.filter(|t| t.is_finite() && *t > 0.0) {
             Some(c) => (
-                format!("{c:.0} °C"),
+                temp_unit.format_whole(c),
                 reading_band(snapshot.temp_thresholds.disk.band(c)),
             ),
             None => (String::new(), ReadingBand::Normal),
@@ -2487,9 +2537,9 @@ fn rate(bytes_per_second: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        History, Series, Unit, Usage, cpu_detail, disk_cards, disk_rows, gpu_model, memory_name,
-        overall, percent, process_memory, process_rows, rate, service_row, short_uptime, size,
-        status,
+        ConfigTempUnit, History, Series, Unit, Usage, cpu_detail, disk_cards, disk_rows, gpu_model,
+        memory_name, overall, percent, process_memory, process_rows, rate, service_row,
+        short_uptime, size, status,
     };
     use crate::server::probes::ProbeResult;
     use crate::snapshot::{DiskInfo, DiskIo, Gpu, Process, ProcessCpu, Snapshot};
@@ -2719,7 +2769,7 @@ mod tests {
 
     /// What the cards say: each one's name, detail and series.
     fn said(snapshot: &Snapshot) -> Vec<(String, String, i32)> {
-        disk_rows(snapshot, &[])
+        disk_rows(snapshot, &[], ConfigTempUnit::Celsius)
             .iter()
             .map(|row| (row.name.to_string(), row.detail.to_string(), row.series))
             .collect()
@@ -2743,8 +2793,14 @@ mod tests {
                 ("E: · Backup".into(), "465.8 / 931.5 GiB".into(), -1),
             ]
         );
-        assert_eq!(disk_rows(&snapshot, &[])[1].value, "50.0");
-        assert_eq!(disk_rows(&snapshot, &[])[1].share, 50.0);
+        assert_eq!(
+            disk_rows(&snapshot, &[], ConfigTempUnit::Celsius)[1].value,
+            "50.0"
+        );
+        assert_eq!(
+            disk_rows(&snapshot, &[], ConfigTempUnit::Celsius)[1].share,
+            50.0
+        );
         assert_eq!(disk_cards(&snapshot), 3);
     }
 
@@ -2783,7 +2839,10 @@ mod tests {
                 Series::DiskIo.index()
             )]
         );
-        assert_eq!(disk_rows(&snapshot, &[])[0].value, "84.2");
+        assert_eq!(
+            disk_rows(&snapshot, &[], ConfigTempUnit::Celsius)[0].value,
+            "84.2"
+        );
         assert_eq!(disk_cards(&snapshot), 1);
     }
 
@@ -3103,6 +3162,21 @@ mod tests {
             gpu_temp_tip.starts_with("GPU #0 64 °C (now)"),
             "{gpu_temp_tip}"
         );
+        // Switching display unit to Fahrenheit converts tooltips without altering
+        // the canonical Celsius ring or scale.
+        history.set_temp_unit(ConfigTempUnit::Fahrenheit);
+        let cpu_temp_f = history.format_inspection(Series::CpuTemp, None, 1.0);
+        assert!(
+            cpu_temp_f.starts_with("CPU 131 °F (now) · avg ") && cpu_temp_f.ends_with(" °F"),
+            "{cpu_temp_f}"
+        );
+        let gpu_temp_f = history.format_inspection(Series::GpuTemp, None, 1.0);
+        assert!(
+            gpu_temp_f.starts_with("GPU #0 147 °F (now)"),
+            "{gpu_temp_f}"
+        );
+        assert_eq!(history.top(Series::CpuTemp), 100.0);
+        history.set_temp_unit(ConfigTempUnit::Celsius);
         let mem_tip = history.format_inspection(Series::Memory, None, 1.0);
         assert_eq!(mem_tip, "RAM 40.0% (now) · avg 40.0% · peak 40.0%");
         let disk_tip = history.format_inspection(Series::Disk(0), None, 1.0);
@@ -3304,7 +3378,7 @@ mod tests {
         snap.gpu = snap.gpus.first().cloned();
         let gpus = readable_gpus(&snap);
         assert_eq!(gpus.len(), 2);
-        let rows = gpu_adapter_rows(&gpus, 1, &snap);
+        let rows = gpu_adapter_rows(&gpus, 1, &snap, ConfigTempUnit::Celsius);
         assert_eq!(rows[0].badge.as_str(), "#0");
         assert_eq!(rows[0].name.as_str(), "GeForce RTX 4080");
         assert_eq!(rows[0].value.as_str(), "88.0%");
@@ -3319,9 +3393,15 @@ mod tests {
         assert_eq!(rows[1].extra.as_str(), "");
         assert!(rows[1].selected);
 
+        // Fahrenheit display preserves the canonical Celsius temperature band.
+        let rows_f = gpu_adapter_rows(&gpus, 1, &snap, ConfigTempUnit::Fahrenheit);
+        assert_eq!(rows_f[0].temp.as_str(), "165 °F");
+        assert_eq!(rows_f[0].temp_band, rows[0].temp_band);
+
         // Zero-VRAM adapters omit the VRAM label cleanly rather than printing "0.0 / 0.0 MiB".
         snap.gpus[1].mem = GpuMemory::default();
-        let zero_vram_rows = gpu_adapter_rows(&readable_gpus(&snap), 0, &snap);
+        let zero_vram_rows =
+            gpu_adapter_rows(&readable_gpus(&snap), 0, &snap, ConfigTempUnit::Celsius);
         assert_eq!(zero_vram_rows[1].vram.as_str(), "");
 
         // Multi-GPU sparkline switches cleanly between #0 and #1, and clamps
@@ -3375,13 +3455,17 @@ mod tests {
                 temp: None,
             },
         ];
-        let collapsed = disk_rows(&snap, &[]);
+        let collapsed = disk_rows(&snap, &[], ConfigTempUnit::Celsius);
         assert!(collapsed[0].expandable);
         assert!(!collapsed[0].expanded);
         assert_eq!(collapsed[0].read_rate.as_str(), "");
         assert_eq!(collapsed[0].fstype.as_str(), "");
 
-        let expanded = disk_rows(&snap, &["C:\\".into(), "E:\\".into()]);
+        let expanded = disk_rows(
+            &snap,
+            &["C:\\".into(), "E:\\".into()],
+            ConfigTempUnit::Celsius,
+        );
         assert!(expanded[0].expanded);
         assert!(expanded[0].has_io);
         assert_eq!(expanded[0].fstype.as_str(), "NTFS");
@@ -3399,7 +3483,7 @@ mod tests {
         snap.disks.clear();
         snap.disk.total = 250.0;
         snap.disk_io.read_bytes_per_sec = 1024;
-        let fallback = disk_rows(&snap, &[PRIMARY_DISK_KEY.into()]);
+        let fallback = disk_rows(&snap, &[PRIMARY_DISK_KEY.into()], ConfigTempUnit::Celsius);
         assert_eq!(fallback[0].key.as_str(), PRIMARY_DISK_KEY);
         assert!(fallback[0].expanded);
         assert!(fallback[0].has_io);
@@ -3853,7 +3937,11 @@ mod tests {
         assert_eq!(summary.band, ReadingBand::Warning);
         assert!(summary.detail.contains("1.50 MB/s"), "{}", summary.detail);
 
-        let rows = secondary_disk_rows(&[&d_drive, &e_drive, &nan_drive], &snap);
+        let rows = secondary_disk_rows(
+            &[&d_drive, &e_drive, &nan_drive],
+            &snap,
+            ConfigTempUnit::Celsius,
+        );
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[0].value.as_str(), "85.0%");
         assert_eq!(rows[0].band, ReadingBand::Warning);
@@ -3862,5 +3950,14 @@ mod tests {
         assert_eq!(rows[1].temp.as_str(), "");
         assert_eq!(rows[2].share, 0.0);
         assert_eq!(rows[2].temp.as_str(), "");
+
+        // Fahrenheit secondary rows convert the value while keeping the Celsius warning band.
+        let rows_f = secondary_disk_rows(
+            &[&d_drive, &e_drive, &nan_drive],
+            &snap,
+            ConfigTempUnit::Fahrenheit,
+        );
+        assert_eq!(rows_f[0].temp.as_str(), "136 °F");
+        assert_eq!(rows_f[0].temp_band, ReadingBand::Warning);
     }
 }

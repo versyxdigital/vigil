@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { useControlStore } from "@/stores/control";
+import { useTempUnitStore } from "@/stores/tempUnit";
 import { useDocumentTitle } from "@/composables/useDocumentTitle";
 import SectionHeader from "@/components/SectionHeader.vue";
 import type {
@@ -17,6 +18,7 @@ import { normaliseExpectedStatus, validateExpectedStatus } from "@/utilities/pro
 useDocumentTitle("Settings");
 
 const control = useControlStore();
+const tempUnit = useTempUnitStore();
 
 /** How often the status and the log are asked for, in milliseconds. */
 const POLL_MS = 2000;
@@ -1594,7 +1596,36 @@ watch(
                 title="Thresholds"
                 subtitle="Warning and critical bands for gauges and alerts"
                 icon="fa-solid fa-sliders"
-              />
+              >
+                <template #right>
+                  <div class="unit-toggle" role="radiogroup" aria-label="Display temperature unit">
+                    <button
+                      type="button"
+                      role="radio"
+                      class="unit-pill"
+                      :class="{ active: tempUnit.unit === 'c' }"
+                      :aria-checked="tempUnit.unit === 'c'"
+                      title="Show temperatures in Celsius (°C)"
+                      aria-label="Celsius"
+                      @click="tempUnit.choose('c')"
+                    >
+                      °C
+                    </button>
+                    <button
+                      type="button"
+                      role="radio"
+                      class="unit-pill"
+                      :class="{ active: tempUnit.unit === 'f' }"
+                      :aria-checked="tempUnit.unit === 'f'"
+                      title="Show temperatures in Fahrenheit (°F)"
+                      aria-label="Fahrenheit"
+                      @click="tempUnit.choose('f')"
+                    >
+                      °F
+                    </button>
+                  </div>
+                </template>
+              </SectionHeader>
               <div class="panel-body">
                 <form
                   class="s-form"
@@ -1753,6 +1784,9 @@ watch(
                       max="150"
                       step="any"
                     />
+                  </div>
+                  <div class="field-help mt-0">
+                    Temperature thresholds are always configured and evaluated in °C regardless of the display unit.
                   </div>
 
                   <div class="s-actions">
@@ -2930,6 +2964,41 @@ code {
 .log-empty { color: var(--text-dim); }
 
 /* ---------- Thresholds & Alerts ---------- */
+.unit-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--s-border);
+}
+.unit-pill {
+  min-width: 30px;
+  height: 22px;
+  padding: 0 7px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--s-muted);
+  font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: var(--fs-micro);
+  font-weight: 700;
+  line-height: 1;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+.unit-pill:hover {
+  color: var(--s-text);
+}
+.unit-pill.active {
+  background: var(--accent-muted);
+  color: var(--s-accent);
+}
+.unit-pill:focus-visible {
+  outline: 2px solid var(--s-accent);
+  outline-offset: 1px;
+}
 .threshold-grid {
   display: grid;
   grid-template-columns: 7.5rem minmax(4.5rem, 6.5rem) minmax(4.5rem, 6.5rem);

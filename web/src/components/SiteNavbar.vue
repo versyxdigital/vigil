@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { config } from "@/config";
 import { useThemeStore } from "@/stores/theme";
+import { useTempUnitStore } from "@/stores/tempUnit";
 import { useSystemStore } from "@/stores/system";
 import { useControlStore } from "@/stores/control";
 import { useAuthStore } from "@/stores/auth";
@@ -15,6 +16,7 @@ import PageHeader from "@/components/PageHeader.vue";
 import SiteLogo from "@/components/SiteLogo.vue";
 
 const theme = useThemeStore();
+const tempUnit = useTempUnitStore();
 const system = useSystemStore();
 const control = useControlStore();
 const auth = useAuthStore();
@@ -245,7 +247,7 @@ function barPressed(event: MouseEvent) {
   const target = event.target as Element | null;
   if (
     target?.closest(
-      "a, button, input, label, .export-wrap, .theme-segmented, .window-buttons, .resize-edge",
+      "a, button, input, label, .export-wrap, .theme-segmented, .unit-segmented, .window-buttons, .resize-edge",
     )
   ) {
     return;
@@ -416,6 +418,34 @@ const node = computed(() => {
               :icon="$route.name === 'settings' ? 'fa-solid fa-gauge-high' : 'fa-solid fa-gear'"
             />
           </RouterLink>
+
+          <!-- Display temperature unit selector: °C / °F -->
+          <div class="unit-segmented" role="radiogroup" aria-label="Temperature unit">
+            <button
+              type="button"
+              role="radio"
+              class="unit-segment"
+              :class="{ 'is-active': tempUnit.unit === 'c' }"
+              :aria-checked="tempUnit.unit === 'c'"
+              title="Show temperatures in Celsius (°C)"
+              aria-label="Celsius"
+              @click="tempUnit.choose('c')"
+            >
+              °C
+            </button>
+            <button
+              type="button"
+              role="radio"
+              class="unit-segment"
+              :class="{ 'is-active': tempUnit.unit === 'f' }"
+              :aria-checked="tempUnit.unit === 'f'"
+              title="Show temperatures in Fahrenheit (°F)"
+              aria-label="Fahrenheit"
+              @click="tempUnit.choose('f')"
+            >
+              °F
+            </button>
+          </div>
 
           <!-- Theme mode selector: Dark / Light / Auto -->
           <div class="theme-segmented" role="radiogroup" aria-label="Theme">
@@ -848,21 +878,28 @@ button.nav-button {
    dashboard beneath it (see useCompactLayout). */
 .site-navbar.is-compact { --bar-height: 32px; }
 .is-compact .nav-container {
-  padding: 0 calc(120px + 0.4rem) 0 0.6rem !important;
+  padding: 0 calc(108px + 0.2rem) 0 0.45rem !important;
 }
 .is-compact .navbar-brand :deep(.site-logo) {
   width: 20px;
   height: 20px;
 }
-.is-compact .nav-controls { gap: 0.35rem; }
+.is-compact .nav-controls { gap: 0.2rem; }
 .is-compact .control-divider { display: none; }
 .is-compact .status-dot {
   width: 6px;
   height: 6px;
 }
 .is-compact .node-chip { display: none; }
+.is-compact .update-chip {
+  width: 22px;
+  height: 20px;
+  padding: 0;
+  justify-content: center;
+  font-size: 10px;
+}
 .is-compact .nav-button {
-  width: 26px;
+  width: 22px;
   height: 20px;
   font-size: 10px;
   background: rgba(255, 255, 255, 0.035);
@@ -874,9 +911,9 @@ button.nav-button {
   border-color: rgba(255, 255, 255, 0.14);
 }
 .is-compact .nav-toggle-track {
-  width: 40px;
+  width: 36px;
   height: 20px;
-  padding: 0 5px;
+  padding: 0 4px;
   background: rgba(255, 255, 255, 0.035);
   border-color: rgba(255, 255, 255, 0.06);
 }
@@ -893,23 +930,31 @@ button.nav-button {
   height: 14px;
 }
 .is-compact .nav-toggle input:checked ~ .nav-toggle-track .nav-toggle-thumb {
-  transform: translateX(20px);
+  transform: translateX(16px);
 }
-.is-compact .theme-segmented {
+.is-compact .theme-segmented,
+.is-compact .unit-segmented {
   height: 20px;
   padding: 1px;
   background: rgba(255, 255, 255, 0.035);
   border-color: rgba(255, 255, 255, 0.06);
 }
 .is-compact .theme-segment {
-  width: 20px;
+  width: 18px;
   height: 16px;
   font-size: 9px;
 }
-.is-compact .window-button { width: 40px; }
+.is-compact .unit-segment {
+  min-width: 19px;
+  padding: 0 2px;
+  height: 16px;
+  font-size: 9px;
+}
+.is-compact .window-button { width: 36px; }
 
-/* ---------- Theme mode segmented control ---------- */
-.theme-segmented {
+/* ---------- Display unit & theme segmented controls ---------- */
+.theme-segmented,
+.unit-segmented {
   display: inline-flex;
   align-items: center;
   gap: 1px;
@@ -919,11 +964,11 @@ button.nav-button {
   background: var(--chrome-control);
   border: 1px solid var(--chrome-edge);
 }
-.theme-segment {
+.theme-segment,
+.unit-segment {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 22px;
   height: 18px;
   padding: 0;
   border: 0;
@@ -934,15 +979,28 @@ button.nav-button {
   cursor: pointer;
   transition: background 0.16s ease, color 0.16s ease;
 }
-.theme-segment:hover {
+.theme-segment {
+  width: 22px;
+}
+.unit-segment {
+  min-width: 24px;
+  padding: 0 4px;
+  font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-weight: 700;
+  line-height: 1;
+}
+.theme-segment:hover,
+.unit-segment:hover {
   color: var(--chrome-text);
   background: rgba(255, 255, 255, 0.08);
 }
-.theme-segment.is-active {
+.theme-segment.is-active,
+.unit-segment.is-active {
   background: var(--chrome-selection);
   color: var(--chrome-accent);
 }
-.theme-segment:focus-visible {
+.theme-segment:focus-visible,
+.unit-segment:focus-visible {
   outline: 2px solid var(--chrome-accent);
   outline-offset: 1px;
 }

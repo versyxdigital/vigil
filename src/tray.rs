@@ -874,6 +874,8 @@ struct State {
     /// Last observed Windows ``AppsUseLightTheme`` preference (``true`` = dark),
     /// used to deduplicate repeated ``WM_SETTINGCHANGE`` theme broadcasts.
     system_dark: bool,
+    /// Display temperature unit used for the live tray hover tooltip.
+    temp_unit: config::TempUnit,
 }
 
 thread_local! {
@@ -958,6 +960,7 @@ fn prepare_icon_update(state: &mut State) -> Option<(NOTIFYICONDATAW, HICON)> {
             state.url.as_deref(),
             state.metrics.as_ref(),
             state.alert_count,
+            state.temp_unit,
         ),
     );
     let icon_changed = state.icon.hIcon != prev_hicon;
@@ -1261,6 +1264,22 @@ pub(crate) fn active_click_through_hotkey() -> Option<String> {
                 .then(|| s.click_through_hotkey.clone())
         })
     })
+}
+
+/// Updates the display temperature unit used by the live tray hover tooltip
+/// immediately on the tray thread without waiting for the next telemetry tick.
+pub(crate) fn set_temp_unit(unit: config::TempUnit) {
+    let update = STATE.with_borrow_mut(|state| {
+        let state = state.as_mut()?;
+        if state.ending || state.temp_unit == unit {
+            return None;
+        }
+        state.temp_unit = unit;
+        prepare_icon_update(state)
+    });
+    if let Some((icon, replaced)) = update {
+        commit_icon_update(icon, replaced);
+    }
 }
 
 /// Toggles the opt-in 8-step CPU/RAM tray meter icon immediately on the tray
@@ -1595,8 +1614,12 @@ fn run(
             hIcon: hicon,
             ..Default::default()
         };
+        let initial_temp_unit = config::window_look().temp_unit;
         icon.Anonymous.uVersion = NOTIFYICON_VERSION_4;
-        set_tip(&mut icon, &live_tooltip(Some(&url), None, 0));
+        set_tip(
+            &mut icon,
+            &live_tooltip(Some(&url), None, 0, initial_temp_unit),
+        );
 
         let taskbar_created = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
         // Explorer runs as the signed-in user, so a copy run as
@@ -1697,6 +1720,7 @@ fn run(
             ending: false,
             last_balloon_is_update: false,
             system_dark: crate::desktop::system_prefers_dark(),
+            temp_unit: initial_temp_unit,
         }));
 
         show_icon(hwnd);

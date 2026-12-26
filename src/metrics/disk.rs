@@ -161,12 +161,42 @@ pub fn collect_root(disks: &Disks) -> Disk {
     }
 }
 
+/// Returns the BSD source path for a mounted macOS filesystem via
+/// ``statfs(2)`` (``f_mntfromname``, e.g. ``"/dev/disk3s1s1"`` or
+/// ``"com.apple.os.update-...@/dev/disk3s1"``), since ``sysinfo::Disk::name``
+/// reports the Finder volume label on macOS.
+#[cfg(target_os = "macos")]
+fn mount_source_device(mount: &Path) -> Option<String> {
+    use std::ffi::{CStr, CString};
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_path = CString::new(mount.as_os_str().as_bytes()).ok()?;
+    // SAFETY: ``libc::statfs`` is plain-old-data, so all-zeroes is valid.
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: ``c_path`` is NUL-terminated and ``st`` is a valid writable out-pointer.
+    if unsafe { libc::statfs(c_path.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    st.f_mntfromname[st.f_mntfromname.len() - 1] = 0;
+    // SAFETY: ``st.f_mntfromname`` is guaranteed NUL-terminated above.
+    let raw = unsafe { CStr::from_ptr(st.f_mntfromname.as_ptr()) }
+        .to_string_lossy()
+        .trim()
+        .to_string();
+    (!raw.is_empty()).then_some(raw)
+}
+
 /// Every listed volume's counters as they stood at the last tick, by
 /// mount point, for the next tick to take its rates from.
 #[derive(Debug, Default)]
 pub struct VolumeIoPrev {
     at: Option<Instant>,
     counters: HashMap<String, IoCounters>,
+    /// Cached mapping from BSD whole-disk name (e.g. ``"disk3"`` for an APFS
+    /// container) to its backing physical ``IOBlockStorageDriver`` entry ID,
+    /// storing ``None`` for devices without one to avoid repeated IOKit walks.
+    #[cfg(target_os = "macos")]
+    bsd_to_driver: HashMap<String, Option<String>>,
 }
 
 /// Every disk worth listing, the primary one first, each with its own
@@ -183,9 +213,22 @@ pub fn collect_all(
     let nodev = nodev_filesystems();
     #[cfg(target_os = "linux")]
     let stats = diskstats();
+    #[cfg(target_os = "macos")]
+    let mac_io = macos_io::read_block_storage_drivers();
+    #[cfg(target_os = "macos")]
+    if let Some(snap) = &mac_io {
+        prev.bsd_to_driver
+            .retain(|_, id| id.as_ref().is_none_or(|k| snap.by_id.contains_key(k)));
+        if prev.bsd_to_driver.len() > 64 {
+            prev.bsd_to_driver.clear();
+        }
+    }
 
     let now = Instant::now();
     let elapsed = prev.at.map(|at| now.duration_since(at).as_secs_f64());
+    let prev_counters = &prev.counters;
+    #[cfg(target_os = "macos")]
+    let bsd_to_driver = &mut prev.bsd_to_driver;
     let mut counters = HashMap::new();
 
     let mut list: Vec<DiskInfo> = disks
@@ -215,24 +258,48 @@ pub fn collect_all(
             #[cfg(windows)]
             let device = mountpoint.clone();
 
-            #[cfg(not(any(target_os = "linux", windows)))]
+            // sysinfo's macOS ``name()`` is the Finder volume name ("Macintosh HD");
+            // resolve the BSD mount source path via ``statfs(2)`` for ``device``
+            // and keep the volume name as ``label``.
+            #[cfg(target_os = "macos")]
+            let device = mount_source_device(d.mount_point())
+                .unwrap_or_else(|| d.name().to_string_lossy().into_owned());
+
+            #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
             let device = d.name().to_string_lossy().into_owned();
 
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             let label = d.name().to_string_lossy().trim().to_string();
-            #[cfg(not(windows))]
+            #[cfg(not(any(windows, target_os = "macos")))]
             let label = String::new();
 
             #[cfg(target_os = "linux")]
             let read = stat_name(&device).and_then(|name| stats.get(&name).copied());
             #[cfg(windows)]
             let read = volume_io_counters(&mountpoint);
-            #[cfg(not(any(target_os = "linux", windows)))]
+            #[cfg(target_os = "macos")]
+            let read = mac_io.as_ref().and_then(|snap| {
+                let bsd = bsd_disk_name(&device)?;
+                if let Some(c) = snap.by_bsd.get(bsd) {
+                    return Some(*c);
+                }
+                if let Some(cached) = bsd_to_driver.get(bsd) {
+                    return cached.as_deref().and_then(|id| snap.by_id.get(id).copied());
+                }
+                let resolved = macos_io::resolve_backing_driver_id(bsd)
+                    .filter(|id| snap.by_id.contains_key(id));
+                let counters = resolved
+                    .as_deref()
+                    .and_then(|id| snap.by_id.get(id).copied());
+                bsd_to_driver.insert(bsd.to_string(), resolved);
+                counters
+            });
+            #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
             let read: Option<IoCounters> = None;
 
             // Nothing to measure from on the first reading of a volume,
             // which then says zero, as the machine's own total does.
-            let io = read.map(|now_c| match (prev.counters.get(&mountpoint), elapsed) {
+            let io = read.map(|now_c| match (prev_counters.get(&mountpoint), elapsed) {
                 (Some(last), Some(elapsed)) => rates(now_c, *last, elapsed),
                 _ => DiskIo::default(),
             });
@@ -310,6 +377,11 @@ struct IoCounters {
     write_ops: u64,
     /// Cumulative time spent servicing read + write requests, in microseconds.
     rw_time_us: u64,
+    /// Whether ``rw_time_us`` carries real latency measurements (Linux
+    /// ``/proc/diskstats``, Windows ``DISK_PERFORMANCE``, macOS
+    /// ``IOBlockStorageDriver``). Decoupled from ``busy`` so macOS can report
+    /// ``avg_await_ms`` without fabricating ``busy_percent``.
+    has_rw_time: bool,
     busy: BusySource,
     /// Instantaneous number of in-flight I/O operations.
     queue_depth: Option<u32>,
@@ -369,13 +441,16 @@ fn rates(now: IoCounters, last: IoCounters, elapsed: f64) -> DiskIo {
         .read_ops
         .saturating_sub(last.read_ops)
         .saturating_add(now.write_ops.saturating_sub(last.write_ops));
-    let avg_await_ms =
-        if delta_ops > 0 && now.busy != BusySource::None && now.rw_time_us >= last.rw_time_us {
-            let delta_us = now.rw_time_us - last.rw_time_us;
-            Some(super::round2(delta_us as f64 / 1000.0 / delta_ops as f64))
-        } else {
-            None
-        };
+    let avg_await_ms = if delta_ops > 0
+        && now.has_rw_time
+        && last.has_rw_time
+        && now.rw_time_us >= last.rw_time_us
+    {
+        let delta_us = now.rw_time_us - last.rw_time_us;
+        Some(super::round2(delta_us as f64 / 1000.0 / delta_ops as f64))
+    } else {
+        None
+    };
     DiskIo {
         read_bytes_per_sec: rate(now.read_bytes, last.read_bytes),
         write_bytes_per_sec: rate(now.write_bytes, last.write_bytes),
@@ -390,7 +465,10 @@ fn rates(now: IoCounters, last: IoCounters, elapsed: f64) -> DiskIo {
 /// Combines per-physical-drive deltas into whole-machine ``DiskIo``: sums
 /// throughput, IOPS and queue depth, takes the maximum busy% across drives
 /// (bottleneck saturation), and computes the ops-weighted mean latency.
-#[cfg_attr(not(any(target_os = "linux", windows, test)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "linux", windows, target_os = "macos", test)),
+    allow(dead_code)
+)]
 fn aggregate_rates(
     now_map: &HashMap<String, IoCounters>,
     last_map: &HashMap<String, IoCounters>,
@@ -421,7 +499,7 @@ fn aggregate_rates(
         if let Some(b) = one.busy_percent {
             max_busy = Some(max_busy.map_or(b, |prev| prev.max(b)));
         }
-        if now_c.busy != BusySource::None && now_c.rw_time_us >= last_c.rw_time_us {
+        if now_c.has_rw_time && last_c.has_rw_time && now_c.rw_time_us >= last_c.rw_time_us {
             let d_ops = now_c
                 .read_ops
                 .saturating_sub(last_c.read_ops)
@@ -516,6 +594,7 @@ fn parse_diskstats(raw: &str) -> HashMap<String, IoCounters> {
                 read_bytes: num(5).saturating_mul(512),
                 write_bytes: num(9).saturating_mul(512),
                 rw_time_us: rw_ms.saturating_mul(1000),
+                has_rw_time: true,
                 busy: BusySource::BusyTimeMs(num(12)),
                 queue_depth: Some(queue),
             },
@@ -609,6 +688,7 @@ fn disk_performance(device: &str) -> Option<IoCounters> {
         read_ops: u64::from(perf.ReadCount),
         write_ops: u64::from(perf.WriteCount),
         rw_time_us: rw_100ns / 10,
+        has_rw_time: true,
         busy: BusySource::WindowsIdleQuery {
             idle_100ns: perf.IdleTime.max(0) as u64,
             query_100ns: perf.QueryTime.max(0) as u64,
@@ -685,7 +765,354 @@ fn volume_device(mountpoint: &str) -> Option<String> {
     }
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
+/// Extracts the whole BSD disk name from a macOS mount source path (including
+/// APFS sealed-snapshot prefixes):
+/// ``/dev/disk3s1s1`` -> ``Some("disk3")``,
+/// ``com.apple.os.update-...@/dev/disk3s1`` -> ``Some("disk3")``,
+/// ``/dev/disk0s2`` -> ``Some("disk0")``, ``/dev/rdisk2`` -> ``Some("disk2")``.
+#[cfg(any(target_os = "macos", test))]
+fn bsd_disk_name(device: &str) -> Option<&str> {
+    let source = device.rsplit_once('@').map_or(device, |(_, after)| after);
+    let tail = source.strip_prefix("/dev/")?;
+    let name = tail.strip_prefix('r').unwrap_or(tail);
+    let rest = name.strip_prefix("disk")?;
+    let digits_end = rest
+        .bytes()
+        .position(|b| !b.is_ascii_digit())
+        .unwrap_or(rest.len());
+    if digits_end == 0 {
+        return None;
+    }
+    let after = &rest[digits_end..];
+    if after.is_empty() || after.starts_with('s') {
+        Some(&name[..4 + digits_end])
+    } else {
+        None
+    }
+}
+
+/// Converts macOS ``IOBlockStorageDriver`` ``Statistics`` counters (where
+/// read/write times are cumulative nanoseconds) into ``IoCounters``.
+#[cfg(any(target_os = "macos", test))]
+fn io_counters_from_mac_stats(
+    read_bytes: u64,
+    write_bytes: u64,
+    read_ops: u64,
+    write_ops: u64,
+    read_ns: u64,
+    write_ns: u64,
+) -> IoCounters {
+    IoCounters {
+        read_bytes,
+        write_bytes,
+        read_ops,
+        write_ops,
+        rw_time_us: read_ns.saturating_add(write_ns) / 1000,
+        has_rw_time: true,
+        busy: BusySource::None,
+        queue_depth: None,
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos_io {
+    use std::collections::HashMap;
+    use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
+
+    use super::{IoCounters, io_counters_from_mac_stats};
+
+    type CFTypeRef = *const c_void;
+    type CFDictionaryRef = *const c_void;
+    type CFMutableDictionaryRef = *mut c_void;
+    type CFStringRef = *const c_void;
+    type CFNumberRef = *const c_void;
+    type CFIndex = isize;
+    type CFTypeID = usize;
+
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    const K_CF_NUMBER_SINT64_TYPE: CFIndex = 4;
+    const KERN_SUCCESS: c_int = 0;
+
+    #[link(name = "IOKit", kind = "framework")]
+    unsafe extern "C" {
+        fn IOServiceMatching(name: *const c_char) -> CFMutableDictionaryRef;
+        fn IOBSDNameMatching(
+            main_port: u32,
+            options: u32,
+            bsd_name: *const c_char,
+        ) -> CFMutableDictionaryRef;
+        fn IOServiceGetMatchingService(main_port: u32, matching: CFDictionaryRef) -> u32;
+        fn IOServiceGetMatchingServices(
+            main_port: u32,
+            matching: CFDictionaryRef,
+            existing: *mut u32,
+        ) -> c_int;
+        fn IOIteratorNext(iterator: u32) -> u32;
+        fn IOObjectRelease(object: u32) -> c_int;
+        fn IOObjectConformsTo(object: u32, class_name: *const c_char) -> c_uint;
+        fn IORegistryEntryGetRegistryEntryID(entry: u32, entry_id: *mut u64) -> c_int;
+        fn IORegistryEntryGetChildEntry(entry: u32, plane: *const c_char, child: *mut u32)
+        -> c_int;
+        fn IORegistryEntryGetParentEntry(
+            entry: u32,
+            plane: *const c_char,
+            parent: *mut u32,
+        ) -> c_int;
+        fn IORegistryEntryCreateCFProperty(
+            entry: u32,
+            key: CFStringRef,
+            allocator: CFTypeRef,
+            options: u32,
+        ) -> CFTypeRef;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRelease(cf: CFTypeRef);
+        fn CFGetTypeID(cf: CFTypeRef) -> CFTypeID;
+        fn CFStringGetTypeID() -> CFTypeID;
+        fn CFNumberGetTypeID() -> CFTypeID;
+        fn CFDictionaryGetTypeID() -> CFTypeID;
+        fn CFDictionaryGetValue(the_dict: CFDictionaryRef, key: CFTypeRef) -> CFTypeRef;
+        fn CFStringCreateWithCString(
+            alloc: CFTypeRef,
+            c_str: *const c_char,
+            encoding: u32,
+        ) -> CFStringRef;
+        fn CFStringGetCString(
+            the_string: CFStringRef,
+            buffer: *mut c_char,
+            buffer_size: CFIndex,
+            encoding: u32,
+        ) -> u8;
+        fn CFNumberGetValue(number: CFNumberRef, the_type: CFIndex, value_ptr: *mut c_void) -> u8;
+    }
+
+    struct CfGuard(CFTypeRef);
+    impl Drop for CfGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: ``self.0`` is an owned CoreFoundation object.
+                unsafe { CFRelease(self.0) };
+            }
+        }
+    }
+
+    struct IoObjectGuard(u32);
+    impl Drop for IoObjectGuard {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                // SAFETY: ``self.0`` is an owned IOKit object handle.
+                unsafe { IOObjectRelease(self.0) };
+            }
+        }
+    }
+
+    fn cf_str(s: &str) -> Option<CfGuard> {
+        let cstr = CString::new(s).ok()?;
+        // SAFETY: ``cstr`` is a valid NUL-terminated UTF-8 string.
+        let ptr = unsafe {
+            CFStringCreateWithCString(std::ptr::null(), cstr.as_ptr(), K_CF_STRING_ENCODING_UTF8)
+        };
+        (!ptr.is_null()).then_some(CfGuard(ptr))
+    }
+
+    fn dict_u64(dict: CFDictionaryRef, key: &str) -> u64 {
+        let Some(k) = cf_str(key) else {
+            return 0;
+        };
+        // SAFETY: ``dict`` is a valid CFDictionaryRef and ``k.0`` is a CFStringRef.
+        let val = unsafe { CFDictionaryGetValue(dict, k.0) };
+        if val.is_null() {
+            return 0;
+        }
+        // SAFETY: ``val`` is a non-null CoreFoundation object.
+        if unsafe { CFGetTypeID(val) != CFNumberGetTypeID() } {
+            return 0;
+        }
+        let mut out: i64 = 0;
+        // SAFETY: ``val`` is verified to be a CFNumberRef matching ``K_CF_NUMBER_SINT64_TYPE``.
+        let ok = unsafe {
+            CFNumberGetValue(
+                val,
+                K_CF_NUMBER_SINT64_TYPE,
+                (&mut out as *mut i64).cast::<c_void>(),
+            )
+        };
+        if ok != 0 {
+            u64::try_from(out).unwrap_or(0)
+        } else {
+            0
+        }
+    }
+
+    fn entry_bsd_name(entry: u32) -> Option<String> {
+        let mut child: u32 = 0;
+        // SAFETY: ``entry`` is a live IOKit registry entry and ``"IOService"`` is NUL-terminated.
+        if unsafe { IORegistryEntryGetChildEntry(entry, c"IOService".as_ptr(), &mut child) }
+            != KERN_SUCCESS
+            || child == 0
+        {
+            return None;
+        }
+        let _child_guard = IoObjectGuard(child);
+        let k = cf_str("BSD Name")?;
+        // SAFETY: ``child`` is a valid registry entry; returned CF object is owned.
+        let val = unsafe { IORegistryEntryCreateCFProperty(child, k.0, std::ptr::null(), 0) };
+        if val.is_null() {
+            return None;
+        }
+        let _val_guard = CfGuard(val);
+        // SAFETY: ``val`` is a non-null CoreFoundation object.
+        if unsafe { CFGetTypeID(val) != CFStringGetTypeID() } {
+            return None;
+        }
+        let mut buf = [0u8; 64];
+        // SAFETY: ``val`` is a CFStringRef and ``buf`` is writable.
+        let ok = unsafe {
+            CFStringGetCString(
+                val,
+                buf.as_mut_ptr().cast::<c_char>(),
+                buf.len() as CFIndex,
+                K_CF_STRING_ENCODING_UTF8,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        // SAFETY: ``CFStringGetCString`` NUL-terminates on non-zero return.
+        let cstr = unsafe { CStr::from_ptr(buf.as_ptr().cast::<c_char>()) };
+        let name = cstr.to_string_lossy().into_owned();
+        (!name.is_empty()).then_some(name)
+    }
+
+    pub struct MacDiskSnapshot {
+        /// Keyed by stable ``IORegistryEntryGetRegistryEntryID`` per physical
+        /// ``IOBlockStorageDriver`` so APFS containers never double-count.
+        pub by_id: HashMap<String, IoCounters>,
+        /// Keyed by direct child ``IOMedia`` ``BSD Name`` (e.g. ``"disk0"``).
+        pub by_bsd: HashMap<String, IoCounters>,
+    }
+
+    /// Reads cumulative read/write byte, op, and nanosecond latency counters
+    /// from every ``IOBlockStorageDriver`` service without elevated privileges.
+    pub fn read_block_storage_drivers() -> Option<MacDiskSnapshot> {
+        // SAFETY: ``"IOBlockStorageDriver"`` is NUL-terminated; ``IOServiceGetMatchingServices``
+        // consumes the matching dictionary reference.
+        let matching = unsafe { IOServiceMatching(c"IOBlockStorageDriver".as_ptr()) };
+        if matching.is_null() {
+            return None;
+        }
+        let mut iter: u32 = 0;
+        // SAFETY: ``matching`` is a valid owned matching dict consumed by this call,
+        // and ``iter`` is a writable out-pointer.
+        let rc = unsafe { IOServiceGetMatchingServices(0, matching.cast(), &mut iter) };
+        if rc != KERN_SUCCESS || iter == 0 {
+            return None;
+        }
+        let _iter_guard = IoObjectGuard(iter);
+
+        let k_stats = cf_str("Statistics")?;
+        let mut by_id = HashMap::new();
+        let mut by_bsd = HashMap::new();
+
+        loop {
+            // SAFETY: ``iter`` is a live IOKit iterator; each non-zero object
+            // is released by ``IoObjectGuard``.
+            let driver = unsafe { IOIteratorNext(iter) };
+            if driver == 0 {
+                break;
+            }
+            let _driver_guard = IoObjectGuard(driver);
+
+            // SAFETY: ``driver`` is a live registry entry; returned CF object is owned.
+            let stats =
+                unsafe { IORegistryEntryCreateCFProperty(driver, k_stats.0, std::ptr::null(), 0) };
+            if stats.is_null() {
+                continue;
+            }
+            let _stats_guard = CfGuard(stats);
+            // SAFETY: ``stats`` is a non-null CoreFoundation object.
+            if unsafe { CFGetTypeID(stats) != CFDictionaryGetTypeID() } {
+                continue;
+            }
+
+            let counters = io_counters_from_mac_stats(
+                dict_u64(stats, "Bytes (Read)"),
+                dict_u64(stats, "Bytes (Write)"),
+                dict_u64(stats, "Operations (Read)"),
+                dict_u64(stats, "Operations (Write)"),
+                dict_u64(stats, "Total Time (Read)"),
+                dict_u64(stats, "Total Time (Write)"),
+            );
+
+            let mut entry_id = 0u64;
+            // SAFETY: ``driver`` is a live registry entry and ``entry_id`` is a valid out-pointer.
+            if unsafe { IORegistryEntryGetRegistryEntryID(driver, &mut entry_id) } == KERN_SUCCESS {
+                by_id.insert(format!("id:{entry_id}"), counters);
+            }
+            if let Some(bsd) = entry_bsd_name(driver) {
+                by_bsd.insert(bsd, counters);
+            }
+        }
+
+        (!by_id.is_empty()).then_some(MacDiskSnapshot { by_id, by_bsd })
+    }
+
+    /// Walks up the ``IOService`` parent chain from a BSD disk name (such as an
+    /// APFS synthesised container ``"disk3"``) to its backing physical
+    /// ``IOBlockStorageDriver`` registry ID, bounded to 12 hops.
+    pub fn resolve_backing_driver_id(bsd_disk: &str) -> Option<String> {
+        let c_bsd = CString::new(bsd_disk).ok()?;
+        // SAFETY: ``c_bsd`` is NUL-terminated; ``IOServiceGetMatchingService``
+        // consumes the returned matching dictionary.
+        let matching = unsafe { IOBSDNameMatching(0, 0, c_bsd.as_ptr()) };
+        if matching.is_null() {
+            return None;
+        }
+        // SAFETY: ``matching`` is a valid owned matching dict consumed by this call.
+        let mut cur = unsafe { IOServiceGetMatchingService(0, matching.cast()) };
+        if cur == 0 {
+            return None;
+        }
+
+        for _ in 0..12 {
+            let cur_guard = IoObjectGuard(cur);
+            // SAFETY: ``cur_guard.0`` is a valid IOKit object.
+            if unsafe { IOObjectConformsTo(cur_guard.0, c"IOBlockStorageDriver".as_ptr()) } != 0 {
+                let mut entry_id = 0u64;
+                // SAFETY: ``cur_guard.0`` is a live registry entry and ``entry_id`` is writable.
+                if unsafe { IORegistryEntryGetRegistryEntryID(cur_guard.0, &mut entry_id) }
+                    == KERN_SUCCESS
+                {
+                    return Some(format!("id:{entry_id}"));
+                }
+                return None;
+            }
+            let mut parent: u32 = 0;
+            // SAFETY: ``cur_guard.0`` is a valid registry entry and ``"IOService"`` is NUL-terminated.
+            if unsafe {
+                IORegistryEntryGetParentEntry(cur_guard.0, c"IOService".as_ptr(), &mut parent)
+            } != KERN_SUCCESS
+                || parent == 0
+            {
+                return None;
+            }
+            cur = parent;
+        }
+        // SAFETY: if the loop finished 12 hops without matching, ``cur`` holds
+        // the last owned parent handle and must be released.
+        let _last_guard = IoObjectGuard(cur);
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn read_io_counters(_drives: &mut PhysicalDrives) -> Option<HashMap<String, IoCounters>> {
+    macos_io::read_block_storage_drivers().map(|snap| snap.by_id)
+}
+
+#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
 fn read_io_counters(_drives: &mut PhysicalDrives) -> Option<HashMap<String, IoCounters>> {
     None
 }
@@ -1023,8 +1450,8 @@ fn collect_temps_windows(disks: &Disks) -> HashMap<String, f64> {
 #[cfg(test)]
 mod tests {
     use super::{
-        BusySource, IoCounters, Usage, aggregate_rates, base_block_device, parse_diskstats,
-        parse_hwmon_drive_temp, rates, volume_device,
+        BusySource, IoCounters, Usage, aggregate_rates, base_block_device, bsd_disk_name,
+        io_counters_from_mac_stats, parse_diskstats, parse_hwmon_drive_temp, rates, volume_device,
     };
 
     #[test]
@@ -1075,6 +1502,7 @@ mod tests {
                 read_ops: 900,
                 write_ops: 400,
                 rw_time_us: 150_000,
+                has_rw_time: true,
                 busy: BusySource::BusyTimeMs(300),
                 queue_depth: Some(2),
             }
@@ -1117,6 +1545,7 @@ mod tests {
             read_ops: 100,
             write_ops: 50,
             rw_time_us: 200_000,
+            has_rw_time: true,
             busy: BusySource::BusyTimeMs(1000),
             queue_depth: Some(1),
         };
@@ -1126,6 +1555,7 @@ mod tests {
             read_ops: 120,
             write_ops: 80,
             rw_time_us: 350_000, // +150 ms across 50 ops = 3.0 ms await
+            has_rw_time: true,
             busy: BusySource::BusyTimeMs(1500), // +500 ms over 1.0 s = 50% busy
             queue_depth: Some(4),
         };
@@ -1139,6 +1569,7 @@ mod tests {
             read_ops: 10,
             write_ops: 10,
             rw_time_us: 10_000,
+            has_rw_time: true,
             busy: BusySource::WindowsIdleQuery {
                 idle_100ns: 1_000_000,
                 query_100ns: 10_000_000,
@@ -1150,6 +1581,7 @@ mod tests {
             read_ops: 20, // +10 ops
             write_ops: 10,
             rw_time_us: 30_000, // +20 ms (2.0 ms avg)
+            has_rw_time: true,
             busy: BusySource::WindowsIdleQuery {
                 idle_100ns: 3_000_000,   // +2M idle
                 query_100ns: 20_000_000, // +10M query -> 80% busy
@@ -1161,6 +1593,7 @@ mod tests {
             read_ops: 0,
             write_ops: 0,
             rw_time_us: 0,
+            has_rw_time: true,
             busy: BusySource::WindowsIdleQuery {
                 idle_100ns: 0,
                 query_100ns: 10_000_000,
@@ -1172,6 +1605,7 @@ mod tests {
             read_ops: 30, // +30 ops
             write_ops: 0,
             rw_time_us: 180_000, // +180 ms (6.0 ms avg)
+            has_rw_time: true,
             busy: BusySource::WindowsIdleQuery {
                 idle_100ns: 9_000_000,   // +9M idle
                 query_100ns: 20_000_000, // +10M query -> 10% busy
@@ -1192,6 +1626,47 @@ mod tests {
         assert_eq!(agg.busy_percent, Some(80.0));
         assert_eq!(agg.avg_await_ms, Some(5.0));
         assert_eq!(agg.queue_depth, Some(4));
+    }
+
+    #[test]
+    fn macos_bsd_disk_names_and_iokit_counters_compute_await_without_busy() {
+        assert_eq!(bsd_disk_name("/dev/disk3s1s1"), Some("disk3"));
+        assert_eq!(
+            bsd_disk_name("com.apple.os.update-0123456789ABCDEF@/dev/disk3s1"),
+            Some("disk3")
+        );
+        assert_eq!(bsd_disk_name("/dev/disk0s2"), Some("disk0"));
+        assert_eq!(bsd_disk_name("/dev/disk12"), Some("disk12"));
+        assert_eq!(bsd_disk_name("/dev/rdisk2s1"), Some("disk2"));
+        assert_eq!(bsd_disk_name("map auto_home"), None);
+        assert_eq!(bsd_disk_name("/dev/disk"), None);
+        assert_eq!(bsd_disk_name("/dev/sda1"), None);
+
+        let old = io_counters_from_mac_stats(10_000, 20_000, 100, 200, 50_000_000, 100_000_000);
+        let new = io_counters_from_mac_stats(
+            110_000,     // +100 KB read
+            70_000,      // +50 KB write
+            125,         // +25 read ops
+            225,         // +25 write ops (50 ops total)
+            150_000_000, // +100 ms read time
+            250_000_000, // +150 ms write time -> 250 ms / 50 ops = 5.0 ms avg await
+        );
+        let io = rates(new, old, 2.0);
+        assert_eq!(
+            (io.read_bytes_per_sec, io.write_bytes_per_sec),
+            (50_000, 25_000)
+        );
+        assert_eq!((io.read_iops, io.write_iops), (13, 13));
+        assert_eq!(io.avg_await_ms, Some(5.0));
+        assert_eq!(io.busy_percent, None);
+        assert_eq!(io.queue_depth, None);
+
+        let old_map = std::collections::HashMap::from([("id:1".to_string(), old)]);
+        let new_map = std::collections::HashMap::from([("id:1".to_string(), new)]);
+        let agg = aggregate_rates(&new_map, &old_map, 2.0);
+        assert_eq!(agg.avg_await_ms, Some(5.0));
+        assert_eq!(agg.busy_percent, None);
+        assert_eq!(agg.queue_depth, None);
     }
 
     #[test]

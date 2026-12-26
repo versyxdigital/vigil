@@ -24,7 +24,7 @@ mod host;
 #[cfg(windows)]
 pub use host::{
     card_prefs_changed, close, flyout_prefs_changed, hud_prefs_changed, live_changed, show,
-    show_updates, system_theme_changed, theme_changed,
+    show_updates, system_theme_changed, temp_unit_changed, theme_changed,
 };
 
 #[cfg(test)]

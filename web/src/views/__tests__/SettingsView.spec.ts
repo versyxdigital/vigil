@@ -656,4 +656,21 @@ describe("SettingsView", () => {
     });
     wrapper.unmount();
   });
+
+  it("toggles display temperature unit in Thresholds while noting thresholds stay in °C", async () => {
+    const { useTempUnitStore } = await import("@/stores/tempUnit");
+    routeFetch();
+    const wrapper = mountSettings();
+    await settle();
+
+    expect(wrapper.text()).toContain("always configured and evaluated in °C");
+    const store = useTempUnitStore();
+    expect(store.unit).toBe("c");
+
+    const fBtn = wrapper.find('.unit-toggle button[role="radio"]:last-child');
+    await fBtn.trigger("click");
+    expect(store.unit).toBe("f");
+    expect(fBtn.attributes("aria-checked")).toBe("true");
+    wrapper.unmount();
+  });
 });

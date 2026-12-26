@@ -471,10 +471,10 @@ None of these are held across an `.await`:
 - The Windows GPU reader ([gpu_windows.rs](../src/metrics/gpu_windows.rs))
   shares an `Arc<Mutex<Latest>>` with the `gpu` thread, and the Linux NVML
   reader ([gpu_nvidia_linux.rs](../src/metrics/gpu_nvidia_linux.rs)) shares
-  an `Arc<Mutex<Vec<Gpu>>>` with the `gpu-nvml` thread. Each thread replaces
+  an `Arc<Mutex<NvmlLatest>>` with the `gpu-nvml` thread. Each thread replaces
   its latest snapshot once per second; the sampler clones out the newest
-  readings each tick (and Windows per-process figures on every process scan).
-  A poisoned lock makes reads return empty/`None` and writes skip.
+  readings each tick (and Windows/Linux per-process GPU figures on every
+  process scan). A poisoned lock makes reads return empty/`None` and writes skip.
 - `PEEK_PROBLEM` in [config.rs](../src/config.rs) is the last problem
   `peek_settings` logged, so a settings file that can't be read or parsed
   is logged once rather than on every `/probes` call or service check. It
@@ -721,7 +721,7 @@ them to serde.
 
 `CpuTemp`, Windows `gpu::Reader`, and Linux `gpu_nvidia_linux::Reader` each
 own an `Arc` to their latest value (`Arc<AtomicU64>`, `Arc<Mutex<Latest>>`,
-`Arc<Mutex<Vec<Gpu>>>`) and give their thread only a `Weak`. On each poll the
+`Arc<Mutex<NvmlLatest>>`) and give their thread only a `Weak`. On each poll the
 thread upgrades the `Weak`. Once the `SamplerState` that owns the reader is
 dropped, the upgrade fails and the thread returns. There is no stop flag and
 no join: dropping the owner is the stop signal, and the thread notices at its

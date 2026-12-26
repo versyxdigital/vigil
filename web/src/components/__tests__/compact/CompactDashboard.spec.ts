@@ -146,4 +146,41 @@ describe("CompactDashboard drawers", () => {
     expect(wrapper.find('button[aria-label="Show network interfaces"]').exists()).toBe(false);
     wrapper.unmount();
   });
+
+  it("formats CPU, GPU, and drive temperatures in Fahrenheit when tempUnit store is 'f'", async () => {
+    const { useTempUnitStore } = await import("@/stores/tempUnit");
+    const pinia = createPinia();
+    setActivePinia(pinia);
+    seedSystem(false);
+    const system = useSystemStore();
+    system.realtime.gpu = {
+      name: "NVIDIA GeForce RTX 3070",
+      usage: 30,
+      temp: 60,
+      mem: { total: 8, used: 2, free: 6, percent: 25 },
+    };
+    system.realtime.disks = [
+      {
+        device: "C:\\",
+        mountpoint: "C:\\",
+        fstype: "NTFS",
+        total: 500,
+        used: 200,
+        free: 300,
+        percent: 40,
+        temp: 40,
+      },
+    ];
+    const tempUnit = useTempUnitStore();
+    tempUnit.set("f");
+
+    const wrapper = mount(CompactDashboard, {
+      global: { plugins: [pinia], stubs: ["FontAwesomeIcon", "SparkLine"] },
+    });
+
+    expect(wrapper.text()).toContain("118 °F");
+    expect(wrapper.text()).toContain("140 °F");
+    expect(wrapper.text()).toContain("104 °F");
+    wrapper.unmount();
+  });
 });

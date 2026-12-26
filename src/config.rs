@@ -1625,18 +1625,97 @@ impl ThemeMode {
     }
 }
 
-/// How the compact window was left: its theme mode, whether it was following
-/// the readings live, whether it stays above other windows, whether it is
-/// collapsed to the horizontal HUD strip, its HUD overlay and segment options,
-/// its card visibility and auto-fit height preferences, its tray-flyout
-/// behaviour, whether its expandable panels (CPU cores, GPU adapters,
-/// secondary drives, network interfaces, Services, and Top Processes) were
-/// open, which GPU adapter is selected, its sparkline span and temperature
-/// mode, and which column Top Processes is sorted by.
+/// Display temperature unit persisted in ``window.json``.
+///
+/// All collector metrics, wire JSON, Prometheus gauges, alert thresholds, and
+/// diagnostics remain canonical in degrees Celsius; this enum only controls
+/// display formatting across native windows, the tray tooltip, and WebView2.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum TempUnit {
+    #[default]
+    Celsius,
+    Fahrenheit,
+}
+
+#[allow(dead_code)]
+impl TempUnit {
+    /// Persisted token for ``window.json`` (omitted as ``""`` for default
+    /// ``Celsius``).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TempUnit::Celsius => "",
+            TempUnit::Fahrenheit => "f",
+        }
+    }
+
+    /// Explicit wire token for WebView2 IPC and ``localStorage`` seeding.
+    pub fn wire_name(self) -> &'static str {
+        match self {
+            TempUnit::Celsius => "c",
+            TempUnit::Fahrenheit => "f",
+        }
+    }
+
+    /// Parses a persisted or IPC temperature unit, falling back to ``Celsius``
+    /// on empty or unknown values.
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "f" | "fahrenheit" | "°f" => TempUnit::Fahrenheit,
+            _ => TempUnit::Celsius,
+        }
+    }
+
+    /// Display symbol (``"°C"`` or ``"°F"``).
+    pub const fn symbol(self) -> &'static str {
+        match self {
+            TempUnit::Celsius => "°C",
+            TempUnit::Fahrenheit => "°F",
+        }
+    }
+
+    /// Converts a canonical Celsius reading into this display unit.
+    pub fn convert(self, celsius: f64) -> f64 {
+        match self {
+            TempUnit::Celsius => celsius,
+            TempUnit::Fahrenheit => celsius * 9.0 / 5.0 + 32.0,
+        }
+    }
+
+    /// Flips ``Celsius`` to ``Fahrenheit`` and vice versa.
+    pub const fn toggle(self) -> Self {
+        match self {
+            TempUnit::Celsius => TempUnit::Fahrenheit,
+            TempUnit::Fahrenheit => TempUnit::Celsius,
+        }
+    }
+
+    /// Formats a whole-degree temperature with a space before the symbol
+    /// (``"54 °C"`` / ``"129 °F"``) for compact cards and drawers.
+    pub fn format_whole(self, celsius: f64) -> String {
+        format!("{:.0} {}", self.convert(celsius), self.symbol())
+    }
+
+    /// Formats a compact whole-degree temperature without an inner space
+    /// (``"54°C"`` / ``"129°F"``) for the horizontal HUD strip and tray tooltip.
+    pub fn format_compact(self, celsius: f64) -> String {
+        format!("{:.0}{}", self.convert(celsius), self.symbol())
+    }
+}
+
+/// How the compact window was left: its theme mode, its display temperature
+/// unit, whether it was following the readings live, whether it stays above
+/// other windows, whether it is collapsed to the horizontal HUD strip, its HUD
+/// overlay and segment options, its card visibility and auto-fit height
+/// preferences, its tray-flyout behaviour, whether its expandable panels (CPU
+/// cores, GPU adapters, secondary drives, network interfaces, Services, and
+/// Top Processes) were open, which GPU adapter is selected, its sparkline span
+/// and temperature mode, and which column Top Processes is sorted by.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(dead_code)]
 pub struct WindowLook {
     pub theme: ThemeMode,
+    pub temp_unit: TempUnit,
     pub live: bool,
     pub always_on_top: bool,
     pub hud: bool,
@@ -1681,6 +1760,7 @@ impl Default for WindowLook {
         let flyout = FlyoutPrefs::default();
         Self {
             theme: ThemeMode::Dark,
+            temp_unit: TempUnit::Celsius,
             live: true,
             always_on_top: false,
             hud: false,
@@ -1896,6 +1976,8 @@ struct WindowState {
     light: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     theme: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    temp_unit: String,
     #[serde(default, skip_serializing_if = "is_false")]
     paused: bool,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -2105,6 +2187,7 @@ fn window_look_from(state: &WindowState) -> WindowLook {
     };
     WindowLook {
         theme,
+        temp_unit: TempUnit::from_str_lossy(&state.temp_unit),
         live: !state.paused,
         always_on_top: state.always_on_top,
         hud: state.hud_mode,
@@ -2152,6 +2235,7 @@ fn window_look_from(state: &WindowState) -> WindowLook {
 fn apply_window_look(state: &mut WindowState, look: WindowLook) -> bool {
     let theme_token = look.theme.as_str();
     let stored_light = look.theme == ThemeMode::Light;
+    let temp_unit_token = look.temp_unit.as_str();
     let sort_token = look.process_sort.as_str();
     let span_token = look.spark_span.as_str();
     let opacity = clamp_hud_opacity(look.hud_opacity);
@@ -2159,6 +2243,7 @@ fn apply_window_look(state: &mut WindowState, look: WindowLook) -> bool {
     let stored_gpu_index = (look.gpu_index > 0).then_some(look.gpu_index);
     if state.light != stored_light
         || state.theme != theme_token
+        || state.temp_unit != temp_unit_token
         || state.paused == look.live
         || state.always_on_top != look.always_on_top
         || state.hud_mode != look.hud
@@ -2197,6 +2282,7 @@ fn apply_window_look(state: &mut WindowState, look: WindowLook) -> bool {
     {
         state.light = stored_light;
         state.theme = theme_token.to_string();
+        state.temp_unit = temp_unit_token.to_string();
         state.paused = !look.live;
         state.always_on_top = look.always_on_top;
         state.hud_mode = look.hud;
@@ -3646,6 +3732,53 @@ mod tests {
         assert_eq!(
             window_look_from(&parse_window_state(&encoded_light).unwrap()).theme,
             ThemeMode::Light
+        );
+    }
+
+    #[test]
+    fn temp_unit_converts_formats_omits_celsius_and_round_trips_fahrenheit() {
+        use super::{
+            TempUnit, WindowLook, apply_window_look, parse_window_state, window_look_from,
+        };
+
+        assert_eq!(TempUnit::default(), TempUnit::Celsius);
+        assert_eq!(TempUnit::Celsius.toggle(), TempUnit::Fahrenheit);
+        assert_eq!(TempUnit::Fahrenheit.toggle(), TempUnit::Celsius);
+        assert_eq!(TempUnit::Celsius.symbol(), "°C");
+        assert_eq!(TempUnit::Fahrenheit.symbol(), "°F");
+        assert_eq!(TempUnit::Celsius.wire_name(), "c");
+        assert_eq!(TempUnit::Fahrenheit.wire_name(), "f");
+        assert!((TempUnit::Fahrenheit.convert(0.0) - 32.0).abs() < 1e-9);
+        assert!((TempUnit::Fahrenheit.convert(100.0) - 212.0).abs() < 1e-9);
+        assert!((TempUnit::Fahrenheit.convert(-40.0) - (-40.0)).abs() < 1e-9);
+        assert_eq!(TempUnit::Celsius.format_whole(54.0), "54 °C");
+        assert_eq!(TempUnit::Fahrenheit.format_whole(54.0), "129 °F");
+        assert_eq!(TempUnit::Celsius.format_compact(47.2), "47°C");
+        assert_eq!(TempUnit::Fahrenheit.format_compact(47.2), "117°F");
+        assert_eq!(TempUnit::from_str_lossy("f"), TempUnit::Fahrenheit);
+        assert_eq!(TempUnit::from_str_lossy("Fahrenheit"), TempUnit::Fahrenheit);
+        assert_eq!(TempUnit::from_str_lossy("°F"), TempUnit::Fahrenheit);
+        assert_eq!(TempUnit::from_str_lossy("c"), TempUnit::Celsius);
+        assert_eq!(TempUnit::from_str_lossy("unknown"), TempUnit::Celsius);
+
+        // Default Celsius omits `temp_unit` from window.json.
+        let mut state = WindowState::default();
+        assert!(!apply_window_look(&mut state, WindowLook::default()));
+        let default_json = serde_json::to_string(&state).unwrap();
+        assert!(!default_json.contains("temp_unit"));
+
+        // Saving Fahrenheit persists `"temp_unit":"f"` and round-trips cleanly.
+        let fahrenheit_look = WindowLook {
+            temp_unit: TempUnit::Fahrenheit,
+            ..WindowLook::default()
+        };
+        assert!(apply_window_look(&mut state, fahrenheit_look));
+        assert!(!apply_window_look(&mut state, fahrenheit_look));
+        let encoded = serde_json::to_string(&state).unwrap();
+        assert!(encoded.contains(r#""temp_unit":"f""#));
+        assert_eq!(
+            window_look_from(&parse_window_state(&encoded).unwrap()).temp_unit,
+            TempUnit::Fahrenheit
         );
     }
 }

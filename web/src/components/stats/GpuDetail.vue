@@ -5,11 +5,13 @@ import type { GpuInformation } from "@/interfaces/SystemInformation";
 import { mapTemperatureColor } from "@/utilities/color-map";
 import { formatSize } from "@/utilities/format-size";
 import { gpuModel } from "@/utilities/hardware";
+import { formatTempValue, tempUnitSymbol, type TempUnit } from "@/utilities/temperature";
 
 const props = defineProps<{
   detail: GpuInformation;
   band?: UsageBand;
   tempThresholds?: TempThresholds;
+  tempUnit?: TempUnit;
   /** All detected GPUs when the host has more than one. */
   gpus?: GpuInformation[];
   selectedIndex?: number;
@@ -101,8 +103,10 @@ const powerFan = computed(() => {
       <span class="row-label">TEMP</span>
       <!-- 0 means the card's driver doesn't report one. -->
       <span v-if="detail.temp > 0" class="row-value mono">
-        <span :style="{ color: mapTemperatureColor(detail.temp, 'gpu', tempThresholds) }">{{ detail.temp.toFixed(1) }}</span>
-        <span class="row-unit">°C</span>
+        <span :style="{ color: mapTemperatureColor(detail.temp, 'gpu', tempThresholds) }">{{
+          formatTempValue(detail.temp, tempUnit, 1)
+        }}</span>
+        <span class="row-unit">{{ tempUnitSymbol(tempUnit) }}</span>
       </span>
       <span v-else class="row-value mono row-na" title="No temperature sensor available">n/a</span>
     </div>

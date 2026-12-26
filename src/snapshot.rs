@@ -86,7 +86,10 @@ pub struct Gpu {
     pub name: String,
     /// How busy it is, in percent. On Windows that is its busiest engine
     /// (3D, video decode, compute…), the figure Task Manager shows; on
-    /// Linux, the driver's own figure (``gpu_busy_percent``).
+    /// Linux, ``amdgpu``'s ``gpu_busy_percent``, Intel ``i915``/``xe`` GT
+    /// idle-residency utilisation, or NVML utilisation; on macOS,
+    /// ``IOAccelerator`` ``PerformanceStatistics`` (with ``libIOReport``
+    /// P-state residency fallback).
     pub usage: f64,
     /// In °C, and the integer ``0`` where the driver doesn't say, like
     /// ``Cpu::temp``.
@@ -94,8 +97,9 @@ pub struct Gpu {
     pub temp: f64,
     /// Its video memory, in GiB like the machine's own.
     pub mem: GpuMemory,
-    /// Board power draw in watts when reported by the driver (Linux DRM
-    /// ``hwmon`` / NVML). Omitted when unavailable.
+    /// Board / package power draw in watts when reported by the driver (Linux
+    /// DRM ``hwmon`` / NVML, macOS Apple Silicon ``libIOReport``). Omitted
+    /// when unavailable.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub power_watts: Option<f64>,
     /// Cooling fan speed in RPM when reported by the driver (Windows WDDM /
@@ -153,8 +157,8 @@ pub struct Disk {
 pub struct DiskInfo {
     pub device: String,
     pub mountpoint: String,
-    /// The name its owner gave the volume ("Games"), where it has one.
-    /// Windows only; empty elsewhere.
+    /// The name its owner gave the volume ("Games", "Macintosh HD"), where it
+    /// has one. Windows and macOS; empty on Linux.
     pub label: String,
     pub fstype: String,
     pub total: f64,
@@ -216,9 +220,9 @@ pub struct Process {
     /// How busy the group keeps the graphics cards, in percent: each
     /// member's busiest engine on any card, added up and held to 100.
     /// Left out of the payload where that can't be told apart by process:
-    /// anywhere but Windows, on a PC without the GPU counters, and in the
-    /// scans taken before the counters' first reading (the seed's, at
-    /// least).
+    /// on macOS, on hosts without readable GPU counters or DRM ``fdinfo`` /
+    /// NVML process telemetry, and in scans taken before the counters' first
+    /// reading (the seed's, at least).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gpu: Option<f64>,
     /// Number of grouped processes sharing this name when more than one.

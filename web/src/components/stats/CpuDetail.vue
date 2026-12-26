@@ -3,12 +3,14 @@ import { computed, ref } from "vue";
 import { usageBand, type TempThresholds, type UsageBand, type UsageThresholds } from "@/utilities/usage";
 import type { CpuInformation } from "@/interfaces/SystemInformation";
 import { mapTemperatureColor } from "@/utilities/color-map";
+import { formatTempValue, tempUnitSymbol, type TempUnit } from "@/utilities/temperature";
 
 const props = defineProps<{
   detail: CpuInformation;
   band?: UsageBand;
   thresholds?: UsageThresholds;
   tempThresholds?: TempThresholds;
+  tempUnit?: TempUnit;
 }>();
 
 const showCores = ref(false);
@@ -67,8 +69,10 @@ const cores = computed(() => {
         class="row-value mono"
         :title="detail.temp_source ? `Source: ${detail.temp_source}` : undefined"
       >
-        <span :style="{ color: mapTemperatureColor(detail.temp, 'cpu', tempThresholds) }">{{ detail.temp.toFixed(1) }}</span>
-        <span class="row-unit">°C</span>
+        <span :style="{ color: mapTemperatureColor(detail.temp, 'cpu', tempThresholds) }">{{
+          formatTempValue(detail.temp, tempUnit, 1)
+        }}</span>
+        <span class="row-unit">{{ tempUnitSymbol(tempUnit) }}</span>
       </span>
       <span v-else class="row-value mono row-na" title="No temperature sensor available">n/a</span>
     </div>

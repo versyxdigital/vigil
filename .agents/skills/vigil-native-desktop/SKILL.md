@@ -111,9 +111,9 @@ inventory, and visual tokens.
 - **WebView2 (`window.rs` ↔ `window_none.rs`)**:
   - Guard `WebViewBuilder::build` re-entrancy (`CREATING`), re-post `WM_QUIT` on
     `TaskCanceled` without falling back to the browser, drop `webview` before
-    `DestroyWindow`, and keep `start_in_theme()`, `Ask` IPC verbs,
-    `vigil:window`/`vigil:theme` events, and `DARK_CANVAS`/`LIGHT_CANVAS` in
-    sync with `web/`.
+    `DestroyWindow`, and keep `start_in_prefs()`, `Ask` IPC verbs,
+    `vigil:window`/`vigil:theme`/`vigil:temp-unit` events, and
+    `DARK_CANVAS`/`LIGHT_CANVAS` in sync with `web/`.
   - Mirror every `window.rs` public signature in `window_none.rs`, and keep
     platform-neutral modules (`ico.rs`, `native/{surface,bar,keys,snap}.rs`,
     `compact/{view,spark,shortcuts}.rs`, `settings/{form,log,view}.rs`) free of

@@ -5,8 +5,10 @@ pub mod disk;
 pub mod gpu;
 #[cfg(any(windows, test))]
 mod gpu_counters;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 mod gpu_linux;
+#[cfg(any(target_os = "macos", test))]
+mod gpu_macos;
 #[cfg(any(target_os = "linux", test))]
 mod gpu_nvidia_linux;
 #[cfg(windows)]

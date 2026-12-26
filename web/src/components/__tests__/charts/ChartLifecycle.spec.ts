@@ -239,4 +239,115 @@ describe("Chart lifecycle and animations", () => {
 
     wrapper.unmount();
   });
+
+  it("redraws Temps-mode RealtimeLineChart on °C ↔ °F switch (live and paused)", async () => {
+    const now = Date.now();
+    let unit: "c" | "f" = "c";
+    const getSeed = () =>
+      unit === "f"
+        ? [
+            { time: now - 20_000, value: 140 },
+            { time: now - 10_000, value: 158 },
+          ]
+        : [
+            { time: now - 20_000, value: 60 },
+            { time: now - 10_000, value: 70 },
+          ];
+
+    const wrapper = mount(RealtimeLineChart, {
+      props: {
+        dataPoint: 65,
+        yAxisRange: [0, 100],
+        unit: "°C",
+        decimals: 0,
+        windowMs: 30_000,
+        paused: false,
+        getInitialPoints: getSeed,
+      },
+    });
+
+    vi.advanceTimersByTime(100);
+    await wrapper.vm.$nextTick();
+    expect(wrapper.find(".rt-value").text()).toBe("65");
+    expect(wrapper.find(".rt-unit").text()).toBe("°C");
+    expect(wrapper.find(".rt-stats").text()).toContain("°C");
+
+    // Switch live chart to °F and check converted header, summary, and path.
+    unit = "f";
+    await wrapper.setProps({
+      dataPoint: 149,
+      yAxisRange: [30, 225],
+      unit: "°F",
+    });
+    await wrapper.vm.$nextTick();
+    expect(wrapper.find(".rt-value").text()).toBe("149");
+    expect(wrapper.find(".rt-unit").text()).toBe("°F");
+    expect(wrapper.find(".rt-stats").text()).toContain("°F");
+    expect(wrapper.find(".paths path:nth-child(2)").attributes("d")?.length).toBeGreaterThan(0);
+
+    // Pause, then switch back to °C — paused redraw must re-seed in °C.
+    await wrapper.setProps({ paused: true });
+    unit = "c";
+    await wrapper.setProps({
+      dataPoint: 65,
+      yAxisRange: [0, 100],
+      unit: "°C",
+    });
+    await wrapper.vm.$nextTick();
+    expect(vi.getTimerCount()).toBe(0);
+    expect(wrapper.find(".rt-value").text()).toBe("70");
+    expect(wrapper.find(".rt-unit").text()).toBe("°C");
+    expect(wrapper.find(".rt-stats").text()).toContain("avg 65 · peak 70 °C");
+
+    wrapper.unmount();
+  });
+
+  it("handles missing temperature sensors (null) cleanly in °F without out-of-bounds dots", async () => {
+    const wrapper = mount(RealtimeLineChart, {
+      props: {
+        dataPoint: null,
+        yAxisRange: [30, 225],
+        unit: "°F",
+        decimals: 0,
+        windowMs: 30_000,
+        paused: false,
+      },
+    });
+
+    vi.advanceTimersByTime(1_200);
+    await wrapper.vm.$nextTick();
+
+    expect(wrapper.find(".rt-value").text()).toBe("n/a");
+    expect(wrapper.find(".rt-unit").exists()).toBe(false);
+    expect(wrapper.find(".rt-stats").exists()).toBe(false);
+    expect(wrapper.find(".paths path:nth-child(2)").attributes("d") ?? "").toBe("");
+    // Head halo and head dot stay hidden when no points are plotted.
+    const circles = wrapper.findAll("svg > g > circle");
+    expect(circles.length).toBe(2);
+    for (const c of circles) {
+      expect(c.attributes("style") ?? "").toContain("display: none");
+    }
+
+    // Even if an extreme reading arrives outside [30, 225], valueScale clamps
+    // cy inside the plot area [0, height] rather than drawing over X-axis ticks.
+    const now = Date.now();
+    await wrapper.setProps({
+      dataPoint: 10,
+      initialPoints: [
+        { time: now - 10_000, value: 10 },
+        { time: now - 2_000, value: 10 },
+      ],
+      seedVersion: 2,
+    });
+    vi.advanceTimersByTime(100);
+    await wrapper.vm.$nextTick();
+
+    const plotHeight = 220 - 8 - 22; // height - margin.top - margin.bottom
+    const headDot = wrapper.findAll("svg > g > circle")[1];
+    const cy = parseFloat(headDot.attributes("cy") ?? "NaN");
+    expect(cy).toBeGreaterThanOrEqual(0);
+    expect(cy).toBeLessThanOrEqual(plotHeight);
+
+    wrapper.unmount();
+  });
 });

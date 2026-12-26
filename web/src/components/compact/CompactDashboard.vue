@@ -6,10 +6,12 @@
  */
 import { computed, ref } from "vue";
 import { useSystemStore } from "@/stores/system";
+import { useTempUnitStore } from "@/stores/tempUnit";
 import { formatSize } from "@/utilities/format-size";
 import { formatRate } from "@/utilities/format-rate";
 import { usageBand, type UsageBand, type UsageMetric } from "@/utilities/usage";
 import { mapDriveTemperatureColor, mapTemperatureColor } from "@/utilities/color-map";
+import { formatTemp } from "@/utilities/temperature";
 import {
   diskName,
   diskThroughput,
@@ -26,6 +28,7 @@ import CompactServices from "./CompactServices.vue";
 import SparkLine from "./SparkLine.vue";
 
 const system = useSystemStore();
+const tempUnit = useTempUnitStore();
 
 const now = computed(() => (system.live ? system.realtime : system.data));
 const platform = computed(() => system.data.platform);
@@ -284,7 +287,7 @@ const COMPARE = "var(--accent-compare)";
           <span
             :style="{ color: mapTemperatureColor(now.cpu.temp, 'cpu', system.tempThresholds) }"
             :title="now.cpu?.temp_source ? `Source: ${now.cpu.temp_source}` : undefined"
-          >{{ now.cpu.temp.toFixed(0) }} °C</span>
+          >{{ formatTemp(now.cpu.temp, tempUnit.unit, 0) }}</span>
         </template>
       </template>
       <template #spark>
@@ -336,7 +339,9 @@ const COMPARE = "var(--accent-compare)";
           · {{ Math.round(gpu.fan_rpm) }} RPM
         </template><template v-if="gpu.temp > 0">
           ·
-          <span :style="{ color: mapTemperatureColor(gpu.temp, 'gpu', system.tempThresholds) }">{{ gpu.temp.toFixed(0) }} °C</span>
+          <span :style="{ color: mapTemperatureColor(gpu.temp, 'gpu', system.tempThresholds) }">{{
+            formatTemp(gpu.temp, tempUnit.unit, 0)
+          }}</span>
         </template>
       </template>
       <template #spark>
@@ -379,7 +384,7 @@ const COMPARE = "var(--accent-compare)";
       :key="disk.key"
       title="Disk"
       :name="disk.name"
-      :tag="disk.temp !== null ? `${disk.temp.toFixed(0)} °C` : undefined"
+      :tag="disk.temp !== null ? formatTemp(disk.temp, tempUnit.unit, 0) : undefined"
       :tag-color="disk.temp !== null ? mapDriveTemperatureColor(disk.temp, system.tempThresholds) : undefined"
       icon="fa-solid fa-hard-drive"
       :band="band('disk', disk.percent)"

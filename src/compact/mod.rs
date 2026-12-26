@@ -24,14 +24,15 @@ mod view;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]
-// ``theme_changed`` is for the full dashboard's page, which a MinGW build
-// may not have (see window_none.rs).
+// ``theme_changed`` and ``temp_unit_changed`` are for the full dashboard's
+// page, which a MinGW build may not have (see window_none.rs).
 #[allow(unused_imports)]
 pub use host::{
     Feed, clear_hud_opacity_preview, clear_recent_flyout_dismiss, close,
     is_flyout_blur_dismissible, preview_hud_opacity, recently_dismissed_by_blur, services_changed,
-    set_card_prefs, set_flyout_prefs, set_hud_prefs, set_live, set_theme_mode, show, show_alerts,
-    system_theme_changed, theme_changed, toggle, toggle_hud_click_through,
+    set_card_prefs, set_flyout_prefs, set_hud_prefs, set_live, set_temp_unit, set_theme_mode, show,
+    show_alerts, system_theme_changed, temp_unit_changed, theme_changed, toggle,
+    toggle_hud_click_through,
 };
 
 #[cfg(test)]
