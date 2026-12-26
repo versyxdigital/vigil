@@ -17,9 +17,15 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  build-and-release:
-    name: Build Windows EXE & Publish Release
-    runs-on: windows-latest
+  prepare:
+    name: Prepare Release & Build Dashboard
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      already_released: ${{ steps.meta.outputs.already_released }}
+      release_date: ${{ steps.meta.outputs.release_date }}
+      source_date_epoch: ${{ steps.meta.outputs.source_date_epoch }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -28,42 +34,57 @@ jobs:
 
       - name: Read crate version & check release tag
         id: meta
-        shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $ErrorActionPreference = 'Stop'
-          $toml = Get-Content -Path Cargo.toml -Raw
-          if ($toml -match '(?ms)^\[package\][^\[]*?^\s*version\s*=\s*"([^"]+)"') {
-            $version = $Matches[1].Trim()
-          } else {
-            throw "Could not parse [package] version from Cargo.toml"
-          }
-          $tag = "v$version"
+          set -euo pipefail
+          version=$(python3 -B - <<'PY'
+          import re
+          import sys
+          from pathlib import Path
 
-          $existingTag = git ls-remote --tags origin "refs/tags/$tag"
-          $alreadyReleased = -not [string]::IsNullOrWhiteSpace($existingTag)
+          sys.path.insert(0, ".github/scripts")
+          import package_release
 
-          if (-not $alreadyReleased) {
-            $prevEap = $ErrorActionPreference
-            $ErrorActionPreference = 'Continue'
-            try {
-              $null = & gh release view $tag 2>&1
-              if ($LASTEXITCODE -eq 0) {
-                $alreadyReleased = $true
-              }
-            } finally {
-              $ErrorActionPreference = $prevEap
-              $global:LASTEXITCODE = 0
-            }
-          }
+          toml = Path("Cargo.toml").read_text(encoding="utf-8")
+          match = re.search(r'(?ms)^\[package\][^\[]*?^\s*version\s*=\s*"([^"]+)"', toml)
+          if not match:
+              raise SystemExit("Could not parse [package] version from Cargo.toml")
+          print(package_release.parse_semver(match.group(1)))
+          PY
+          )
+          tag="v${version}"
+          release_date="$(date -u +%Y-%m-%d)"
+          source_date_epoch="$(git show -s --format=%ct HEAD)"
 
-          Write-Output "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8NoBOM
-          Write-Output "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8NoBOM
-          Write-Output "already_released=$($alreadyReleased.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8NoBOM
+          already_released="false"
+          if [ -n "$(git ls-remote --tags origin "refs/tags/${tag}")" ]; then
+            already_released="true"
+          else
+            # Use the REST releases-by-tag endpoint, which returns HTTP 404 for
+            # unpublished drafts even with contents:write, and distinguish 404
+            # from transient API/rate-limit errors.
+            api_err_file="${RUNNER_TEMP}/release-tag-check.err"
+            if gh api "repos/${{ github.repository }}/releases/tags/${tag}" >/dev/null 2>"$api_err_file"; then
+              already_released="true"
+            elif grep -q "HTTP 404" "$api_err_file"; then
+              already_released="false"
+            else
+              cat "$api_err_file" >&2
+              exit 1
+            fi
+            rm -f "$api_err_file"
+          fi
 
-          Write-Host "Crate version: $version (tag: $tag, already_released: $alreadyReleased)"
-          exit 0
+          {
+            echo "version=${version}"
+            echo "tag=${tag}"
+            echo "already_released=${already_released}"
+            echo "release_date=${release_date}"
+            echo "source_date_epoch=${source_date_epoch}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Crate version: ${version} (tag: ${tag}, already_released: ${already_released}, epoch: ${source_date_epoch})"
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -72,245 +93,359 @@ jobs:
           cache: npm
           cache-dependency-path: web/package-lock.json
 
+      - name: Build embedded Vue dashboard
+        working-directory: web
+        env:
+          VITE_APP_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          npm ci --no-audit --no-fund
+          npm run build-only
+          test -f dist/index.html
+
+      - name: Upload prebuilt dashboard artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vigil-web-dist-${{ steps.meta.outputs.tag }}
+          path: web/dist/
+          overwrite: true
+          retention-days: 1
+
+  build:
+    name: Build ${{ matrix.id }}
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            kind: windows
+            bin_ext: ".exe"
+            archive_platform: ""
+            deb_arch: ""
+          - id: linux-x86_64
+            os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            kind: unix
+            bin_ext: ""
+            archive_platform: linux-x86_64
+            deb_arch: amd64
+          - id: linux-aarch64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            kind: unix
+            bin_ext: ""
+            archive_platform: linux-aarch64
+            deb_arch: arm64
+          - id: macos-arm64
+            os: macos-15
+            target: aarch64-apple-darwin
+            kind: unix
+            bin_ext: ""
+            archive_platform: macos-arm64
+            deb_arch: ""
+          - id: macos-x86_64
+            os: macos-15-intel
+            target: x86_64-apple-darwin
+            kind: unix
+            bin_ext: ""
+            archive_platform: macos-x86_64
+            deb_arch: ""
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download prebuilt dashboard
+        uses: actions/download-artifact@v4
+        with:
+          name: vigil-web-dist-${{ needs.prepare.outputs.tag }}
+          path: web/dist
+
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
 
       - name: Restore Cargo cache
         uses: Swatinem/rust-cache@v2
         with:
-          key: release-win64
+          key: release-${{ matrix.id }}
 
-      - name: Build release executable
-        shell: pwsh
-        run: cargo build --locked --release
+      - name: Build release binary
+        env:
+          VIGIL_SKIP_WEB_BUILD: "1"
+          SOURCE_DATE_EPOCH: ${{ needs.prepare.outputs.source_date_epoch }}
+        run: cargo build --locked --release --target "${{ matrix.target }}"
 
       - name: Smoke test release binary
-        shell: pwsh
         run: |
-          $ErrorActionPreference = 'Stop'
-          $bin = Join-Path $PWD 'target\release\vigil.exe'
-          if (-not (Test-Path $bin)) {
-            throw "Expected release binary missing: $bin"
-          }
+          set -euo pipefail
+          py=python3; [ "$RUNNER_OS" = Windows ] && py=python
+          bin="target/${{ matrix.target }}/release/vigil${{ matrix.bin_ext }}"
+          "$py" -B .github/scripts/smoke_test.py \
+            --binary "$bin" \
+            --port 4599 \
+            --expected-version "${{ needs.prepare.outputs.version }}"
 
-          $proc = Start-Process -FilePath $bin -ArgumentList '--foreground', '--port', '4599' -PassThru -NoNewWindow
-          try {
-            $ready = $false
-            for ($i = 0; $i -lt 30; $i++) {
-              try {
-                $null = Invoke-WebRequest -Uri 'http://127.0.0.1:4599/system' -UseBasicParsing -TimeoutSec 2
-                $ready = $true
-                break
-              } catch {
-                Start-Sleep -Seconds 1
-              }
-            }
-            if (-not $ready) {
-              throw 'Vigil did not become ready on port 4599 within 30s.'
-            }
-            Start-Sleep -Seconds 2
-
-            $sys = Invoke-RestMethod -Uri 'http://127.0.0.1:4599/system'
-            foreach ($k in @('cpu', 'gpu', 'mem', 'disk', 'disks', 'disk_io', 'network', 'user', 'platform', 'processes', 'processes_metric', 'processes_by_cpu', 'usage_thresholds')) {
-              if (-not ($sys.PSObject.Properties.Name -contains $k)) {
-                throw "/system missing key '$k'"
-              }
-            }
-            if ($sys.mem.total -le 0) { throw '/system mem.total <= 0' }
-            if ($sys.disk.total -le 0) { throw '/system disk.total <= 0' }
-            if ($sys.disks.Count -eq 0) { throw '/system disks is empty' }
-            if ($sys.processes.Count -eq 0) { throw '/system processes is empty' }
-
-            $net = Invoke-RestMethod -Uri 'http://127.0.0.1:4599/network'
-            if ($net.interfaces.Count -eq 0) { throw '/network interfaces is empty' }
-
-            $null = Invoke-RestMethod -Uri 'http://127.0.0.1:4599/history?points=10'
-            $null = Invoke-RestMethod -Uri 'http://127.0.0.1:4599/events'
-            $metrics = Invoke-WebRequest -Uri 'http://127.0.0.1:4599/metrics' -UseBasicParsing
-            if ($metrics.StatusCode -ne 200 -or $metrics.Content -notmatch 'vigil_cpu_usage_percent') {
-              throw '/metrics did not return expected Prometheus output'
-            }
-
-            $worker = Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:4599/worker'
-            if (-not $worker.id -or -not ($worker.url -like 'ws://*')) {
-              throw '/worker returned invalid payload'
-            }
-
-            $html = (Invoke-WebRequest -Uri 'http://127.0.0.1:4599/' -UseBasicParsing).Content
-            if ($html -notmatch '<div id="app">') { throw '/ missing #app mount' }
-            if ($html -match '(/assets/index-[^"]+\.js)') {
-              $assetResp = Invoke-WebRequest -Uri ('http://127.0.0.1:4599' + $Matches[1]) -UseBasicParsing
-              if ($assetResp.StatusCode -ne 200) { throw "Dashboard JS asset returned $($assetResp.StatusCode)" }
-            } else {
-              throw 'Could not find fingerprinted index-*.js asset in /'
-            }
-
-            $controlCode = 0
-            try {
-              $r = Invoke-WebRequest -Uri 'http://127.0.0.1:4599/control/status' -UseBasicParsing
-              $controlCode = $r.StatusCode
-            } catch {
-              if ($_.Exception.Response) {
-                $controlCode = [int]$_.Exception.Response.StatusCode
-              }
-            }
-            if ($controlCode -ne 404) {
-              throw "/control/status on public listener returned $controlCode (expected 404)"
-            }
-            Write-Host 'Release binary smoke test passed!'
-          } finally {
-            if (-not $proc.HasExited) {
-              Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
-            }
-          }
-
-      - name: Package release binary & SHA-256 checksum
-        shell: pwsh
+      - name: Package Windows executable
+        if: matrix.kind == 'windows'
         run: |
-          $ErrorActionPreference = 'Stop'
-          $dist = Join-Path $PWD 'dist'
-          if (Test-Path $dist) { Remove-Item -Recurse -Force $dist }
-          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+          set -euo pipefail
+          rm -rf dist && mkdir -p dist
+          cp "target/${{ matrix.target }}/release/vigil.exe" dist/vigil.exe
+          python -B - <<'PY'
+          from pathlib import Path
+          data = Path("dist/vigil.exe").read_bytes()
+          assert data[:2] == b"MZ", "dist/vigil.exe missing Windows PE MZ header"
+          print(f"Packaged dist/vigil.exe ({len(data) / (1024 * 1024):.2f} MiB)")
+          PY
 
-          $src = 'target\release\vigil.exe'
-          $dst = Join-Path $dist 'vigil.exe'
-          Copy-Item -Path $src -Destination $dst -Force
+      - name: Package Unix archive
+        if: matrix.kind == 'unix'
+        run: |
+          set -euo pipefail
+          rm -rf dist && mkdir -p dist
+          arc="dist/vigil-${{ needs.prepare.outputs.tag }}-${{ matrix.archive_platform }}.tar.gz"
+          python3 -B .github/scripts/package_release.py archive \
+            --binary "target/${{ matrix.target }}/release/vigil" \
+            --version "${{ needs.prepare.outputs.version }}" \
+            --platform "${{ matrix.archive_platform }}" \
+            --source-date-epoch "${{ needs.prepare.outputs.source_date_epoch }}" \
+            --output "$arc"
+          tar -tzf "$arc"
 
-          $hash = (Get-FileHash -Path $dst -Algorithm SHA256).Hash.ToLowerInvariant()
-          $sizeMb = [math]::Round((Get-Item $dst).Length / 1MB, 2)
-          Write-Host "Packaged vigil.exe ($sizeMb MB) SHA256=$hash"
+      - name: Package & verify Linux .deb
+        if: matrix.deb_arch != ''
+        run: |
+          set -euo pipefail
+          ver="${{ needs.prepare.outputs.version }}"
+          deb="dist/vigil_${ver}_${{ matrix.deb_arch }}.deb"
+          python3 -B .github/scripts/package_release.py deb \
+            --binary "target/${{ matrix.target }}/release/vigil" \
+            --version "$ver" \
+            --arch "${{ matrix.deb_arch }}" \
+            --depends auto \
+            --source-date-epoch "${{ needs.prepare.outputs.source_date_epoch }}" \
+            --output "$deb"
+          dpkg-deb --info "$deb"
+          dpkg-deb --contents "$deb"
+          deb_depends="$(dpkg-deb --field "$deb" Depends)"
+          echo "Detected .deb Depends: ${deb_depends}"
+          grep -qE '^libc6 \(>= [0-9]+\.[0-9]+' <<< "$deb_depends"
+          ar_members="$(ar t "$deb")"
+          grep -qx "control.tar.xz" <<< "$ar_members"
+          grep -qx "data.tar.xz" <<< "$ar_members"
+          sudo dpkg -i "$deb"
+          test "$(/usr/bin/vigil --version)" = "vigil ${ver}"
+          id vigil
+          test -d /var/lib/vigil
+          test -f /usr/lib/systemd/system/vigil.service
+          test -f /etc/default/vigil
+          grep -q '^User=vigil$' /usr/lib/systemd/system/vigil.service
+          grep -q '^Group=vigil$' /usr/lib/systemd/system/vigil.service
+          grep -q '^Type=notify$' /usr/lib/systemd/system/vigil.service
+          grep -q '^WatchdogSec=30s$' /usr/lib/systemd/system/vigil.service
+          grep -q '^EnvironmentFile=-/etc/default/vigil$' /usr/lib/systemd/system/vigil.service
+          grep -q '^ExecStart=/usr/bin/vigil \$VIGIL_ARGS$' /usr/lib/systemd/system/vigil.service
+          sudo dpkg --purge vigil
 
-          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
-          [System.IO.File]::WriteAllLines((Join-Path $dist 'SHA256SUMS.txt'), @("$hash  vigil.exe"), $utf8NoBom)
-
-      - name: Upload workflow build artifact
+      - name: Upload platform release artifact
         uses: actions/upload-artifact@v4
         with:
-          name: vigil-windows-x64-${{ steps.meta.outputs.tag }}
+          name: release-assets-${{ matrix.id }}
           path: dist/
+          overwrite: true
+          retention-days: 30
+
+  publish:
+    name: Checksums, Package Manifests & Publish Release
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all platform release assets
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-assets-*
+          path: release-dist
+          merge-multiple: true
+
+      - name: Generate & verify unified SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          ver="${{ needs.prepare.outputs.version }}"
+          tag="${{ needs.prepare.outputs.tag }}"
+          python3 -B .github/scripts/package_release.py checksums \
+            --dir release-dist \
+            --output release-dist/SHA256SUMS.txt \
+            --require-asset vigil.exe \
+            --require-asset "vigil-${tag}-linux-x86_64.tar.gz" \
+            --require-asset "vigil-${tag}-linux-aarch64.tar.gz" \
+            --require-asset "vigil-${tag}-macos-arm64.tar.gz" \
+            --require-asset "vigil-${tag}-macos-x86_64.tar.gz" \
+            --require-asset "vigil_${ver}_amd64.deb" \
+            --require-asset "vigil_${ver}_arm64.deb"
+          cat release-dist/SHA256SUMS.txt
+          (cd release-dist && sha256sum -c SHA256SUMS.txt)
+
+      - name: Render & validate package manager manifests
+        run: |
+          set -euo pipefail
+          ver="${{ needs.prepare.outputs.version }}"
+          tag="${{ needs.prepare.outputs.tag }}"
+          python3 -B .github/scripts/package_release.py manifests \
+            --version "$ver" \
+            --release-date "${{ needs.prepare.outputs.release_date }}" \
+            --checksums release-dist/SHA256SUMS.txt \
+            --source-date-epoch "${{ needs.prepare.outputs.source_date_epoch }}" \
+            --out-dir release-manifests
+          ruby -c release-manifests/vigil.rb
+          cp release-manifests/vigil.json release-dist/vigil.json
+          cp release-manifests/vigil.rb release-dist/vigil.rb
+          cp "release-manifests/vigil-${tag}-winget.zip" "release-dist/vigil-${tag}-winget.zip"
+          ls -la release-dist/
+
+      - name: Upload combined release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vigil-release-${{ needs.prepare.outputs.tag }}
+          path: release-dist/
+          overwrite: true
           retention-days: 30
 
       - name: Publish GitHub Release
-        if: steps.meta.outputs.already_released == 'false'
-        shell: pwsh
+        if: needs.prepare.outputs.already_released == 'false'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $ErrorActionPreference = 'Stop'
-          $repo = "${{ github.repository }}"
-          $tag = "${{ steps.meta.outputs.tag }}"
-          $version = "${{ steps.meta.outputs.version }}"
+          set -euo pipefail
+          repo="${{ github.repository }}"
+          ver="${{ needs.prepare.outputs.version }}"
+          tag="${{ needs.prepare.outputs.tag }}"
+          sha="${{ github.sha }}"
 
-          function Remove-StaleDraftReleases {
-            param(
-              [string]$RepoName,
-              [string]$ReleaseTag
-            )
-            $rawJson = gh api --paginate --slurp "repos/$RepoName/releases"
-            if ($LASTEXITCODE -ne 0) {
-              throw "Failed listing releases for $RepoName (exit code $LASTEXITCODE)"
-            }
-            if ([string]::IsNullOrWhiteSpace($rawJson)) {
-              return
-            }
-            $pages = $rawJson | ConvertFrom-Json
-            $staleDrafts = @(
-              $pages |
-                ForEach-Object { $_ } |
-                Where-Object { $null -ne $_ -and $_.draft -eq $true -and $_.tag_name -eq $ReleaseTag }
-            )
-            foreach ($draft in $staleDrafts) {
-              Write-Host "Deleting stale draft release ID $($draft.id) for $ReleaseTag..."
-              gh api --method DELETE "repos/$RepoName/releases/$($draft.id)" | Out-Null
-              if ($LASTEXITCODE -ne 0) {
-                throw "Failed deleting stale draft release ID $($draft.id) (exit code $LASTEXITCODE)"
-              }
-            }
+          remove_stale_drafts() {
+            local releases_json draft_ids draft_id failed=0
+            releases_json="${RUNNER_TEMP}/releases.json"
+            if ! gh api --paginate --slurp "repos/${repo}/releases" > "$releases_json"; then
+              rm -f "$releases_json"
+              return 1
+            fi
+            if ! draft_ids="$(python3 -B - "$tag" "$releases_json" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          target_tag = sys.argv[1]
+          raw = Path(sys.argv[2]).read_text(encoding="utf-8").strip()
+          if not raw:
+              raise SystemExit(0)
+          pages = json.loads(raw)
+          for page in pages:
+              if not isinstance(page, list):
+                  continue
+              for rel in page:
+                  if isinstance(rel, dict) and rel.get("draft") is True and rel.get("tag_name") == target_tag:
+                      print(rel["id"])
+          PY
+            )"; then
+              rm -f "$releases_json"
+              return 1
+            fi
+            rm -f "$releases_json"
+            while IFS= read -r draft_id; do
+              [ -z "$draft_id" ] && continue
+              echo "Deleting stale draft release ID ${draft_id} for ${tag}..."
+              if ! gh api --method DELETE "repos/${repo}/releases/${draft_id}" >/dev/null; then
+                echo "Warning: failed deleting stale draft release ID ${draft_id}." >&2
+                failed=1
+              fi
+            done <<< "$draft_ids"
+            return "$failed"
           }
 
-          $headerLines = @(
-            '### Quick Start (Windows 10 / 11 x64)',
-            '',
-            '- Download **`vigil.exe`** and run it — Vigil starts in the system tray with the embedded web dashboard on `http://localhost:4500`, native compact monitor, 36 px HUD strip, and Settings.',
-            '- Verify download integrity against `SHA256SUMS.txt`.'
+          notes_file="${RUNNER_TEMP}/release-notes.md"
+          python3 -B .github/scripts/package_release.py release-notes \
+            --version "$ver" \
+            --output "$notes_file"
+
+          if auto_notes="$(gh api "repos/${repo}/releases/generate-notes" \
+            -f "tag_name=${tag}" \
+            -f "target_commitish=${sha}" \
+            --jq '.body' 2>/dev/null)" && [ -n "$auto_notes" ]; then
+            printf '\n---\n\n%s\n' "$auto_notes" >> "$notes_file"
+          else
+            echo "Note: auto-generated GitHub release notes skipped."
+          fi
+
+          remove_stale_drafts
+
+          assets=(
+            "release-dist/vigil.exe"
+            "release-dist/vigil-${tag}-linux-x86_64.tar.gz"
+            "release-dist/vigil-${tag}-linux-aarch64.tar.gz"
+            "release-dist/vigil-${tag}-macos-arm64.tar.gz"
+            "release-dist/vigil-${tag}-macos-x86_64.tar.gz"
+            "release-dist/vigil_${ver}_amd64.deb"
+            "release-dist/vigil_${ver}_arm64.deb"
+            "release-dist/SHA256SUMS.txt"
+            "release-dist/vigil.json"
+            "release-dist/vigil.rb"
+            "release-dist/vigil-${tag}-winget.zip"
           )
-          $body = $headerLines -join "`n"
 
-          $autoNotes = ''
-          $prevEap = $ErrorActionPreference
-          $ErrorActionPreference = 'Continue'
-          try {
-            $rawNotes = & gh api "repos/$repo/releases/generate-notes" `
-              -f "tag_name=$tag" `
-              -f "target_commitish=${{ github.sha }}" `
-              --jq '.body' 2>$null
-            if ($LASTEXITCODE -eq 0 -and $rawNotes) {
-              $autoNotes = ($rawNotes -join "`n")
-            }
-          } catch {
-            Write-Host "Note: auto-generated notes skipped ($($_.Exception.Message))"
-          } finally {
-            $ErrorActionPreference = $prevEap
-            $global:LASTEXITCODE = 0
-          }
-          if (-not [string]::IsNullOrWhiteSpace($autoNotes)) {
-            $body = "$body`n`n---`n`n$autoNotes"
-          }
+          # Create as a draft while uploading every asset, then publish atomically.
+          if ! gh release create "$tag" \
+            "${assets[@]}" \
+            --draft \
+            --target "$sha" \
+            --title "Vigil ${tag}" \
+            --notes-file "$notes_file"; then
+            echo "Draft creation failed; cleaning up any partial draft..."
+            remove_stale_drafts || echo "Warning: partial draft cleanup failed."
+            exit 1
+          fi
 
-          $notesFile = Join-Path $env:RUNNER_TEMP 'release-notes.md'
-          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
-          [System.IO.File]::WriteAllText($notesFile, $body, $utf8NoBom)
+          published="false"
+          for attempt in 1 2 3; do
+            if gh release edit "$tag" --draft=false --latest; then
+              published="true"
+              break
+            fi
+            echo "Release publish attempt ${attempt}/3 failed; retrying in 3s..."
+            sleep 3
+          done
+          if [ "$published" != "true" ]; then
+            echo "Release publish failed; cleaning up unpublished draft..."
+            remove_stale_drafts || echo "Warning: unpublished draft cleanup failed."
+            exit 1
+          fi
 
-          Remove-StaleDraftReleases -RepoName $repo -ReleaseTag $tag
-
-          # Create as a draft while uploading both assets, then publish atomically.
-          gh release create $tag `
-            dist/vigil.exe `
-            dist/SHA256SUMS.txt `
-            --draft `
-            --target "${{ github.sha }}" `
-            --title "Vigil $tag" `
-            --notes-file $notesFile
-          if ($LASTEXITCODE -ne 0) {
-            $createExit = $LASTEXITCODE
-            Write-Host "Draft creation failed (exit code $createExit); cleaning up any partial draft..."
-            try {
-              Remove-StaleDraftReleases -RepoName $repo -ReleaseTag $tag
-            } catch {
-              Write-Host "Warning: partial draft cleanup failed ($($_.Exception.Message))"
-            }
-            throw "Failed to create draft release $tag (exit code $createExit)"
-          }
-
-          gh release edit $tag --draft=false --latest
-          if ($LASTEXITCODE -ne 0) {
-            $publishExit = $LASTEXITCODE
-            Write-Host "Release publish failed (exit code $publishExit); cleaning up unpublished draft..."
-            try {
-              Remove-StaleDraftReleases -RepoName $repo -ReleaseTag $tag
-            } catch {
-              Write-Host "Warning: unpublished draft cleanup failed ($($_.Exception.Message))"
-            }
-            throw "Failed to publish release $tag (exit code $publishExit)"
-          }
-
-          @(
-            "## Published Vigil $tag",
-            '',
-            "- Version: ``$version``",
-            "- Commit: ``${{ github.sha }}``",
-            '- Assets: `vigil.exe`, `SHA256SUMS.txt`'
-          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8NoBOM
+          {
+            echo "## Published Vigil ${tag}"
+            echo ""
+            echo "- Version: \`${ver}\`"
+            echo "- Commit: \`${sha}\`"
+            echo "- Binaries & packages: \`vigil.exe\`, \`vigil-${tag}-linux-x86_64.tar.gz\`, \`vigil-${tag}-linux-aarch64.tar.gz\`, \`vigil_${ver}_amd64.deb\`, \`vigil_${ver}_arm64.deb\`, \`vigil-${tag}-macos-arm64.tar.gz\`, \`vigil-${tag}-macos-x86_64.tar.gz\`"
+            echo "- Checksums & manifests: \`SHA256SUMS.txt\`, \`vigil.json\`, \`vigil.rb\`, \`vigil-${tag}-winget.zip\`"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Skip duplicate release notice
-        if: steps.meta.outputs.already_released == 'true'
-        shell: pwsh
+        if: needs.prepare.outputs.already_released == 'true'
         run: |
-          $tag = "${{ steps.meta.outputs.tag }}"
-          Write-Host "Release $tag already exists. Binary was built and uploaded as a workflow artifact."
-          @(
-            "## Build Succeeded (Release $tag Already Published)",
-            '',
-            'The release executable was compiled, smoke-tested, and uploaded as a workflow artifact.',
-            'Push changes to `develop` (to open a bumped release PR) or bump `version` in `Cargo.toml` before merging to `main` to publish a new GitHub Release.'
-          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8NoBOM
+          tag="${{ needs.prepare.outputs.tag }}"
+          echo "Release ${tag} already exists. Multi-platform binaries and manifests were built and uploaded as workflow artifacts."
+          {
+            echo "## Build Succeeded (Release ${tag} Already Published)"
+            echo ""
+            echo "All platform release binaries, Debian packages, checksums, and package manager manifests were built, verified, and uploaded as workflow artifacts."
+            echo "Push changes to \`develop\` (to open a bumped release PR) or bump \`version\` in \`Cargo.toml\` before merging to \`main\` to publish a new GitHub Release."
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -254,7 +254,7 @@ def cmd_notes(args: argparse.Namespace) -> int:
             "",
             "### What happens when merged",
             "",
-            f"Merging this pull request into `main` triggers **Release**, which builds `vigil.exe` (`v{version}`), runs the Windows release smoke test, computes `SHA256SUMS.txt`, tags `v{version}`, and publishes the GitHub Release.",
+            f"Merging this pull request into `main` triggers **Release**, which builds and smoke-tests `vigil.exe` (Windows x64), Linux (`x86_64` / `aarch64`) `.tar.gz` archives and `.deb` packages, and macOS (`arm64` / `x86_64`) `.tar.gz` archives for `v{version}`, computes unified `SHA256SUMS.txt`, renders Scoop, Homebrew, and WinGet manifests, tags `v{version}`, and publishes the GitHub Release.",
             "",
         ]
     )

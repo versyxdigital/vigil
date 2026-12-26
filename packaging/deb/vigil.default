@@ -1,0 +1,5 @@
+# Optional CLI flags passed to /usr/bin/vigil by vigil.service.
+# Leave empty to use /var/lib/vigil/.vigil/settings.json (defaults to localhost:4500).
+# Note: --address and --port override settings.json until changed.
+# Example: VIGIL_ARGS="--address 0.0.0.0 --port 4700"
+VIGIL_ARGS=""

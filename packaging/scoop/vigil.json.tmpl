@@ -1,0 +1,32 @@
+{
+    "$schema": "https://raw.githubusercontent.com/ScoopInstaller/Scoop/master/schema.json",
+    "version": "{{VERSION}}",
+    "description": "Lightweight system monitor with native tray, compact HUD, web dashboard, and Prometheus exporter.",
+    "homepage": "https://github.com/versyxdigital/vigil",
+    "license": "MIT",
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/versyxdigital/vigil/releases/download/v{{VERSION}}/vigil.exe",
+            "hash": "{{SHA256_WINDOWS_X64}}"
+        }
+    },
+    "bin": "vigil.exe",
+    "shortcuts": [
+        [
+            "vigil.exe",
+            "Vigil"
+        ]
+    ],
+    "checkver": "github",
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/versyxdigital/vigil/releases/download/v$version/vigil.exe",
+                "hash": {
+                    "url": "$baseurl/SHA256SUMS.txt",
+                    "regex": "(?m)^$sha256\\s+\\*?$basename\\s*$"
+                }
+            }
+        }
+    }
+}

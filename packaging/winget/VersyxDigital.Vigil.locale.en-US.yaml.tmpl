@@ -1,0 +1,34 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.9.0.schema.json
+
+PackageIdentifier: VersyxDigital.Vigil
+PackageVersion: {{VERSION}}
+PackageLocale: en-US
+Publisher: Versyx Digital
+PublisherUrl: https://versyx.digital
+PublisherSupportUrl: https://github.com/versyxdigital/vigil/issues
+Author: Chris Rowles
+PackageName: Vigil
+PackageUrl: https://github.com/versyxdigital/vigil
+License: MIT
+LicenseUrl: https://github.com/versyxdigital/vigil/blob/main/LICENSE
+Copyright: Copyright (c) 2022-2026 Chris Rowles
+ShortDescription: Lightweight system monitor with native tray, compact HUD, web dashboard, and Prometheus exporter.
+Description: >-
+  Vigil is a lightweight system monitor written in Rust. On Windows it lives in
+  the system tray, draws a compact monitor and 36 px HUD strip plus Settings
+  with Slint (software-rendered, no browser), opens a full Vue dashboard in
+  WebView2, and serves an HTTP, WebSocket, and Prometheus API for remote
+  monitoring.
+Moniker: vigil
+Tags:
+  - dashboard
+  - hud
+  - metrics
+  - monitoring
+  - prometheus
+  - system-monitor
+  - telemetry
+  - tray
+ReleaseNotesUrl: https://github.com/versyxdigital/vigil/releases/tag/v{{VERSION}}
+ManifestType: defaultLocale
+ManifestVersion: 1.9.0

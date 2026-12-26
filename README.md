@@ -9,6 +9,7 @@ very little from the machine while doing it.
 ## Contents
 
 - [Quick start](#quick-start)
+- [Installing](#installing) - [Windows](#windows-install) · [macOS](#macos-install) · [Linux](#linux-install) · [Verifying checksums](#verifying-checksums)
 - [What you get](#what-you-get)
 - [Building](#building) - [Linux](#linux) · [Windows](#windows) · [macOS](#macos) · [Static and cross-compiled builds](#static-and-cross-compiled-builds)
 - [Running](#running) - [The system tray on Windows](#the-system-tray-on-windows) · [The Vigil window](#the-vigil-window)
@@ -23,6 +24,10 @@ very little from the machine while doing it.
 
 ## Quick start
 
+Download a prebuilt binary or package from
+[GitHub Releases](https://github.com/versyxdigital/vigil/releases/latest) (see
+[Installing](#installing) below), or build from source:
+
 ```sh
 git clone https://github.com/versyxdigital/vigil
 cd vigil && cargo run --release
@@ -31,8 +36,125 @@ cd vigil && cargo run --release
 Then open <http://localhost:4500> for the dashboard, or
 <http://localhost:4500/system> for the raw JSON. On Windows, Vigil moves
 to the system tray (see [The system tray on Windows](#the-system-tray-on-windows)).
-Building needs Rust and Node.js; platform-specific setup is under
+Building from source needs Rust and Node.js; platform-specific setup is under
 [Building](#building).
+
+## Installing
+
+Prebuilt binaries, Debian/Ubuntu packages, package manager manifests, and a
+unified `SHA256SUMS.txt` are published on every
+[GitHub Release](https://github.com/versyxdigital/vigil/releases/latest).
+Packaging templates live under [packaging/](packaging/README.md).
+
+<a id="windows-install"></a>
+### Windows (10 / 11 x64)
+
+- **Direct download (recommended):** Download **`vigil.exe`** from the
+  [latest release](https://github.com/versyxdigital/vigil/releases/latest) and
+  run it. No installer or Visual C++ Redistributable is required — Vigil starts
+  in the system tray and its built-in updater checks future releases, verifies
+  the Windows PE header and `SHA256SUMS.txt` digest, and upgrades in place.
+- **Scoop:** Install directly from the published Scoop manifest (which tracks
+  future GitHub Releases via `checkver` and `autoupdate`):
+  ```powershell
+  scoop install https://github.com/versyxdigital/vigil/releases/latest/download/vigil.json
+
+  # Upgrade later:
+  scoop update vigil
+  ```
+- **WinGet:** Every release bundles ready-to-submit schema `1.9.0` manifests
+  (`VersyxDigital.Vigil`) in `vigil-v<version>-winget.zip`. Once published in
+  `microsoft/winget-pkgs`, install and upgrade with:
+  ```powershell
+  winget install VersyxDigital.Vigil
+  winget upgrade VersyxDigital.Vigil
+  ```
+  To install directly from the release bundle locally before or outside
+  `winget-pkgs`, extract `vigil-v<version>-winget.zip` and run (from an
+  elevated terminal for the one-time setting):
+  ```powershell
+  winget settings --enable LocalManifestFiles
+  winget install --manifest ".\manifests\v\VersyxDigital\Vigil\<version>"
+  ```
+
+<a id="macos-install"></a>
+### macOS (Apple Silicon & Intel)
+
+- **Homebrew:** Download `vigil.rb` from the
+  [latest release](https://github.com/versyxdigital/vigil/releases/latest) and
+  install it from a Homebrew tap (modern Homebrew requires formulae to live in
+  a tap):
+  ```sh
+  curl -fsSLO https://github.com/versyxdigital/vigil/releases/latest/download/vigil.rb
+  brew tap-new "$USER/local"
+  cp vigil.rb "$(brew --repo "$USER/local")/Formula/vigil.rb"
+  brew install "$USER/local/vigil"
+
+  # Optional: run Vigil in the background via launchd:
+  brew services start vigil
+
+  # Upgrade to a newer release:
+  curl -fsSLO https://github.com/versyxdigital/vigil/releases/latest/download/vigil.rb
+  cp vigil.rb "$(brew --repo "$USER/local")/Formula/vigil.rb"
+  brew upgrade "$USER/local/vigil"
+  brew services restart vigil
+  ```
+- **Prebuilt `.tar.gz` archives:** Download `vigil-v<version>-macos-arm64.tar.gz`
+  (Apple Silicon) or `vigil-v<version>-macos-x86_64.tar.gz` (Intel):
+  ```sh
+  tar -xzf vigil-v<version>-macos-arm64.tar.gz
+  sudo install -m 755 vigil-v<version>-macos-arm64/vigil /usr/local/bin/vigil
+  ```
+
+<a id="linux-install"></a>
+### Linux (`x86_64` & `aarch64`)
+
+- **Debian / Ubuntu (`.deb`):** Download `vigil_<version>_amd64.deb` or
+  `vigil_<version>_arm64.deb`. The package installs `/usr/bin/vigil`, adapts
+  [systemd/vigil.service](systemd/vigil.service) to
+  `/usr/lib/systemd/system/vigil.service` (`User=vigil`, `Group=vigil`,
+  `Type=notify`, `WatchdogSec=30s`, `/etc/default/vigil`), and creates the
+  `vigil` system user with home `/var/lib/vigil`. It defaults safely to
+  `localhost:4500`; edit `/var/lib/vigil/.vigil/settings.json` or
+  `/etc/default/vigil` (for example `VIGIL_ARGS="--address 0.0.0.0 --port 4500"`)
+  and consider setting `api_token` before exposing Vigil on a LAN:
+  ```sh
+  sudo apt install ./vigil_<version>_amd64.deb   # or vigil_<version>_arm64.deb
+  sudo systemctl enable --now vigil
+  journalctl -u vigil -f
+
+  # Upgrade (preserves /etc/default/vigil and restarts vigil.service if active):
+  sudo apt install ./vigil_<new-version>_amd64.deb
+  ```
+- **Prebuilt `.tar.gz` archives:** Download `vigil-v<version>-linux-x86_64.tar.gz`
+  or `vigil-v<version>-linux-aarch64.tar.gz` (each archive bundles `vigil`,
+  `README.md`, `LICENSE`, and `systemd/vigil.service`, dynamically linked
+  against glibc so NVIDIA `libnvidia-ml.so.1` telemetry works out of the box):
+  ```sh
+  tar -xzf vigil-v<version>-linux-x86_64.tar.gz
+  sudo install -m 755 vigil-v<version>-linux-x86_64/vigil /usr/local/bin/vigil
+  ```
+- **Homebrew on Linux:** The published `vigil.rb` formula also includes Linux
+  `x86_64` and `aarch64` blocks and installs identically to the macOS Homebrew
+  instructions above.
+
+### Verifying checksums
+
+Download `SHA256SUMS.txt` alongside your release file and verify its digest:
+
+```sh
+# Linux
+sha256sum --ignore-missing -c SHA256SUMS.txt
+
+# macOS
+shasum -a 256 --ignore-missing -c SHA256SUMS.txt
+```
+
+```powershell
+# Windows (PowerShell)
+(Get-FileHash .\vigil.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+Select-String -Path .\SHA256SUMS.txt -Pattern 'vigil\.exe$'
+```
 
 ## What you get
 
@@ -544,8 +666,12 @@ again. The systemd unit and the launchd agent below both do.
 
 ### Linux (systemd)
 
-A unit file is included at
-[systemd/vigil.service](systemd/vigil.service).
+If you installed the `.deb` package (see [Installing](#linux-install)),
+`/usr/lib/systemd/system/vigil.service` and the `vigil` system user are already
+configured — simply run `sudo systemctl enable --now vigil`.
+
+For manual or source builds, a unit file is included at
+[systemd/vigil.service](systemd/vigil.service):
 
 ```sh
 sudo install -m 755 target/release/vigil /usr/local/bin/
@@ -1286,10 +1412,12 @@ cd web && VIGIL_CONTROL_PORT=4501 VIGIL_CONTROL_TOKEN=dev npm run dev   # :8888/
 ```
 
 CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs on `main`,
-`develop` and pull requests: it runs the dashboard's checks and, on Linux,
-Windows and macOS, `cargo fmt --check`, clippy, the tests and a release
-build, then smoke-tests that binary; what it checks is in
-[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#tests).
+`develop` and pull requests: it runs the dashboard's checks (including
+Playwright E2E) and, on Linux, Windows and macOS, `cargo fmt --check`, clippy,
+the Rust and packaging Python tests, a release build, and a live binary smoke
+test via [.github/scripts/smoke_test.py](.github/scripts/smoke_test.py) (plus
+Linux `.deb` install/purge and Homebrew formula syntax verification); what it
+checks is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#tests).
 
 Releases are automated through two companion workflows:
 
@@ -1300,10 +1428,16 @@ Releases are automated through two companion workflows:
   updates the manifests, lockfiles and version references on the
   `release/next` branch, and opens or updates a pull request into `main`.
 - **[Release](.github/workflows/release.yml)** runs when changes reach `main`
-  (and via `workflow_dispatch`), compiles `vigil.exe` on `windows-latest`,
-  smoke-tests the live endpoints, writes `SHA256SUMS.txt`, tags `v<version>`,
-  and publishes the GitHub Release (skipping publication if that tag already
-  exists).
+  (and via `workflow_dispatch`): it builds the embedded Vue dashboard once,
+  compiles and smoke-tests native release binaries in parallel across Windows
+  x64 (`vigil.exe`), Linux `x86_64` and `aarch64` (`.tar.gz` archives and
+  `xz`-compressed `.deb` packages verified live with `dpkg -i` / `dpkg --purge`),
+  and macOS `arm64` and `x86_64` (`.tar.gz` archives), writes a unified
+  `SHA256SUMS.txt` verified via `sha256sum -c`, renders Scoop (`vigil.json`),
+  Homebrew (`vigil.rb`, syntax-checked via `ruby -c`), and WinGet
+  (`vigil-v<version>-winget.zip`) manifests from [packaging/](packaging/README.md),
+  tags `v<version>`, and atomically publishes the GitHub Release (skipping
+  publication if that tag already exists).
 
 Platform-specific code is picked with `#[cfg(...)]`; which modules build
 where is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#platform-support),

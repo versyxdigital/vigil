@@ -1,0 +1,14 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.9.0.schema.json
+
+PackageIdentifier: VersyxDigital.Vigil
+PackageVersion: {{VERSION}}
+InstallerType: portable
+Commands:
+  - vigil
+ReleaseDate: {{RELEASE_DATE}}
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/versyxdigital/vigil/releases/download/v{{VERSION}}/vigil.exe
+    InstallerSha256: {{SHA256_WINDOWS_X64_UPPER}}
+ManifestType: installer
+ManifestVersion: 1.9.0

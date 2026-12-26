@@ -14,13 +14,17 @@ Reference details for the `vigil-verify-release` skill.
    - `cargo fmt --check`
    - `cargo clippy --all-targets -- -D warnings`
    - `cargo test`
+   - Packaging script tests: `python3`/`python` `-B -m unittest discover -s .github/scripts -p "test_*.py" -v`
    - `cargo build --release`
-   - **Smoke test**: launches `target/release/vigil --foreground --port 4599` and asserts:
-     - `GET /system` contains `cpu`, `gpu`, `mem`, `disk`, `disks`, `disk_io`, `network`, `user`, `platform`, `processes`, `processes_metric`, `processes_by_cpu`, `mem.total > 0`, `cpu.name`, `mem.type`/`manufacturer`, `disk.total > 0`, non-empty `disks`, non-empty `processes`, non-empty `platform.distro`.
-     - `GET /network` returns non-empty `interfaces`.
+   - **Smoke test**: invokes `.github/scripts/smoke_test.py --binary <bin> --port 4599 --expected-version <ver>` (which launches `vigil --foreground --address 127.0.0.1 --port 4599`) and asserts:
+     - `vigil --version` matches `vigil <version>`.
+     - `GET /healthz` returns HTTP 200 with `{"status":"ok"}`.
+     - `GET /system` contains `cpu`, `gpu`, `mem`, `disk`, `disks`, `disk_io`, `network`, `user`, `platform`, `processes`, `processes_metric`, `processes_by_cpu`, `usage_thresholds`, `temp_thresholds`, `mem.total > 0`, `cpu.name`, `mem.type`/`manufacturer`, `disk.total > 0`, non-empty `disks`, non-empty `processes`, non-empty `platform.distro`.
+     - `GET /network` returns non-empty `interfaces`, `GET /history?points=10` returns `points`, `GET /events` returns `events`, and `GET /metrics` contains `vigil_cpu_usage_percent`.
      - `POST /worker` returns `id` and `url` starting with `ws://`.
      - `GET /` contains `<div id="app">` and its `/assets/index-*.js` asset returns HTTP 200.
      - `GET /control/status` on the public listener returns **404**.
+   - **Linux `.deb` & manifest check (`ubuntu-latest`)**: builds a `.tar.gz` archive and `xz`-compressed `.deb` with dynamic `libc6 (>= ...)` detection, runs live `sudo dpkg -i` / `/usr/bin/vigil --version` / `id vigil` / systemd unit checks / `sudo dpkg --purge vigil`, verifies `SHA256SUMS.txt` via `sha256sum -c`, and syntax-checks rendered `vigil.rb` with `ruby -c`.
 
 ## 2. Documentation Ownership Map
 
@@ -32,7 +36,7 @@ Update the corresponding docs in the same commit as code changes:
 | `src/main.rs`, `src/supervisor.rs`, `src/server/*`, `src/config.rs`, `src/log.rs`, `src/alerts.rs`, `src/updater.rs`, `src/diagnostics.rs`, `src/systemd.rs` | `docs/ARCHITECTURE.md`, `docs/how-it-flows.md`, `docs/runtime-semantics.md`, `README.md` (Configuration, HTTP/WS API) |
 | `src/tray.rs`, `src/desktop.rs`, `src/frame.rs`, `src/window.rs`, `src/native/*`, `src/compact/*`, `src/settings/*`, `ui/*` | `docs/ARCHITECTURE.md` (Window / Compact / Settings sections), `docs/how-it-flows.md`, `docs/runtime-semantics.md`, `README.md` (System tray / Vigil window), `web/BRANDING.md` |
 | `web/src/*`, `web/e2e/*`, `web/vite.config.ts` | `docs/the-dashboard.md`, `web/README.md`, `web/BRANDING.md` |
-| `build.rs`, `Cargo.toml`, `.github/workflows/*.yml`, `.github/scripts/*`, `systemd/*` | `README.md` (Building / Development / Running), `docs/ARCHITECTURE.md` |
+| `build.rs`, `Cargo.toml`, `LICENSE`, `.github/workflows/*.yml`, `.github/scripts/*`, `packaging/*`, `systemd/*` | `README.md` (Installing / Building / Development / Running), `docs/ARCHITECTURE.md`, `packaging/README.md` |
 | Roadmap milestones & core invariants | `ROADMAP.md` (item checkboxes & release versions) and matching `.agents/skills/vigil-*/SKILL.md` if an invariant or trap changed |
 
 ## 3. Release Version & Asset Alignment

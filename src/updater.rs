@@ -3072,4 +3072,172 @@ mod tests {
             "328e1dd0…8f1ec0"
         );
     }
+
+    #[tokio::test]
+    async fn multi_platform_release_assets_and_unified_checksums_select_windows_exe() {
+        let fake_exe = {
+            let mut b = b"MZ".to_vec();
+            b.extend(vec![0x5Au8; 16 * 1024]);
+            b
+        };
+        let win_hash = bytes_to_hex(Sha256::digest(&fake_exe).as_slice());
+        let linux_x64_hash = "1".repeat(64);
+        let linux_arm64_hash = "2".repeat(64);
+        let macos_arm64_hash = "3".repeat(64);
+        let macos_x64_hash = "4".repeat(64);
+        let deb_amd64_hash = "5".repeat(64);
+        let deb_arm64_hash = "6".repeat(64);
+
+        // Matches the sorted, UTF-8 (no BOM), LF layout produced by
+        // ``.github/scripts/package_release.py checksums``.
+        let unified_checksums = [
+            format!("{linux_arm64_hash}  vigil-v9.9.9-linux-aarch64.tar.gz"),
+            format!("{linux_x64_hash}  vigil-v9.9.9-linux-x86_64.tar.gz"),
+            format!("{macos_arm64_hash}  vigil-v9.9.9-macos-arm64.tar.gz"),
+            format!("{macos_x64_hash}  vigil-v9.9.9-macos-x86_64.tar.gz"),
+            format!("{win_hash}  vigil.exe"),
+            format!("{deb_amd64_hash}  vigil_9.9.9_amd64.deb"),
+            format!("{deb_arm64_hash}  vigil_9.9.9_arm64.deb"),
+        ]
+        .join("\n")
+            + "\n";
+
+        assert_eq!(
+            parse_sha256sums(&unified_checksums, ASSET_NAME),
+            Some(win_hash.clone())
+        );
+
+        #[derive(Clone)]
+        struct MultiMock {
+            base_url: String,
+            exe: Vec<u8>,
+            checksums: String,
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+
+        let state = MultiMock {
+            base_url: base_url.clone(),
+            exe: fake_exe.clone(),
+            checksums: unified_checksums,
+        };
+
+        let app = Router::new()
+            .route(
+                "/latest",
+                get(|State(m): State<MultiMock>| async move {
+                    let body = serde_json::json!({
+                        "tag_name": "v9.9.9",
+                        "name": "Vigil v9.9.9",
+                        "body": "Multi-platform release",
+                        "html_url": format!("{}/releases/v9.9.9", m.base_url),
+                        "published_at": "2026-12-26T00:00:00Z",
+                        "draft": false,
+                        "prerelease": false,
+                        "assets": [
+                            {
+                                "name": "vigil-v9.9.9-linux-x86_64.tar.gz",
+                                "size": 9000,
+                                "browser_download_url": format!("{}/download/linux-x64.tar.gz", m.base_url),
+                            },
+                            {
+                                "name": "vigil-v9.9.9-linux-aarch64.tar.gz",
+                                "size": 9000,
+                                "browser_download_url": format!("{}/download/linux-arm64.tar.gz", m.base_url),
+                            },
+                            {
+                                "name": "vigil-v9.9.9-macos-arm64.tar.gz",
+                                "size": 9000,
+                                "browser_download_url": format!("{}/download/macos-arm64.tar.gz", m.base_url),
+                            },
+                            {
+                                "name": "vigil-v9.9.9-macos-x86_64.tar.gz",
+                                "size": 9000,
+                                "browser_download_url": format!("{}/download/macos-x64.tar.gz", m.base_url),
+                            },
+                            {
+                                "name": "vigil_9.9.9_amd64.deb",
+                                "size": 9000,
+                                "browser_download_url": format!("{}/download/vigil_amd64.deb", m.base_url),
+                            },
+                            {
+                                "name": "vigil_9.9.9_arm64.deb",
+                                "size": 9000,
+                                "browser_download_url": format!("{}/download/vigil_arm64.deb", m.base_url),
+                            },
+                            {
+                                "name": "vigil.json",
+                                "size": 512,
+                                "browser_download_url": format!("{}/download/vigil.json", m.base_url),
+                            },
+                            {
+                                "name": "vigil.rb",
+                                "size": 1024,
+                                "browser_download_url": format!("{}/download/vigil.rb", m.base_url),
+                            },
+                            {
+                                "name": "vigil-v9.9.9-winget.zip",
+                                "size": 2048,
+                                "browser_download_url": format!("{}/download/winget.zip", m.base_url),
+                            },
+                            {
+                                "name": "vigil.exe",
+                                "size": m.exe.len(),
+                                "browser_download_url": format!("{}/download/vigil.exe", m.base_url),
+                            },
+                            {
+                                "name": "SHA256SUMS.txt",
+                                "size": m.checksums.len(),
+                                "browser_download_url": format!("{}/download/SHA256SUMS.txt", m.base_url),
+                            }
+                        ]
+                    })
+                    .to_string();
+                    (StatusCode::OK, body).into_response()
+                }),
+            )
+            .route(
+                "/download/vigil.exe",
+                get(|State(m): State<MultiMock>| async move { (StatusCode::OK, m.exe) }),
+            )
+            .route(
+                "/download/SHA256SUMS.txt",
+                get(|State(m): State<MultiMock>| async move { (StatusCode::OK, m.checksums) }),
+            )
+            .with_state(state);
+
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let check = check_for_update_with_endpoint(
+            &format!("{base_url}/latest"),
+            true,
+            "1.12.0",
+            None,
+            None,
+        )
+        .await
+        .expect("multi-platform release check should succeed");
+
+        let UpdateCheckOutcome::UpdateAvailable(info) = check.outcome else {
+            panic!("expected UpdateAvailable");
+        };
+        assert_eq!(info.asset_name, "vigil.exe");
+        assert_eq!(info.version, "9.9.9");
+
+        let data_dir =
+            std::env::temp_dir().join(format!("vigil-multi-asset-test-{}", random_hex_suffix()));
+        let staged = download_and_verify_update_to_dir(&info, &data_dir, true, |_| {})
+            .await
+            .expect("multi-platform SHA256SUMS.txt verification should succeed");
+        assert_eq!(staged.sha256_hex, win_hash);
+        assert_eq!(staged.size_bytes, fake_exe.len() as u64);
+        assert!(verify_staged_update(&staged).is_ok());
+
+        server.abort();
+        let _ = fs::remove_dir_all(&data_dir);
+    }
 }

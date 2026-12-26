@@ -83,4 +83,5 @@ Check every modified file and matching doc against Vigil's rules:
    fingerprinted `/assets/index-*.js`, and `/control/status` (`404`) responses.
 4. Inspect `git status` and `git diff --stat` before committing; use the
    `vigil-release-workflow` skill to push `develop`, review/merge the
-   `release/next` PR into `main`, and watch the Windows GitHub Release build.
+   `release/next` PR into `main`, and watch the multi-platform GitHub Release
+   build.

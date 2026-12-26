@@ -87,81 +87,28 @@ try {
             Invoke-Step "rust: cargo test" { cargo test }
         }
 
+        $py = Get-Command python -ErrorAction SilentlyContinue
+        if (-not $py) { $py = Get-Command python3 -ErrorAction SilentlyContinue }
+        if ($py -and (Test-Path (Join-Path $repoRoot ".github\scripts\test_package_release.py"))) {
+            Invoke-Step "packaging: python unittest" {
+                & $py.Source -B -m unittest discover -s .github/scripts -p "test_*.py" -v
+            }
+        }
+
         if ($Smoke) {
             Invoke-Step "rust: cargo build --release" { cargo build --release }
 
-            Write-Host "`n==> release smoke test (port 4599)" -ForegroundColor Cyan
             $bin = Join-Path $repoRoot "target\release\vigil.exe"
             if (-not (Test-Path $bin)) {
                 $bin = Join-Path $repoRoot "target\release\vigil"
             }
-            $proc = Start-Process -FilePath $bin -ArgumentList "--foreground", "--port", "4599" -PassThru -NoNewWindow
-            try {
-                $ready = $false
-                for ($i = 0; $i -lt 30; $i++) {
-                    try {
-                        $null = Invoke-WebRequest -Uri "http://127.0.0.1:4599/system" -UseBasicParsing -TimeoutSec 2
-                        $ready = $true
-                        break
-                    }
-                    catch {
-                        Start-Sleep -Seconds 1
-                    }
+            if ($py -and (Test-Path (Join-Path $repoRoot ".github\scripts\smoke_test.py"))) {
+                Invoke-Step "release smoke test (port 4599 via smoke_test.py)" {
+                    & $py.Source -B .github/scripts/smoke_test.py --binary $bin --port 4599
                 }
-                if (-not $ready) {
-                    throw "Vigil did not become ready on port 4599 within 30s (is another Vigil copy running?)."
-                }
-                Start-Sleep -Seconds 2
-
-                $sys = Invoke-RestMethod -Uri "http://127.0.0.1:4599/system"
-                foreach ($k in @("cpu", "gpu", "mem", "disk", "disks", "disk_io", "network", "user", "platform", "processes", "processes_metric", "processes_by_cpu", "usage_thresholds")) {
-                    if (-not ($sys.PSObject.Properties.Name -contains $k)) {
-                        throw "/system missing key '$k'"
-                    }
-                }
-                if ($sys.mem.total -le 0) { throw "/system mem.total <= 0" }
-                if ($sys.disk.total -le 0) { throw "/system disk.total <= 0" }
-                if ($sys.disks.Count -eq 0) { throw "/system disks is empty" }
-                if ($sys.processes.Count -eq 0) { throw "/system processes is empty" }
-
-                $net = Invoke-RestMethod -Uri "http://127.0.0.1:4599/network"
-                if ($net.interfaces.Count -eq 0) { throw "/network interfaces is empty" }
-
-                $worker = Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:4599/worker"
-                if (-not $worker.id -or -not ($worker.url -like "ws://*")) {
-                    throw "/worker returned invalid payload"
-                }
-
-                $html = (Invoke-WebRequest -Uri "http://127.0.0.1:4599/" -UseBasicParsing).Content
-                if ($html -notmatch '<div id="app">') { throw "/ missing #app mount" }
-                if ($html -match '(/assets/index-[^"]+\.js)') {
-                    $assetResp = Invoke-WebRequest -Uri ("http://127.0.0.1:4599" + $Matches[1]) -UseBasicParsing
-                    if ($assetResp.StatusCode -ne 200) { throw "Dashboard JS asset returned $($assetResp.StatusCode)" }
-                }
-                else {
-                    throw "Could not find fingerprinted index-*.js asset in /"
-                }
-
-                $controlCode = 0
-                try {
-                    $r = Invoke-WebRequest -Uri "http://127.0.0.1:4599/control/status" -UseBasicParsing
-                    $controlCode = $r.StatusCode
-                }
-                catch {
-                    if ($_.Exception.Response) {
-                        $controlCode = [int]$_.Exception.Response.StatusCode
-                    }
-                }
-                if ($controlCode -ne 404) {
-                    throw "/control/status on public listener returned $controlCode (expected 404)"
-                }
-
-                Write-Host "Smoke test passed!" -ForegroundColor Green
             }
-            finally {
-                if (-not $proc.HasExited) {
-                    Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
-                }
+            else {
+                throw "Python is required to run .github/scripts/smoke_test.py for -Smoke."
             }
         }
     }

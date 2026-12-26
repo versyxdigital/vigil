@@ -215,9 +215,19 @@ build.rs                 compiles ui/vigil.slint; runs npm ci / vite build (Node
                          icon and version details
 Cargo.toml               dependencies per platform, the window-on-mingw feature, the
                          release profile (opt-level 3, thin LTO, strip, panic = "abort")
+LICENSE                  MIT licence shipped in release archives and Debian copyright files
 .cargo/config.toml       static C runtime for the Windows MSVC targets
-.github/workflows/ci.yml dashboard checks; fmt, clippy, test and a release build on
-                         Linux, Windows and macOS; a smoke test of that binary
+.github/workflows/       ci.yml (dashboard + Playwright E2E, Rust fmt/clippy/test/release,
+                         packaging tests, live smoke_test.py, Linux .deb & manifest checks),
+                         release-pr.yml (develop -> release/next version bump PR), and
+                         release.yml (multi-platform Windows/Linux/macOS release binaries,
+                         .deb packages, unified SHA256SUMS.txt, Scoop/Homebrew/WinGet manifests)
+.github/scripts/         bump_version.py (SemVer planner/applier), package_release.py
+                         (reproducible archives, .deb builder, unified checksums, manifest
+                         renderer), smoke_test.py (cross-platform release smoke test), and
+                         test_package_release.py (unittest suite)
+packaging/               reproducible templates for WinGet (schema 1.9.0), Scoop, Homebrew,
+                         and Debian/Ubuntu .deb packages (bundling systemd/vigil.service)
 systemd/                 vigil.service, a unit for running it headless on Linux
 docs/                    these documents
 ```
@@ -1539,22 +1549,31 @@ The dashboard's own build-time `VITE_*` values (build.rs sets
 
 `cargo test` runs what the platform compiles; CI
 ([ci.yml](../.github/workflows/ci.yml)) runs it on `main`, `develop` and
-pull requests across Linux, Windows and macOS, with `cargo fmt --check` and
-clippy (warnings are errors), then starts the release binary with
-`--foreground --port 4599` and checks that `/system`, `/network`,
-`POST /worker`, the page and one asset answer and that `/control/status` is
-404. Release preparation ([release-pr.yml](../.github/workflows/release-pr.yml),
-driven by [bump_version.py](../.github/scripts/bump_version.py)) bumps the
-version on `release/next` and opens or updates a PR from `develop` into
-`main`; merging into `main` triggers [release.yml](../.github/workflows/release.yml),
-which compiles `vigil.exe` on Windows, smoke-tests `/system`, `/network`,
-`/history`, `/events`, `/metrics`, `POST /worker`, the embedded dashboard and
-the `/control/status` 404 boundary, packages `vigil.exe` with
-`SHA256SUMS.txt`, and publishes the GitHub Release. The dashboard's tests are
-in [the-dashboard.md](./the-dashboard.md): CI runs its Vitest unit tests
-and its Playwright smoke test (`npm run test:e2e`, in `web/e2e`, headless
-Chromium with cached browser binaries), which answers every API call in
-the browser and so needs no collector.
+pull requests across Linux, Windows and macOS, alongside `cargo fmt --check`,
+clippy (warnings are errors), the Python packaging test suite
+([test_package_release.py](../.github/scripts/test_package_release.py)), and a
+release build smoke-tested via [smoke_test.py](../.github/scripts/smoke_test.py)
+(`--version`, `/healthz`, `/system`, `/network`, `/history`, `/events`,
+`/metrics`, `POST /worker`, the embedded dashboard, one fingerprinted asset,
+and the `/control/status` 404 boundary), plus Linux `.tar.gz`/`.deb`
+packaging (`dpkg -i` / `dpkg --purge`), `SHA256SUMS.txt` verification, and
+Homebrew formula `ruby -c` validation. Release preparation
+([release-pr.yml](../.github/workflows/release-pr.yml), driven by
+[bump_version.py](../.github/scripts/bump_version.py)) bumps the version on
+`release/next` and opens or updates a PR from `develop` into `main`; merging
+into `main` triggers [release.yml](../.github/workflows/release.yml), which
+builds `web/dist` once in `prepare`, compiles and smoke-tests native release
+binaries in parallel across Windows x64 (`vigil.exe`), Linux `x86_64` and
+`aarch64` (`.tar.gz` archives and `xz`-compressed `.deb` packages verified
+live with `dpkg -i` / `dpkg --purge`), and macOS `arm64` and `x86_64`
+(`.tar.gz` archives), generates and verifies a unified `SHA256SUMS.txt` plus
+Scoop (`vigil.json`), Homebrew (`vigil.rb`, syntax-checked via `ruby -c`), and
+WinGet (`vigil-v<version>-winget.zip`) manifests in `publish`, and atomically
+publishes the GitHub Release. The dashboard's tests are in
+[the-dashboard.md](./the-dashboard.md): CI runs its Vitest unit tests and its
+Playwright smoke test (`npm run test:e2e`, in `web/e2e`, headless Chromium
+with cached browser binaries), which answers every API call in the browser and
+so needs no collector.
 
 | Where | Runs on | Covers |
 |---|---|---|
@@ -1566,7 +1585,8 @@ the browser and so needs no collector.
 | `supervisor.rs` | every platform | binds real `127.0.0.1` ports: stop and start, moving ports, a taken port leaving the server as it was, a live cap change, a CLI port holding until one is chosen, `run` answering commands; a server that stops by itself ending a run nothing else can end, and not one that stays up; in a searching copy, choosing the configured port or the one in use, and a new address keeping the port found; the same address by another name. It never starts the sampler |
 | `alerts.rs` | every platform | sustained breach timing, recovery hysteresis, cooldowns, maintenance mute/snooze and wake-from-sleep grace, per-rule enable/disable gating and live incident/baseline clearing across all 15 rules, `AlertRules::any_probe_enabled()` background probe gating, swap/battery/PSI/network-error-burst/slow-probe/fast-fill-disk rules, top-3 process capture, webhook payload formatting (`generic`, `ntfy`, `discord`, `slack`), optional redacted `Authorization` header delivery (`dispatch` & `send_test`) and `TestAlertRequest` `Debug` redaction, probe outage & HTTPS TLS expiry rules (including keeping active TLS alerts open while an expired-cert HTTPS probe is down) |
 | `diagnostics.rs` | every platform | privacy-safe Markdown snapshot rendering (token, webhook URL and authorisation header redaction, disk filtering/deduplication, failed HTTP status formatting, CPU process fallback) |
-| `updater.rs` | every platform | SemVer 2.0.0 parsing and ordering, pinned HTTPS and redirect downgrade allowlist, `SHA256SUMS.txt` parsing (BOM/CRLF/GNU `*`/conflicting-entry rejection), install eligibility detection, verified `.new`/`.old` swap and automatic rollback, `.old`/staging cleanup, and end-to-end mock loopback HTTP checks (ETag `304`, rate limits, streaming download, PE + SHA-256 verification and mismatch rejection) |
+| `updater.rs` | every platform | SemVer 2.0.0 parsing and ordering, pinned HTTPS and redirect downgrade allowlist, `SHA256SUMS.txt` parsing (BOM/CRLF/GNU `*`/conflicting-entry rejection), multi-platform release asset selection (`vigil.exe` + unified `SHA256SUMS.txt` amidst Linux/macOS/package assets), install eligibility detection, verified `.new`/`.old` swap and automatic rollback, `.old`/staging cleanup, and end-to-end mock loopback HTTP checks (ETag `304`, rate limits, streaming download, PE + SHA-256 verification and mismatch rejection) |
+| `.github/scripts/test_package_release.py` | every platform (Python `unittest`) | reproducible `.tar.gz` archives, Debian `.deb` staging (`systemd/vigil.service` adaptation, DEP-5 copyright, modes/mtimes, dynamic `readelf -V` `libc6 (>= ...)` detection, `dpkg-deb -Zxz` invocation), strict `SHA256SUMS.txt` parsing/generation, Scoop/Homebrew/WinGet manifest rendering & determinism, release-notes generation, and `smoke_test.py` payload/version validators |
 | `server/mod.rs` (`bind_tests` & router tests), `server/auth.rs`, `server/control.rs`, `server/http.rs`, `server/metrics_export.rs`, `server/probes.rs`, `server/worker.rs`, `server/ws.rs` | every platform | `resolve_addr`, `browsable`, the port search, route-layered public auth, unauthenticated `GET /healthz` (200 ok / 503 stale, no dormant demand wake), and `DELETE /auth` cookie clearing; constant-time token matching, multiple `Cookie` headers, conditional `Secure` attribute, `Cache-Control: no-store`; `If-None-Match` / `ETag` `304` handling on `/system`, `/network` and static assets; the `Host` and `Origin` allow-lists, `control::guard` exercised end-to-end as axum middleware (disallowed/missing `Host`, `/control/session` cookie exchange, Bearer & cookie auth, CSRF `Origin` enforcement), `/control/alerts/snooze`, and `/control/update/*` preference/refusal paths; single-use worker ID generation, claiming and automatic expiry; WebSocket `Slot` reservation/demand accounting, `400`/`403`/`503` (worker ID preservation at capacity), live `WsSystemView` push loop, client close, `1001 Going Away` shutdown close, and `1008` auth-epoch rotation close; Prometheus 0.0.4 exposition (`vigil_build_info`, GPU power/fan, disk saturation/await/queue/per-mount rates, net errors/drops/speed, probe uptime, alerts snoozed, label escaping, orphan header prevention, duplicate label deduplication); `ProbeRunner` timeout clamping, single-flight coalescing & leader-cancellation wakeup, custom `expected_status` evaluation (`405` no-fallback & cache keying), `tcp://` & IPv6 probing, and X.509 ASN.1 `Validity.notAfter` DER parsing |
 | `config.rs`, `log.rs` | every platform | `window.json` from older versions (including HUD strip toggles and `process_sort`), partial settings, `validate` (HTTP/HTTPS/TCP/IPv6 addresses, `expected_status` parsing/matching/forgiving deserialisation/TCP rejection, cookie-safe `api_token`, thresholds, per-rule `alerts.rules` and `alerts.webhook_authorization`), `is_web_address`, `is_probe_address`, `is_webhook_auth_valid`, `Debug` secret redaction, `merged` (including nested unknown-key rejection on `alerts.rules`), the BOM, `peek_settings` never writing, each settings problem logged once; the log file written only while logging is on, the log buffer's numbering, the level directive |
 | `snapshot.rs` | every platform | the wire format: temperature 0, `gpu` null, `disks` and `io`, when `processes_by_gpu` and process `gpu` appear, and omission of internal `member_pids` |
